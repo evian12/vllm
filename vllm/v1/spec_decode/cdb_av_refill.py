@@ -7,6 +7,7 @@ its prompt is prefetched by the independent draft model, never by Target here.
 import json
 import os
 import time
+import weakref
 from collections import Counter
 import torch
 from vllm.config import CUDAGraphMode
@@ -291,6 +292,18 @@ class RefillSession:
             raise ValueError('Graph query exceeds captured upper bound')
         return bound
 
+    def _ensure_decode_graph_model(self):
+        # Input/KV buffers may survive a model replacement. A captured backbone
+        # must not keep reading the previous model, nor consume its key budget.
+        p = self.p
+        owner = getattr(p, '_cdb_decode_graph_model_ref', None)
+        if owner is not None and owner() is p.model:
+            return
+        p._cdb_decode_graphs = {}
+        p._cdb_decode_graph_storage = None
+        p._cdb_ragged_graph_hits = Counter()
+        p._cdb_decode_graph_model_ref = weakref.ref(p.model)
+
     def _decode_graph_storage(self):
         """Identify every model/cache buffer whose address a capture retains."""
         p = self.p
@@ -316,6 +329,7 @@ class RefillSession:
         First capture uses the same live input and owned KV slots as its replay.
         """
         p = self.p
+        self._ensure_decode_graph_model()
         cache = getattr(p, '_cdb_decode_graphs', None)
         storage = self._decode_graph_storage()
         if (cache is None
@@ -535,6 +549,7 @@ class RefillSession:
         elif not self._graph_phase_eligible(phase, last_indices):
             graph_reason = 'phase_ineligible'
         else:
+            self._ensure_decode_graph_model()
             graph_key = self._decode_graph_key(cad, n)
             graph_candidate_key = graph_key
             if graph_key is None:
