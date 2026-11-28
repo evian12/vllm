@@ -1,0 +1,166 @@
+{
+  "finding_id": "INFRA-008",
+  "priority": "P2",
+  "runtime_source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+  "base_source_commit": "f6e6f65466343815fa88397966c76f1083109e58",
+  "status": "fixed_committed_CPU_and_limited_GPU_verified",
+  "problem": "Same-model input,position,slot or KV pointer replacement was checked only after ragged cache budget/warmup dispatch. Old captures could consume a full budget indefinitely and old warmup counts crossed allocation epochs. Same-key replacements must also restart warmup.",
+  "change": "Share model/address epoch validation before ragged cache membership,budget and min-hit gates;reset captures and hit history on replacement;pass the validated cache synchronously into graph forward to retain one signature walk for stable replay. Direct graph entry also validates.",
+  "baseline": {
+    "original8_CPU": {
+      "failed": 6,
+      "passed": 1,
+      "skipped": 1
+    },
+    "original8_GPU": {
+      "failed": 7,
+      "passed": 1
+    },
+    "supplemental_same_key_candidate1_CPU": {
+      "failed": 1,
+      "passed": 7,
+      "skipped": 1
+    }
+  },
+  "validation": {
+    "code_implemented": true,
+    "CPU_unit_tests_passed": true,
+    "full_CPU": {
+      "source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+      "passed": 844,
+      "skipped": 16,
+      "subtests_passed": 27
+    },
+    "skip_classification": {
+      "CUDA_gated": 15,
+      "nonapplicable_optional_tokenizer_handler": 1
+    },
+    "related_CPU": 141,
+    "workflow": 33,
+    "limited_GPU_functional": true,
+    "GPU_allocation_cases": 9,
+    "GPU_owner_regression_cases": 6,
+    "normal_real_model_output_tokens": 28536,
+    "AR_tokens": 0,
+    "failed_requests": 0,
+    "GPU_performance_test_passed": false
+  },
+  "identity": {
+    "refill_sha256": "4af8d395ba24d5fe2702fc8bf5a54aae703e2e0378362f11f34d6a07cec1c44d",
+    "test_sha256": "01f2b305f82c8b01d097d53d558191b22702de4514fe4340829b96fd3d6c6489",
+    "GPU_component_base_plus_patch": {
+      "source_commit": "f6e6f65466343815fa88397966c76f1083109e58",
+      "command": [
+        "/home/yypan/CDB-AV/.venv/bin/python",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/v1/spec_decode/test_cdb_av_graph_allocation.py",
+        "--junitxml=/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/graph_allocation/GPU_CANDIDATE_JUNIT.xml"
+      ],
+      "refill_sha256": "4af8d395ba24d5fe2702fc8bf5a54aae703e2e0378362f11f34d6a07cec1c44d",
+      "test_sha256": "01f2b305f82c8b01d097d53d558191b22702de4514fe4340829b96fd3d6c6489",
+      "tracked_diff_sha256": "65e6f9725b0e77568c6d34ef72c4734b52bceaf67f6c04f5d84f33f41e77d1f2",
+      "script_sha256": "43ffd4089562013b2ca7b7d1c7d02e4beb2ba526ba98104681808ce494c2914b",
+      "gpu_uuid": "GPU-b493bb52-b935-1cf4-47fe-7869125775b9",
+      "scope": "Actual CUDA TinyModel cache allocation lifecycle;not full FA2 numerical replacement or performance qualification"
+    },
+    "source_commit_patch_sha256": "8e3889c2a400d2565d639f0171227df1b5d57010008798cbe26f47da5c3d947e"
+  },
+  "models": {
+    "llama_sharegpt": {
+      "tokens": 12152,
+      "AR_tokens": 0,
+      "source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+      "actual_Target_Graph": "1",
+      "actual_Draft_decode_Graph": "1",
+      "actual_Draft_ragged_Graph": "1",
+      "normal_graph_owner": {
+        "at": 1795891406.2648902,
+        "workers": [
+          {
+            "session_present": true,
+            "owner_present": true,
+            "owner_is_weak_reference": true,
+            "owner_matches_model": true,
+            "model_class": "LlamaForCausalLM",
+            "cache_size": 25,
+            "decode_keys": 16,
+            "ragged_keys": 9,
+            "model_context_limit": 1024,
+            "guard_code_file": "/disk14T/yypan/CDB-AV-runtime/projects/cdb-av-base-audit-20261128/vllm/v1/spec_decode/cdb_av_refill.py",
+            "keys": [
+              "(4, 256)",
+              "(3, 128)",
+              "(3, 256)",
+              "(4, 128)",
+              "(5, 1024, 4, 'dynamic8')",
+              "(4, 512)",
+              "(2, 128)",
+              "(1, 128)",
+              "(6, 1024, 4, 'dynamic8')",
+              "(3, 512)",
+              "(2, 512)",
+              "(4, 1024, 3, 'dynamic8')",
+              "(1, 512)",
+              "(2, 256)",
+              "(7, 1024, 4, 'dynamic8')",
+              "(5, 1024, 3, 'dynamic8')",
+              "(4, 1024)",
+              "(1, 256)",
+              "(3, 1024)",
+              "(2, 1024)",
+              "(1, 1024)",
+              "(3, 1024, 2, 'dynamic8')",
+              "(6, 1024, 3, 'dynamic8')",
+              "(2, 1024, 1, 'dynamic8')",
+              "(4, 1024, 2, 'dynamic8')"
+            ]
+          }
+        ]
+      }
+    },
+    "qwen_codeelo": {
+      "tokens": 16384,
+      "AR_tokens": 0,
+      "source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+      "actual_Target_Graph": "0",
+      "actual_Draft_decode_Graph": "1",
+      "actual_Draft_ragged_Graph": "1",
+      "normal_graph_owner": {
+        "at": 1795891656.5367758,
+        "workers": [
+          {
+            "session_present": true,
+            "owner_present": true,
+            "owner_is_weak_reference": true,
+            "owner_matches_model": true,
+            "model_class": "Qwen3ForCausalLM",
+            "cache_size": 4,
+            "decode_keys": 2,
+            "ragged_keys": 2,
+            "model_context_limit": 4096,
+            "guard_code_file": "/disk14T/yypan/CDB-AV-runtime/projects/cdb-av-base-audit-20261128/vllm/v1/spec_decode/cdb_av_refill.py",
+            "keys": [
+              "(1, 2048)",
+              "(2, 2048, 1, 'dynamic8')",
+              "(1, 4096)",
+              "(2, 4096, 1, 'dynamic8')"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "invariants": "H/K/HF,confidence/acceptance/verification,queue priority/bypass,frozen inputs/arrival/seeds/output budgets,numeric and arrival gates unchanged. Existing min_hits and key limits retained. Old d6 reference unchanged.",
+  "limits": [
+    "TinyModel does not compute FA2 KV numerics. Old graph and allocation are deliberately held alive during controlled replacement;no undefined-memory behavior is needed.",
+    "Normal Llama/Qwen gates use immutable real models and normal buffers;not production model reload,KV reset or suspend/wake certification.",
+    "Pointer equality does not certify same-pointer shape/stride/dtype/device mutation or same-model parameter storage replacement. Caller semantic prefix/KV resets remain open.",
+    "Target resource/capture/fallback,worst-key memory bytes and fragmentation,real RPC and natural KV pressure,async frontend CPU,build portability and current-source same-GPU performance remain open.",
+    "No new TPS gain claimed;simultaneous CPU suite is compatible with functional testing but not isolated performance qualification."
+  ],
+  "evidence_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/graph_allocation",
+  "comprehensive_infrastructure_accepted": false,
+  "ready_for_comprehensive_freeze": false
+}
