@@ -313,6 +313,20 @@ class RefillSession:
                 *(layers[name].kv_cache[0].data_ptr()
                   for name in p.attn_layer_names))
 
+    def _decode_graph_cache(self):
+        self._ensure_decode_graph_model()
+        p = self.p
+        storage = self._decode_graph_storage()
+        cache = getattr(p, '_cdb_decode_graphs', None)
+        if (cache is None
+                or getattr(p, '_cdb_decode_graph_storage', None) != storage):
+            # Allocation replacement starts a fresh capture/warmup epoch. This
+            # check also runs before a stale ragged key budget can force eager.
+            cache = p._cdb_decode_graphs = {}
+            p._cdb_decode_graph_storage = storage
+            p._cdb_ragged_graph_hits = Counter()
+        return cache
+
     @staticmethod
     def _graph_phase_eligible(phase, last_indices):
         # Mixed Prefill joins the same capture only when every request has one
@@ -321,7 +335,7 @@ class RefillSession:
                 ('decode', 'mixed_prefill_decode', 'mixed_prefill'))
 
     def _decode_graph_forward(self, cad, n, key, phase='decode',
-                              last_indices=None, profile=None):
+                              last_indices=None, profile=None, cache=None):
         """Replay a Draft-only graph with persistent, request-independent buffers.
 
         The graph stores pointers to these buffers, never request-specific KV
@@ -329,15 +343,8 @@ class RefillSession:
         First capture uses the same live input and owned KV slots as its replay.
         """
         p = self.p
-        self._ensure_decode_graph_model()
-        cache = getattr(p, '_cdb_decode_graphs', None)
-        storage = self._decode_graph_storage()
-        if (cache is None
-                or getattr(p, '_cdb_decode_graph_storage', None) != storage):
-            # A Worker wake/reset may replace the model buffers or Draft KV.
-            # Discard captures before they can reference the old allocation.
-            cache = p._cdb_decode_graphs = {}
-            p._cdb_decode_graph_storage = storage
+        if cache is None:
+            cache = self._decode_graph_cache()
         entry = cache.get(key)
         if entry is None:
             bucket = key[1]
@@ -541,6 +548,7 @@ class RefillSession:
         # Decode and single-query mixed Prefill share the exact-row graph.
         # Small ragged Prefill uses gated static buffers; unsupported rows stay eager.
         graph_key = None
+        graph_cache = None
         graph_candidate_key = None
         graph_reason = None
         graph_enabled = os.getenv('CDB_AV_DRAFT_DECODE_GRAPH', '0') == '1'
@@ -566,9 +574,10 @@ class RefillSession:
                     graph_candidate_key = graph_key
                     if graph_key is None:
                         graph_reason = 'ragged_shape_ineligible'
-                    elif graph_key not in getattr(
-                            p, '_cdb_decode_graphs', {}):
-                        cache = getattr(p, '_cdb_decode_graphs', {})
+                    else:
+                        graph_cache = self._decode_graph_cache()
+                    if (graph_key is not None
+                            and graph_key not in graph_cache):
                         hits = getattr(p, '_cdb_ragged_graph_hits', None)
                         if hits is None:
                             hits = p._cdb_ragged_graph_hits = Counter()
@@ -577,7 +586,7 @@ class RefillSession:
                             'CDB_AV_RAGGED_GRAPH_MAX_KEYS', '4'))
                         min_hits = int(os.getenv(
                             'CDB_AV_RAGGED_GRAPH_MIN_HITS', '8'))
-                        captured = sum(len(key) >= 3 for key in cache)
+                        captured = sum(len(key) >= 3 for key in graph_cache)
                         if captured >= limit:
                             graph_key = None
                             graph_reason = 'ragged_key_limit'
@@ -613,7 +622,7 @@ class RefillSession:
         if graph_key is not None:
             logits = self._decode_graph_forward(
                 cad, n, graph_key, phase=phase,
-                last_indices=last_indices, profile=sample)
+                last_indices=last_indices, profile=sample, cache=graph_cache)
         else:
             if sample is not None:
                 sample.start('metadata')
