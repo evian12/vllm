@@ -1,0 +1,286 @@
+{
+  "status": "scoped_resource_audit_and_tests_passed_comprehensive_open",
+  "test_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+  "runtime_source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+  "GPU_execution_source_commit": "d99ed517c06a88d22c07c0022ac507377ea7fe5c",
+  "implementation": "生产代码与501e逐字节相同；新增16项Target资源/失败控制测试及本次审计记录。",
+  "four_states": {
+    "existing_implementation_exercised": true,
+    "new_runtime_implementation": false,
+    "CPU_unit_tests_passed": true,
+    "CPU_full": {
+      "source_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+      "passed": 860,
+      "skipped": 16,
+      "subtests_passed": 27
+    },
+    "GPU_functional_scoped_passed": true,
+    "GPU_performance_qualified": false
+  },
+  "evidence": {
+    "created_at": 1795902611.8560925,
+    "execution_source_commit": "d99ed517c06a88d22c07c0022ac507377ea7fe5c",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "completed": true,
+    "models": {
+      "llama_sharegpt": {
+        "model": "LlamaForCausalLM",
+        "model_context": 1024,
+        "ragged_sequence_floor": 1024,
+        "decode_keys": 28,
+        "ragged_keys": 70,
+        "unique_keys": 98,
+        "total_captures": 170,
+        "Graph_vs_eager_comparisons": 158,
+        "all_logit_top1_KV_checks_passed": true,
+        "max_abs": 0.0,
+        "max_resident_Draft_entries": 52,
+        "ragged_entry_limit": 24,
+        "min_hits": 8,
+        "peak_process_torch_allocated": 22614232576,
+        "peak_process_torch_reserved": 22970105856,
+        "minimum_physical_free_after_capture": 1556021248,
+        "baseline_initial": {
+          "allocated": 22610925056,
+          "reserved": 22900899840,
+          "free": 1688141824,
+          "total": 25252724736,
+          "inactive_split": 174631424
+        },
+        "baseline_after_clearing_old_Draft": {
+          "allocated": 22610554880,
+          "reserved": 22900899840,
+          "free": 1688141824,
+          "total": 25252724736,
+          "inactive_split": 126767104
+        },
+        "final_after_all_Draft_release": {
+          "allocated": 22610554880,
+          "reserved": 22963814400,
+          "free": 1556021248,
+          "total": 25252724736,
+          "inactive_split": 126767104
+        },
+        "final_minus_initial_allocated": -370176,
+        "final_minus_initial_reserved": 62914560,
+        "final_minus_initial_physical_free": -132120576,
+        "repeat_release_physical_free": [
+          1556021248,
+          1556021248,
+          1556021248
+        ],
+        "repeat_release_allocated": [
+          22610914304,
+          22610914304,
+          22610914304
+        ],
+        "repeat_release_reserved": [
+          22963814400,
+          22963814400,
+          22963814400
+        ],
+        "repeat_release_allocated_stable": true,
+        "repeat_release_reserved_stable": true,
+        "repeat_full": [
+          {
+            "allocated": 22613253120,
+            "reserved": 22963814400,
+            "free": 1556021248,
+            "total": 25252724736,
+            "inactive_split": 233120768
+          },
+          {
+            "allocated": 22613253120,
+            "reserved": 22963814400,
+            "free": 1556021248,
+            "total": 25252724736,
+            "inactive_split": 233120768
+          },
+          {
+            "allocated": 22613253120,
+            "reserved": 22963814400,
+            "free": 1556021248,
+            "total": 25252724736,
+            "inactive_split": 233120768
+          }
+        ],
+        "repeat_ragged_allocated_deltas": [
+          2338816,
+          2338816,
+          2338816
+        ],
+        "owned_KV_blocks_restored": 1518,
+        "worker_private_forward_calls": 1481,
+        "ordinary_output_tokens": 12152,
+        "ordinary_AR_tokens": 0,
+        "raw_resource_result_sha256": "696f9ec1f1a89e1079e3e525e8b4ad3ec64150ecf77baaf64d4679600419b82b"
+      },
+      "qwen_codeelo": {
+        "model": "Qwen3ForCausalLM",
+        "model_context": 4096,
+        "ragged_sequence_floor": 0,
+        "decode_keys": 36,
+        "ragged_keys": 630,
+        "unique_keys": 666,
+        "total_captures": 738,
+        "Graph_vs_eager_comparisons": 1206,
+        "all_logit_top1_KV_checks_passed": true,
+        "max_abs": 0.0,
+        "max_resident_Draft_entries": 60,
+        "ragged_entry_limit": 24,
+        "min_hits": 8,
+        "peak_process_torch_allocated": 22609565184,
+        "peak_process_torch_reserved": 22934454272,
+        "minimum_physical_free_after_capture": 1543438336,
+        "baseline_initial": {
+          "allocated": 22604522496,
+          "reserved": 22934454272,
+          "free": 1767833600,
+          "total": 25252724736,
+          "inactive_split": 187325440
+        },
+        "baseline_after_clearing_old_Draft": {
+          "allocated": 22604486656,
+          "reserved": 22934454272,
+          "free": 1767833600,
+          "total": 25252724736,
+          "inactive_split": 176875520
+        },
+        "final_after_all_Draft_release": {
+          "allocated": 22604486656,
+          "reserved": 22909288448,
+          "free": 1545535488,
+          "total": 25252724736,
+          "inactive_split": 176875520
+        },
+        "final_minus_initial_allocated": -35840,
+        "final_minus_initial_reserved": -25165824,
+        "final_minus_initial_physical_free": -222298112,
+        "repeat_release_physical_free": [
+          1545535488,
+          1545535488,
+          1545535488
+        ],
+        "repeat_release_allocated": [
+          22604960768,
+          22604960768,
+          22604960768
+        ],
+        "repeat_release_reserved": [
+          22909288448,
+          22909288448,
+          22909288448
+        ],
+        "repeat_release_allocated_stable": true,
+        "repeat_release_reserved_stable": true,
+        "repeat_full": [
+          {
+            "allocated": 22608086528,
+            "reserved": 22909288448,
+            "free": 1545535488,
+            "total": 25252724736,
+            "inactive_split": 301201920
+          },
+          {
+            "allocated": 22608086528,
+            "reserved": 22909288448,
+            "free": 1545535488,
+            "total": 25252724736,
+            "inactive_split": 301201920
+          },
+          {
+            "allocated": 22608086528,
+            "reserved": 22909288448,
+            "free": 1545535488,
+            "total": 25252724736,
+            "inactive_split": 301201920
+          }
+        ],
+        "repeat_ragged_allocated_deltas": [
+          3125760,
+          3125760,
+          3125760
+        ],
+        "owned_KV_blocks_restored": 651,
+        "worker_private_forward_calls": 8065,
+        "ordinary_output_tokens": 16384,
+        "ordinary_AR_tokens": 0,
+        "raw_resource_result_sha256": "a67c5c7b25c33e927bd9273a7f35779aeddf05a4233690f95c19c92f69468842"
+      }
+    },
+    "total_unique_keys": 764,
+    "total_comparisons": 1364,
+    "total_captures": 908,
+    "normal_output_tokens": 28536,
+    "AR_tokens": 0,
+    "CPU_Target_resource_controls_passed": 16,
+    "code_runtime_changed": false,
+    "performance_qualification": false,
+    "comprehensive_infrastructure_accepted": false,
+    "limits": [
+      "真实模型短前缀、独占空闲页、补零block table启动界限；非完整长前缀或全部布局。",
+      "实测边际allocated选择24键并重复3轮；非数学最大组合或长期碎片证明。",
+      "Torch和物理显存计数包含模型、KV、普通Target缓存；不是单独Graph成本或TPS收益。",
+      "最终physical free差额保留待归因；选定24键三轮稳定不代表全键域长期稳定。",
+      "16项Target控制在CPU模拟CUDA，不能当Target GPU资源证据。",
+      "联合Target资源、真实RPC/自然压力/流故障、异步前端、native资格及其余范围开放。"
+    ],
+    "aborted_attempts": [
+      {
+        "path": "model_gate",
+        "classification": "driver未等待明确完成/失败即读结果；仅普通预热，未计资源通过。"
+      },
+      {
+        "path": "model_gate_retry1",
+        "classification": "私有RPC缺正常torch.inference_mode上下文；原始异常和释放轨迹保留，非产品缺陷。"
+      }
+    ],
+    "CPU_fixture_attempts": [
+      {
+        "path": "CPU_TARGET_RESOURCE.log",
+        "classification": "隐藏GPU时后端导入查询CUDA，收集错误，非产品测试失败。"
+      },
+      {
+        "path": "CPU_TARGET_RESOURCE_V2.log",
+        "classification": "13通过/1失败：所谓stride变异实际保持原stride，夹具无效。"
+      },
+      {
+        "path": "CPU_TARGET_RESOURCE_V3.log",
+        "classification": "修正后精确schema的CPU夹具，16通过。"
+      }
+    ]
+  },
+  "Target_CPU_controls": {
+    "passed": 16,
+    "scope": "执行实际TargetFullGraph.forward/_storage方法；从源码AST加载精确metadata dataclass以避免CUDA后端初始化；CUDA标志与捕获仅在CPU模拟。",
+    "cases": [
+      "512MiB预检查边界",
+      "预算与预热在显存查询和模型调用之前",
+      "metadata/构造/捕获上下文/模型异常不发布半成品",
+      "回放异常直接传播，不重试eager",
+      "KV指针/shape/stride变化在预算之前清除捕获及热度并重新预热",
+      "模型/attention身份不匹配拒绝旧回放",
+      "已有捕获回放不重复新捕获显存查询",
+      "非法模型输出不发布捕获"
+    ],
+    "test_sha256": "021a598d87b4b23f66b25a4c22ee54aa4013052e37aea5b8a4c4273b2e037e6e"
+  },
+  "observations": [
+    {
+      "id": "OBS-GRAPH-PHYSICAL-RETENTION-001",
+      "status": "open_attribution_not_a_proven_leak",
+      "summary": "释放私有Draft捕获后，Torch allocated比起点低，但Llama/Qwen物理free少126/212MiB；经验选择的24键三轮释放后，allocated/reserved/physical-free均稳定。原因未定，尚不能认定泄漏。",
+      "next": "重复完整键域，与等价无Graph前向配对；分离Torch计数外的CUDA/上下文/Graph资源，保留全部波动证据，不预设原因。"
+    }
+  ],
+  "numerical_scope": "真实BF16 Draft模型和FA2；4个独占租借页上的8-token真实前缀，metadata补零探测启动上界。每个键验证规范及可区分的反向query布局；不是完整长前缀、全部live布局或自然压力证明。",
+  "remaining": [
+    "Torch之外物理显存余量差额归因",
+    "当前Llama1024下Target24与Draft52联合驻留，先核实实际block width/splits/键域",
+    "真实长前缀、碎片压力及明确的支持接口契约",
+    "全面矩阵其余领域：真实RPC/SSE/自然KV压力、异步前端、同卡native/性能、构建部署复现"
+  ],
+  "invariants": "H/K/HF、接受/验证、优先级/队列策略、冻结输入/到达/seed/预算/数值门槛保持；额度24/min_hits8保持；无新TPS收益声明；旧d6对照不动。",
+  "comprehensive_infrastructure_accepted": false,
+  "ready_for_comprehensive_freeze": false
+}
