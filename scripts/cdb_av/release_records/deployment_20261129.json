@@ -1,0 +1,72 @@
+{
+  "execution_source_commit": "50f9e793e52c99418b58576d0f2b623a82aa1dfb",
+  "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+  "CPU_full_rerun": true,
+  "CPU_passed": 870,
+  "CPU_skipped": 16,
+  "CPU_subtests_passed": 29,
+  "workflow_tests": 43,
+  "deployment_regression_tests": 10,
+  "CPU_scope": "Full existing CDB CPU suite in relocated snapshot,unrelated cwd,CUDA hidden;15CUDA skips/1inapplicable retained",
+  "requests": 80,
+  "output_tokens": 44920,
+  "AR_tokens": 0,
+  "failed_requests": 0,
+  "package": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/deployment_20261129/relocated_C",
+  "package_manifest_sha256": "d52d07b68994d6ec7c61adccb0518b737c030eff4e67f16da54dd4f465a808cc",
+  "manifest_file_count": 4079,
+  "native_small_modules_rebuilt": 6,
+  "all_native_rebuilds_byte_identical": true,
+  "generated_artifacts_unchanged": 10,
+  "full_external_model_hashes_verified": true,
+  "old_editable_imports_excluded": true,
+  "real_spawn_and_GPU_mapped_library_provenance": true,
+  "relocations": [
+    "build_A->relocated_B",
+    "relocated_B->relocated_C"
+  ],
+  "old_frozen_hashes": {
+    "RELEASE.json": "63ba9de2c6bc706baf33dabef6db88d17cf63bada5b6544e03fbe01c64d6106f",
+    "payload/PACKAGE.json": "502052e58738a0e5476c4d9366aeaea0c2092cb31a9036b00f3a7dd6175aa37a"
+  },
+  "remaining_owned_processes": [],
+  "GPU3_compute_processes": [],
+  "GPU2_health_http": 200,
+  "production_runtime_core_changes": false,
+  "tooling_code_changes": true,
+  "performance_qualification": false,
+  "comprehensive_infrastructure_accepted": false,
+  "limitations": [
+    "Same-host pinned external interpreter/site/model/CUDA dependencies;not fresh-venv/cross-host certification",
+    "Six small C modules rebuilt;8CUDA/native artifact allowlist reused and hash pinned;no fresh CUDA rebuild",
+    "Finite cold tokenID requests;no new TPS gain/full performance qualification or unbounded soak",
+    "Mutation/sleep/hot reload and distributed execution not certified"
+  ],
+  "preserved_failed_probe": "OPTIMIZED_FLAG_BASELINE.log:1failed9passed;new launcher -O forwarding defect fixed with actual flags.optimize regression",
+  "preserved_private_client_failure": "Initial C verification rejected benchmark.pyc written by diagnostic client import;artifact archived hash-identically,client no-bytecode fixed,all declared files unchanged;four completed Bcases inherited,onlylast2 Cservices resumed",
+  "distributed_shutdown_observation": {
+    "warning": "destroy_process_group() was not called before program exit",
+    "current_counts": {
+      "B_llama_1024": 1,
+      "B_qwen_1024": 1,
+      "B_llama_4096": 1,
+      "B_qwen_4096": 1,
+      "C_llama_4096": 1,
+      "C_qwen_4096": 1
+    },
+    "previous_frontend_CPU_service_counts": {
+      "llama": 1,
+      "qwen": 1
+    },
+    "not_new_deployment_regression": true,
+    "GPU_released_on_process_exit": true,
+    "root_cause_and_group_ownership_not_yet_qualified": true,
+    "next": "Audit UniProcExecutor->Worker shutdown versus modelparallel/world group ownership before final performance/freeze;do not call OS exit an explicit NCCL destroy"
+  },
+  "evidence_remote": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/deployment_20261129",
+  "reproduction_commands": [
+    "python scripts/cdb_av/deployment_bundle.py build --source SOURCE --frozen FROZEN_PAYLOAD --output NEW --artifacts ALLOWLIST --commit CLEAN_SHA",
+    "mv NEW RELOCATED; RELOCATED/python RELOCATED/tools/deployment_bundle.py verify --package RELOCATED --models",
+    "RELOCATED/python RELOCATED/tools/deployment_bundle.py rebuild-native --package RELOCATED --output NEW_NATIVE"
+  ]
+}
