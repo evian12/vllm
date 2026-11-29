@@ -87,6 +87,16 @@ def git(source, *args):
     return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
 
 
+def admission_profiles(profiles):
+    # A single API worker is the declared deployment profile. Existing frozen
+    # profiles are copied, never modified. No scheduler/H/K/budget settings change.
+    options = ['--max-http-requests', '128',
+               '--max-http-request-body-bytes', str(4 << 20),
+               '--http-request-body-timeout', '30']
+    return {name: dict(profile, command=profile['command']+options)
+            for name, profile in profiles.items()}
+
+
 def build(source, frozen, output, artifacts, expected_commit):
     source, frozen, output = source.resolve(), frozen.resolve(), output.resolve()
     if git(source, 'rev-parse', 'HEAD') != expected_commit or git(source, 'status', '--porcelain'):
@@ -139,7 +149,8 @@ def build(source, frozen, output, artifacts, expected_commit):
     (output/'python').write_text(script)
     (output/'python').chmod(0o755)
     reference = read(frozen/'PACKAGE.json')
-    write(output/'PROFILES.json', reference['profiles'])
+    profiles = admission_profiles(reference['profiles'])
+    write(output/'PROFILES.json', profiles)
     write(output/'EXTERNAL_MODELS.json', reference['external_models'])
     write(output/'DEPLOYMENT_POLICY.json', dict(status='candidate_not_accepted_not_frozen',
         source_commit=expected_commit, models='Only declared target/draft model pairs and immutable profiles tested',
@@ -147,6 +158,7 @@ def build(source, frozen, output, artifacts, expected_commit):
         execution='BF16/FA2,synchronous,singleGPU UniExecutor,original H/K/HF/verification and progress reservation',
         failure='Untrusted ownership ACK retains CPU leases; engine fails closed; recovery uses a fresh process',
         request_scope='Frozen tokenID workload and separately declared text/API boundary probes; not every OpenAI feature',
+        HTTP_ingress='Per API worker:128 in-flight requests including SSE cleanup,4MiB wire body,30s total body receive;GET/HEAD health/metrics bypass. Not model-batch multiplicity,multiworker aggregate or RSS bound',
         native_build='Six small C modules can be rebuilt separately; CUDA libraries are pinned reused binaries',
         external_dependencies='Same-host pinned interpreter/site/model/driver dependencies remain external; not fresh-venv or cross-host certification',
         limits='No new TPS gain,full performance acceptance,unbounded soak or comprehensive freeze'))

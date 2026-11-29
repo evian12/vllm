@@ -137,6 +137,16 @@ class FrontendArgs:
     Example: 'ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305'"""
     root_path: str | None = None
     """FastAPI root_path when app is behind a path based routing proxy."""
+    max_http_requests: int = 0
+    """Maximum in-flight HTTP requests per API worker, including SSE drain.
+    Zero disables the cap. GET/HEAD /health and /metrics are excluded.
+    This is independent of engine scheduling and token/KV limits."""
+    max_http_request_body_bytes: int = 0
+    """Maximum wire-body bytes before routing/JSON parsing, including chunked
+    requests. Zero disables the limit. This is not a bound on Python RSS."""
+    http_request_body_timeout: float = 0
+    """Total seconds allowed to receive a request body before routing.
+    Zero disables the timeout. Expiration returns HTTP 408."""
     middleware: list[str] = field(default_factory=lambda: [])
     """Additional ASGI middleware to apply to the app. We accept multiple
     --middleware arguments. The value should be an import path. If a function

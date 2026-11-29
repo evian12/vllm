@@ -41,6 +41,18 @@ class DeploymentTests(unittest.TestCase):
         return subprocess.run([str(self.root/'python'), *args], cwd=self.temp.name, env=env,
                               capture_output=True, text=True, timeout=30)
 
+    def test_profiles_add_explicit_ingress_limits_without_mutating_reference(self):
+        reference = {"model_1024": dict(command=["python", "-m", "server"],
+                                      environment={"H": "8"})}
+        hardened = bundle.admission_profiles(reference)
+        self.assertEqual(reference["model_1024"]["command"], ["python", "-m", "server"])
+        args = hardened["model_1024"]["command"]
+        self.assertEqual(args[:3], reference["model_1024"]["command"])
+        self.assertEqual(args[args.index("--max-http-requests")+1], "128")
+        self.assertEqual(args[args.index("--max-http-request-body-bytes")+1], "4194304")
+        self.assertEqual(args[args.index("--http-request-body-timeout")+1], "30")
+        self.assertEqual(hardened["model_1024"]["environment"], {"H": "8"})
+
     def test_clean_manifest_and_corruption(self):
         bundle.verify(self.root, environment=False)
         (self.root/'source/vllm/__init__.py').write_text('marker="changed"\n')
