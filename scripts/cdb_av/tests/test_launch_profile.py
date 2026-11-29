@@ -45,5 +45,23 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertEqual((self.root/'PROFILES.json').read_bytes(),before)
         self.assertFalse((self.root/'run').exists())
 
+    def test_safe_policy_requires_implementation_in_the_verified_package(self):
+        with self.assertRaisesRegex(ValueError, 'does not implement'):
+            self.call(inherited={}, kv_policy='safe_sequence')
+        feature=self.root/'source/vllm/v1/spec_decode/cdb_av_kv_safety.py'
+        feature.parent.mkdir(parents=True);feature.write_text('# implemented')
+        before=(self.root/'PROFILES.json').read_bytes()
+        result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':'complete'},kv_policy='safe_sequence')
+        self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'safe_sequence')
+        self.assertEqual((self.root/'PROFILES.json').read_bytes(),before)
+
+    def test_default_policy_does_not_inherit_experimental_override(self):
+        result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':'safe_sequence'})
+        self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'complete')
+
+    def test_unknown_policy_is_rejected_before_starting_a_service(self):
+        with self.assertRaisesRegex(ValueError, 'Unknown KV'):
+            self.call(inherited={},kv_policy='unsafe')
+
 
 if __name__=='__main__':unittest.main()

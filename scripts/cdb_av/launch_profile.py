@@ -11,8 +11,13 @@ import sys
 from deployment_bundle import verify
 
 
-def plan(root, profile, gpu, port, seed, run_dir, inherited=None):
+def plan(root, profile, gpu, port, seed, run_dir, inherited=None, kv_policy="complete"):
     manifest = verify(root)
+    if kv_policy not in ('complete', 'safe_sequence'):
+        raise ValueError('Unknown KV reservation policy')
+    if (kv_policy == 'safe_sequence'
+            and not (root/'source/vllm/v1/spec_decode/cdb_av_kv_safety.py').is_file()):
+        raise ValueError('Deployment does not implement safe-sequence KV reservation')
     profiles = json.loads((root/'PROFILES.json').read_text())
     if profile not in profiles:
         raise ValueError('Unknown deployment profile: '+profile)
@@ -26,7 +31,8 @@ def plan(root, profile, gpu, port, seed, run_dir, inherited=None):
     env.update(profiles[profile]['environment'])
     for key in ['PYTHONPATH','PYTHONHOME','PYTHONSTARTUP']:
         env.pop(key,None)
-    env.update(CUDA_VISIBLE_DEVICES=str(gpu),BASELINE_OBSERVE_DIRECTORY=str(run_dir/'observer'))
+    env.update(CUDA_VISIBLE_DEVICES=str(gpu),BASELINE_OBSERVE_DIRECTORY=str(run_dir/'observer'),
+               CDB_AV_KV_RESERVATION_POLICY=kv_policy)
     return dict(command=command,environment=env,source_commit=manifest['source_commit'],
                 package=str(root),profile=profile,GPU_index=gpu)
 
@@ -40,8 +46,9 @@ def main():
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--run-dir',type=Path,required=True)
     parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--kv-reservation-policy',choices=('complete','safe_sequence'),default='complete')
     args=parser.parse_args();root=args.package.resolve();run_dir=args.run_dir.resolve()
-    value=plan(root,args.profile,args.gpu,args.port,args.seed,run_dir)
+    value=plan(root,args.profile,args.gpu,args.port,args.seed,run_dir,kv_policy=args.kv_reservation_policy)
     public={k:v for k,v in value.items() if k!='environment'}
     public['environment']={k:v for k,v in value['environment'].items() if k.startswith(('CDB_','BASELINE_','VLLM_','CUDA_'))}
     if args.dry_run:

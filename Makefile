@@ -4,6 +4,7 @@ PACKAGE ?=
 PROFILE ?= llama_1024
 GPU ?= 3
 PORT ?= 18136
+KV_POLICY ?= complete
 RUN_DIR ?= $(CURDIR)/runs/$(PROFILE)
 
 .PHONY: help check test verify plan serve
@@ -65,8 +66,8 @@ verify:
 
 plan:
 	@test -n "$(PACKAGE)" || (echo "Set PACKAGE to a verified deployment directory"; exit 1)
-	$(PYTHON) scripts/cdb_av/launch_profile.py --package "$(PACKAGE)" --profile "$(PROFILE)" --gpu "$(GPU)" --port "$(PORT)" --run-dir "$(RUN_DIR)" --dry-run
+	$(PYTHON) scripts/cdb_av/launch_profile.py --package "$(PACKAGE)" --profile "$(PROFILE)" --gpu "$(GPU)" --port "$(PORT)" --run-dir "$(RUN_DIR)" --kv-reservation-policy "$(KV_POLICY)" --dry-run
 
 serve:
 	@test -n "$(PACKAGE)" || (echo "Set PACKAGE to a verified deployment directory"; exit 1)
-	$(PYTHON) scripts/cdb_av/launch_profile.py --package "$(PACKAGE)" --profile "$(PROFILE)" --gpu "$(GPU)" --port "$(PORT)" --run-dir "$(RUN_DIR)"
+	$(PYTHON) scripts/cdb_av/launch_profile.py --package "$(PACKAGE)" --profile "$(PROFILE)" --gpu "$(GPU)" --port "$(PORT)" --run-dir "$(RUN_DIR)" --kv-reservation-policy "$(KV_POLICY)"

@@ -39,3 +39,10 @@ adversarial allocation trajectories, exact boundaries, queue integration and
 actual Scheduler rejection without allocations/preemption. CPU success is
 not a GPU correctness or throughput result. The feature remains opt-in until
 relevant GPU functionality and paired CDB performance justify adoption.
+
+Project commands (after activating the pinned environment):
+  make plan PACKAGE=/path/to/verified/feature/package KV_POLICY=safe_sequence
+  make serve PACKAGE=/path/to/verified/feature/package KV_POLICY=safe_sequence RUN_DIR=/new/run
+The default KV_POLICY=complete is unchanged. The launcher clears inherited
+CDB variables: use this explicit option, not a shell-only CDB override. It
+rejects safe_sequence when the verified package lacks the implementation.

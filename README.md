@@ -66,6 +66,24 @@ The current work line is `codex/cdb-av-base-audit-20261128`. `main` retains the 
 
 The complete vLLM tree is retained because this is a runtime fork, not a standalone wrapper package. Weights and large artifacts are referenced by manifests and hashes. The local workspace catalog is `outputs/PROJECT_INDEX.html`, with `current/`, `reports/`, `evidence/`, and `archive/` serving separate roles.
 
+## Experimental KV admission
+
+The feature branch provides opt-in safe-sequence admission and KV growth checks.
+The default remains `complete`; HF confidence, the K cap and fixed H are unchanged.
+Use a verified deployment containing the feature implementation:
+
+```bash
+make plan PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=safe_sequence
+make serve PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=safe_sequence \
+  RUN_DIR="$PWD/runs/qwen-safe-example"
+```
+
+The launcher rejects older packages that lack the feature. See
+[the resource and progress contract](docs/cdb_av/KV_SAFE_SEQUENCE.txt) and
+[the finite validation record](scripts/cdb_av/release_records/kv_safe_sequence_20261129.json).
+Higher admission can shift waiting into the output phase, so this option is
+experimental and does not replace the fixed research baseline.
+
 ## History and upstream
 
 Old d6 limited acceptance remains a separate historical reference. Six fully incorporated, unreferenced branch aliases were archived and removed, and superseded PRs #3 and #4 were closed; their commits and discussion remain recoverable. Running or independently developed worktrees are preserved.
