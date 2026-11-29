@@ -1,0 +1,29 @@
+CDB model-domain KV accounting (experimental, default remains complete)
+
+CDB_AV_KV_RESERVATION_POLICY=model_domains keeps Target's allocator and creates
+an independent CPU Draft block ledger over the Draft tensors already allocated
+by the model runner. It allocates no GPU tensors and copies no KV. The number
+of slots and physical memory budget remain unchanged. Block zero stays null
+in each domain; ownership is identified by model domain and block number.
+
+Before creating the Draft ledger, a synchronous Worker RPC checks the actual
+layer names, FA2-compatible shape/stride and conservative physical byte ranges.
+Missing domains, aliases, internal overlapping strides, mismatched capacities,
+prefix caching, connectors, audit copies/replay and asynchronous scheduling are
+rejected. Only the declared single-GPU BF16/FA2 profiles are validated here.
+
+Both domains retain complete future progress reservation, including existing
+Target lookahead and max-K bounds. Each domain retains the original free-page
+margin. This option does not use the safe_sequence admission strategy and does
+not change H, HF confidence, K policy or acceptance/verification semantics.
+
+Within Draft, duplicate ownership, null pages, wrong references and refcount
+changes still fail closed. Target and Draft may use the same block number only
+in their proven independent tensors. All Draft allocation, rollback, cache
+release and reset operations use the Draft ledger. Worker Drop/Reset ACK still
+precedes release; a failed ACK retains ownership for retry/audit.
+
+The complete shared-pool and safe_sequence paths retain their previous
+allocators. This experimental policy does not replace the fixed baseline.
+CPU checks, GPU functionality and finite throughput results are recorded
+separately; CPU success is not GPU acceptance or a performance claim.

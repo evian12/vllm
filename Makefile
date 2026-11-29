@@ -31,7 +31,7 @@ CDB_CPU_TESTS := \
 	tests/v1/spec_decode/test_cdb_av_graph_lifecycle.py \
 	tests/v1/spec_decode/test_cdb_av_inputs.py \
 	tests/v1/spec_decode/test_cdb_av_kv_progress_reservation.py \
-	tests/v1/spec_decode/test_cdb_av_kv_safety.py \
+	tests/v1/spec_decode/test_cdb_av_kv_safety.py tests/v1/spec_decode/test_cdb_av_kv_domains.py \
 	tests/v1/spec_decode/test_cdb_av_kv_reuse.py \
 	tests/v1/spec_decode/test_cdb_av_kv_reuse_ownership.py \
 	tests/v1/spec_decode/test_cdb_av_low_log.py \

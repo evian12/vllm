@@ -342,6 +342,9 @@ class PersistentDraftSession(RefillSession):
 
 
 def worker_rpc(runner, operation, payload):
+    if operation == 'p2_kv_domains':
+        from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
+        return worker_domain_layout(runner)
     session = getattr(runner, '_cdb_persistent_session', None)
     if session is None:
         cls = PersistentDraftSession
@@ -515,7 +518,7 @@ class PersistentDraftQueue:
         if req.num_tokens + cap >= self.s.max_model_len:
             return 'model_length'
         nblocks = (req.num_tokens + cap + self.block_size - 1) // self.block_size
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
         cached = getattr(self, "cached_leases", {}).get(req.request_id, ())
         # A first mixed Draft prefill must fit its entire confirmed prefix.
         # With no reusable lease, this limit cannot improve by waiting.
@@ -695,6 +698,11 @@ class PersistentDraftQueue:
             )
         self._target_selected_ready = scheduled
 
+    @property
+    def draft_pool(self):
+        domain = self.__dict__.get('_model_domain_pool')
+        return domain if domain is not None else self.s.kv_cache_manager.block_pool
+
     def rpc(self, operation, payload=None):
         return self.engine.model_executor.collective_rpc('cdb_refill_rpc',
             args=('p2_'+operation, payload or {}), single_value=True)
@@ -706,7 +714,7 @@ class PersistentDraftQueue:
         blocks = self.leases[rid]
         if any(b.ref_cnt != 1 or b.is_null for b in blocks):
             raise RuntimeError('P2 lease ownership lost')
-        self.s.kv_cache_manager.block_pool.free_blocks(blocks)
+        self.draft_pool.free_blocks(blocks)
         self.leases.pop(rid)
         self.contexts.pop(rid, None)
         self.carry.pop(rid, None)
@@ -739,7 +747,7 @@ class PersistentDraftQueue:
         if ack.get("dropped") != ids:
             raise RuntimeError("P2 plan rollback acknowledgement mismatch")
 
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
         for rid in ids:
             self.release(rid, reason)
             commits = getattr(self, "commits", None)
@@ -756,7 +764,7 @@ class PersistentDraftQueue:
     def reset(self):
         """Reset persistent Draft state with ownership-safe cleanup."""
 
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
 
         # Phase 1: Preflight every CPU-owned allocation.
         # No Worker or CPU ownership state is modified in this phase.
@@ -1008,7 +1016,20 @@ class PersistentDraftQueue:
             validate_exclusive_kv_ownership,
         )
         try:
-            validate_exclusive_kv_ownership(owned_blocks, formal)
+            domain = self.__dict__.get('_model_domain_pool')
+            if domain is None:
+                validate_exclusive_kv_ownership(owned_blocks, formal)
+            else:
+                from vllm.v1.spec_decode.cdb_av_kv_domains import validate_domain_ownership
+                references = [block for mapping in (
+                    self.leases, getattr(self, 'cached_leases', {}),
+                    getattr(self, 'audit_leases', {}))
+                    for blocks in mapping.values() for block in blocks]
+                references.extend(getattr(self, 'replay_blocks', ()))
+                for blocks in getattr(self, 'pending_allocations', ()):
+                    references.extend(blocks)
+                domain.validate_owned(references)
+                validate_domain_ownership(owned_blocks, formal, domain.num_gpu_blocks)
         except ValueError as exc:
             raise RuntimeError(
                 "P2 CDB-owned KV pages overlap or lost exclusive ownership"
@@ -1130,7 +1151,7 @@ class PersistentDraftQueue:
     def plans(self):
         plans = []
         planned_prefill_tokens = 0
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
         for req in self.draft_plan_requests():
             if self._cdb_admit_limit is not None and len(plans) >= self._cdb_admit_limit:
                 break

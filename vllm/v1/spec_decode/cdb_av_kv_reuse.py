@@ -750,6 +750,10 @@ class ReuseDraftSession(PersistentDraftSession):
 
 class ReuseDraftQueue(PersistentDraftQueue):
     @property
+    def model_domains_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') == 'model_domains'
+
+    @property
     def safe_kv_enabled(self):
         return getattr(self, '_kv_reservation_policy', 'complete') == 'safe_sequence'
 
@@ -884,6 +888,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise RuntimeError('CDB KV allocation exceeded the request reserve')
             required += target - len(target_blocks) + draft - len(draft_blocks)
 
+        if self.model_domains_enabled:
+            target_required = draft_required = 2 * scheduler.max_num_running_reqs
+            for request in (*scheduler.running, candidate):
+                rid = request.request_id
+                end = request.num_prompt_tokens + request.max_tokens
+                target_blocks, = manager.get_blocks(rid).blocks
+                draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+                target_required += pages(end + self.max_k + scheduler.num_lookahead_tokens) - len(target_blocks)
+                draft_required += pages(end + self.max_k) - len(draft_blocks)
+            fits = (manager.block_pool.get_num_free_blocks() >= target_required
+                    and self.draft_pool.get_num_free_blocks() >= draft_required)
+            if not fits and not scheduler.running:
+                raise RuntimeError('CDB model domains cannot reserve one request')
+            return fits
+
         free = manager.block_pool.get_num_free_blocks()
         if free >= required:
             return True
@@ -904,17 +923,31 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
-        if self._kv_reservation_policy not in ('complete', 'safe_sequence'):
-            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete or safe_sequence')
+        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains'):
+            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence or model_domains')
         if self.safe_kv_enabled:
             self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
         self._audit_cleanup_safe = True
         self._audit_staged = False
+        if self.model_domains_enabled:
+            self._validate_safe_kv_profile()
+            if os.getenv('CDB_AV_REUSE_REPLAY') == '1':
+                raise RuntimeError('Model domains do not support audit replay')
+            from vllm.v1.spec_decode.cdb_av_kv_domains import (
+                DraftDomainBlockPool, validate_layout_ack,
+            )
+            target_pool = self.s.kv_cache_manager.block_pool
+            ack = self.rpc('kv_domains')
+            validate_layout_ack(ack, target_pool.num_gpu_blocks, self.block_size)
+            self._domain_layout_proof = ack
+            self._model_domain_pool = DraftDomainBlockPool(
+                target_pool.num_gpu_blocks, False, self.block_size)
+            logger.info('[CDB_KV_MODEL_DOMAINS] %s', json.dumps(ack))
 
     def _release_audit_leases(self):
         """Release each audit owner after Worker quiescence; retain failed owners."""
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
         for rid, blocks in list(self.audit_leases.items()):
             if any(block.is_null or block.ref_cnt != 1 for block in blocks):
                 raise RuntimeError(f"Cleanup lost audit KV ownership: owner={rid}")
@@ -944,7 +977,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             bs=self.cached_leases[rid]
             if any(b.ref_cnt!=1 or b.is_null for b in bs):
                 raise RuntimeError('Cached lease ownership lost')
-            self.s.kv_cache_manager.block_pool.free_blocks(bs)
+            self.draft_pool.free_blocks(bs)
             self.cached_leases.pop(rid)
             self.commits.pop(rid,None)
             emit('reuse_lease_release',req_id=rid,reason=reason,blocks=[b.block_id for b in bs])
@@ -960,7 +993,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
-        if getattr(self, "_reuse_parent_ownership_check", False):
+        if (getattr(self, "_reuse_parent_ownership_check", False)
+                or self.model_domains_enabled):
             return
         owned=[b for rows in [*self.leases.values(),*self.cached_leases.values()] for b in rows]
         ids=[b.block_id for b in owned]
@@ -992,7 +1026,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _rollback_allocations(self, allocations):
         """Free temporary allocations, retaining ownership records on failure."""
-        pool=self.s.kv_cache_manager.block_pool
+        pool=self.draft_pool
         for blocks in allocations:
             if not blocks:
                 continue
@@ -1005,7 +1039,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.pending_allocations.append(list(blocks))
 
     def plans(self):
-        plans=[];planned_prefill_tokens=0;pool=self.s.kv_cache_manager.block_pool
+        plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         for req in self.draft_plan_requests():
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -1225,10 +1259,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if operation=='prepare' and os.getenv('CDB_AV_REUSE_REPLAY','0')=='1':
             keys={(p['commit']['k'],p['commit']['accepted']) for p in payload['plans'] if p.get('commit')}
             if keys-self.replayed:
-                self.replay_blocks=self.s.kv_cache_manager.block_pool.get_new_blocks(len(self.history_pages))
+                self.replay_blocks=self.draft_pool.get_new_blocks(len(self.history_pages))
                 mapping={k:b.block_id for k,b in zip(sorted(self.history_pages),self.replay_blocks)}
                 super().rpc('replay',{'mapping':mapping})
-                self.s.kv_cache_manager.block_pool.free_blocks(self.replay_blocks)
+                self.draft_pool.free_blocks(self.replay_blocks)
                 self.replay_blocks=[];self.replayed.update(keys)
         if operation in ('prepare', 'drop') and self.audit_leases:
             # Reset owns its allocation snapshot; it releases pages after ACK.
