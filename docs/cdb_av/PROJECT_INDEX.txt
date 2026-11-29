@@ -1,0 +1,52 @@
+CDB-AV 项目导航 / Project index
+更新时间：2026-11-29（Asia/Shanghai）
+
+当前工作线
+  codex/cdb-av-base-audit-20261128
+  https://github.com/evian12/vllm/tree/codex/cdb-av-base-audit-20261128
+  原 main 保留为上游 vLLM 入口，不代表当前 CDB 研究版本。
+
+当前单 GPU 阶段基线
+  runtime：9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb
+  完整 CPU：907 passed / 16 skipped / 29 subtests passed
+  新 HTTP 控制：19 项 CPU 回归；工作流 44 项。
+  两模型实际 TCP 验收：Content-Length/chunked 超限413、30秒慢正文408；
+  4轮128个半正文请求占额/129th503、断连后全额重新准入；health/metrics200。
+  正常续跑：64请求12152token，strict零AR、零失败。
+  启用边界：每 API worker 128在途请求、4MiB wire正文、30秒总正文读取。
+  SSE名额持有至下游ASGI返回；health/metrics仅GET/HEAD豁免。
+  默认CLI关闭这些限制，新部署候选显式启用；原d6冻结包不改。
+  限制不等价于多worker总界、逻辑批请求数、socket/FD或全进程RSS上界。
+  定位：可进入算法研究的单GPU阶段基线；不是全面底座冻结。
+
+性能证据的源码身份
+  Llama/ShareGPT closed C16 三seed：350.994062 tok/s，样本标准差0.854686。
+  测量对应runtime 1d37c97c92ba282eb5e5ecebb2610877b35f8e4e，GPU归档源码bd33f2fb。
+  此测量早于新HTTP中间件，不能冒充9b279的新增性能实测。
+  native三seed原均值220.481711 tok/s直接复用；不重复native/NativeSD/HF。
+  具体记录：scripts/cdb_av/release_records/current_closed_20261129.json
+
+历史有限认证对照
+  codex/cdb-av-350-dev-20261127 / b07bd6394f1b4090af993996643868f6df701f4b
+  runtime d6eb6bd0d358b116245fc2384f779cbc65ddb7c7
+  旧认证范围、失败和冻结哈希保留；不能与当前工作线混用。
+
+唯一任务清单
+  1. 本轮HTTP有限验收已通过，本索引与分类清单提供统一项目入口。
+  2. 下一阶段可做算法方案；算法修改从明确基线建立独立实验分支。
+  3. 多前端/多GPU/任意平台/长期压力扩展另列待办，不无限阻塞算法开工。
+  不重复已通过native或无相关改动的基础组件测试。
+
+GitHub 历史分支与PR
+  本次盘点82条远端分支：39条历史祖先、39条独立待审、4条工作/参考入口。
+  11个开放PR中2个头提交已在当前历史中，其余9个需要独立评审。
+  祖先关系不等价于功能仍启用或已验收；本次不删除分支、不关闭PR、不改main。
+  完整逐项清单见同目录 BRANCH_CATALOG.json。
+
+代码和数据边界
+  vllm/、csrc/：运行代码；tests/：回归；scripts/cdb_av/：开发与复现工具。
+  scripts/cdb_av/release_records/：小型提交记录；docs/cdb_av/：技术说明。
+  模型权重、完整候选二进制、逐请求/服务器日志留服务器，以清单和哈希引用。
+  本机项目统一入口是 outputs/PROJECT_INDEX.html；当前状态、报告、薄证据和历史
+  分别位于 outputs/current、reports、evidence、archive。
+  旧工具/临时文件统一进入 work/archive，新的活动工作只放 work/active。

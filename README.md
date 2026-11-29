@@ -1,3 +1,6 @@
+> **CDB-AV project:** [Current baseline, validation, data, and branch map](docs/cdb_av/PROJECT_INDEX.txt).
+> The current CDB work line is `codex/cdb-av-base-audit-20261128`; upstream documentation follows below.
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
