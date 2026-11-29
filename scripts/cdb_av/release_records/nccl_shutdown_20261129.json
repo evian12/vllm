@@ -1,0 +1,80 @@
+{
+  "execution_source_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+  "runtime_source_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+  "previous_runtime_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+  "finding_id": "INFRA-009",
+  "finding": "Dedicated singleton UniProc EngineCore exits without explicitly destroying its owned modelparallel/world groups",
+  "priority": "P2",
+  "baseline": {
+    "CPU_failed": 9,
+    "CPU_passed": 7,
+    "tests_at_baseline": 16,
+    "real_Gloo_new_group_retained_after_entrypoint": true,
+    "previous_GPU_NCCL_warnings": {
+      "B_llama_1024": 1,
+      "B_qwen_1024": 1,
+      "B_llama_4096": 1,
+      "B_qwen_4096": 1,
+      "C_llama_4096": 1,
+      "C_qwen_4096": 1
+    },
+    "scope": "Old service processes still released GPU on exit;no cross-process GPU leak alleged"
+  },
+  "fix_scope": "Exact UniProcExecutor,synchronous,original DP/world size1,no preexisting torch dist owner;processentry finally only",
+  "ownership_exclusions": [
+    "preexistingdist",
+    "external_launcher",
+    "other/subclass executors",
+    "originalDP>1",
+    "nonzero originalDP rank",
+    "worldsize>1",
+    "async scheduling"
+  ],
+  "CPU_passed": 887,
+  "CPU_skipped": 16,
+  "CPU_subtests_passed": 29,
+  "targeted_new_CPU_tests": 17,
+  "existing_cleanup_CPU_tests": 10,
+  "workflow_tests": 43,
+  "real_singleton_Gloo_ownership_subprocesses": 2,
+  "requests": 136,
+  "output_tokens": 40688,
+  "AR_tokens": 0,
+  "failed_requests": 0,
+  "NCCL_warning_count": 0,
+  "actual_NCCL_shutdown_ledgers": 4,
+  "post_actual_Worker_host_failures": 2,
+  "clean_candidate": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/nccl_shutdown_20261129/candidate_B",
+  "candidate_manifest_sha256": "08d5336198d55f18c0bd9749f3deae91f66ad968040196f19da29963fd0e7d7a",
+  "candidate_file_count": 4081,
+  "diagnostic_overlay": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/nccl_shutdown_20261129/diagnostic_overlay",
+  "diagnostic_overlay_manifest_sha256": "9fe1cf5df13270efa6883a699dfeeefba3ac1da5bfc7772f74fc5d14db703464",
+  "clean_candidate_services": 2,
+  "clean_candidate_requests": 8,
+  "clean_candidate_output_tokens": 16384,
+  "diagnostic_overlay_services": 4,
+  "generated_artifacts_unchanged": 10,
+  "full_model_hashes_verified_this_iteration": true,
+  "small_C_rebuild_inherited_from_deployment": true,
+  "remaining_owned_processes": [],
+  "GPU3_compute_processes": [],
+  "GPU2_health_http": 200,
+  "frozen_manifest_hashes": {
+    "RELEASE.json": "63ba9de2c6bc706baf33dabef6db88d17cf63bada5b6544e03fbe01c64d6106f",
+    "payload/PACKAGE.json": "502052e58738a0e5476c4d9366aeaea0c2092cb31a9036b00f3a7dd6175aa37a"
+  },
+  "production_lifecycle_code_changed": true,
+  "algorithm_and_hot_loop_changes": false,
+  "performance_qualification": false,
+  "comprehensive_infrastructure_accepted": false,
+  "limitations": [
+    "Singleton synchronous UniProc process only;no multiGPU/DP/external launcher/async cleanup certification",
+    "Injected host exception follows actual WorkerWrapper.shutdown return;not an internal Worker/CUDA kernel/poisoned context fault",
+    "Pinned same-host external interpreter/site/models/CUDA;not fresh-venv/cross-host or full CUDA rebuild",
+    "No new TPS gain/full current performance or unbounded soak claim"
+  ],
+  "changed_method_ASTs": [
+    "EngineCoreProc.run_engine_core"
+  ],
+  "evidence_remote": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/nccl_shutdown_20261129"
+}
