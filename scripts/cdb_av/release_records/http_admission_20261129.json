@@ -1,0 +1,78 @@
+{
+  "execution_source_commit": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+  "runtime_source_commit": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+  "previous_runtime_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+  "finding_id": "INFRA-010",
+  "finding": "Missing explicit per-API-worker admission,wire-body and receive-deadline controls for bounded deployment",
+  "classification": "Deployment hardening capability;old CLI didnotpromise these total limits",
+  "baseline_CPU_failed": 11,
+  "baseline_CPU_passed": 4,
+  "preserved_harness_failures": [
+    "BASELINE_HARNESS_UNSUPPORTED_ASYNC.log",
+    "FIX_VALIDATE_HARNESS_QUOTING.log"
+  ],
+  "new_HTTP_CPU_passed": 19,
+  "HTTP_regression_passed": 72,
+  "HTTP_regression_nonapplicable_skipped": 1,
+  "CPU_passed": 907,
+  "CPU_skipped": 16,
+  "CPU_subtests_passed": 29,
+  "workflow_tests": 44,
+  "deployment_tests": 11,
+  "current_options": {
+    "per_API_worker_inflight": 128,
+    "max_wire_body_bytes": 4194304,
+    "total_receive_timeout_s": 30
+  },
+  "lifecycle": "Credit acquired before body read and released in finally after downstream ASGI returns;covers SSE final send,cancellation,handler failures",
+  "health_bypass": "GET/HEAD /health,/metrics only",
+  "legacy_CLI_defaults_disabled": true,
+  "normal_requests": 64,
+  "normal_tokens": 12152,
+  "AR_tokens": 0,
+  "failed_normal_requests": 0,
+  "real_TCP_capacity_reclaim_cycles": 4,
+  "held_request_credits_per_cycle": 128,
+  "expected_rejections": {
+    "declared_oversize_413": 2,
+    "chunked_oversize_413": 2,
+    "slow_body_408": 2,
+    "primary_capacity_503": 4
+  },
+  "unmodified_algorithm_scheduler_worker_paths": true,
+  "changed_production_paths": [
+    "vllm/entrypoints/http_resource_limits.py",
+    "vllm/entrypoints/openai/api_server.py",
+    "vllm/entrypoints/openai/cli_args.py"
+  ],
+  "native_services_launched": 0,
+  "remaining_owned_processes": [],
+  "GPU3_compute_processes": [],
+  "GPU2_health_http": 200,
+  "frozen_manifest_hashes": {
+    "RELEASE.json": "63ba9de2c6bc706baf33dabef6db88d17cf63bada5b6544e03fbe01c64d6106f",
+    "payload/PACKAGE.json": "502052e58738a0e5476c4d9366aeaea0c2092cb31a9036b00f3a7dd6175aa37a"
+  },
+  "generated_artifacts_unchanged": 10,
+  "package": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/http_admission_20261129/candidate_B",
+  "package_manifest_sha256": "b98bb88c7d22ab1d7c4d4aeea18cf879b6b1c4a3e594c1c6f120b2296e809418",
+  "single_GPU_stage_base_ready": true,
+  "algorithm_design_can_start": true,
+  "algorithm_modification_requires_explicit_direction": true,
+  "comprehensive_infrastructure_accepted": false,
+  "comprehensive_freeze": false,
+  "new_TPS_gain_proven": false,
+  "last_measured_closed_performance": {
+    "runtime_source_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+    "mean_TPS": 350.9940619330735,
+    "scope": "Before new HTTP middleware;not a fresh measurement of this frontend configuration"
+  },
+  "limits": [
+    "Per API worker,not aggregate across multiple APIworkers",
+    "HTTP credit not logical engine request/batch multiplicity",
+    "Wire body limit before JSON doesnot assert a Python/native RSS or open-socket/FD upper bound",
+    "SSE credit/cancellation lifetime tested at actual ASGI boundary;wire saturation uses incomplete bodies,not 128 active model streams",
+    "No new native/nativeSD/HF rerun or TPS claim;future algorithm comparisons use one explicitbase onbotharms"
+  ],
+  "evidence_remote": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/http_admission_20261129"
+}
