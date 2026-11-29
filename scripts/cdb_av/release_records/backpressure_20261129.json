@@ -1,0 +1,261 @@
+{
+  "title": "Finite actual TCP/ASGI backpressure and API CPU audit",
+  "review": {
+    "completed": true,
+    "at": 1795918113.9401581,
+    "execution_source_commit": "189309950634bf0b005920f0a6e1f900c8b95301",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "models": {
+      "llama": {
+        "cases": [
+          {
+            "case": "default_resume",
+            "mode": "default",
+            "action": "resume",
+            "delivered_full_tokens": 384,
+            "delivered_partial_tokens": 0,
+            "ASGI_pauses": 0,
+            "ASGI_drains": 0,
+            "drain_total_wall_s": 0,
+            "max_observed_transport_buffer_bytes": 0,
+            "max_live_held_payload_tokens": 3,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1229279232,
+            "max_sampled_RSS": 1230315520,
+            "TCP_max_receiver_window_limited_ms": 9160.0,
+            "TCP_max_notsent_bytes": 28085,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 1518
+          },
+          {
+            "case": "constrained_resume",
+            "mode": "constrained",
+            "action": "resume",
+            "delivered_full_tokens": 384,
+            "delivered_partial_tokens": 0,
+            "ASGI_pauses": 1,
+            "ASGI_drains": 1,
+            "drain_total_wall_s": 10.180103302001953,
+            "max_observed_transport_buffer_bytes": 8440,
+            "max_live_held_payload_tokens": 178,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1230315520,
+            "max_sampled_RSS": 1230376960,
+            "TCP_max_receiver_window_limited_ms": 11642.0,
+            "TCP_max_notsent_bytes": 5604,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 1518
+          },
+          {
+            "case": "constrained_close",
+            "mode": "constrained",
+            "action": "close",
+            "delivered_full_tokens": 0,
+            "delivered_partial_tokens": 9,
+            "ASGI_pauses": 1,
+            "ASGI_drains": 1,
+            "drain_total_wall_s": 10.192259073257446,
+            "max_observed_transport_buffer_bytes": 8390,
+            "max_live_held_payload_tokens": 178,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1230376960,
+            "max_sampled_RSS": 1230401536,
+            "TCP_max_receiver_window_limited_ms": 11651.0,
+            "TCP_max_notsent_bytes": 5605,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 1518
+          }
+        ],
+        "normal_output_tokens": 6844,
+        "recovery_output_tokens": 6076,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0,
+        "all_collectors_finalized": true,
+        "max_held_tokens_from_every_put": 178,
+        "max_held_outputs_per_collector": 1,
+        "final_KV_free": 1518,
+        "close_abort_EngineCore_events": 0,
+        "close_abort_before_request_states": [],
+        "API_CPU_profile_summary": {
+          "timer": "time.thread_time",
+          "scope": "API mainthread only,tokenID input,noGPU orwaiting-walltime attribution",
+          "raw_profile_self_cpu_s": 9.155168349000006,
+          "diagnostic_tick_inclusive_cpu_s": 6.827750771000001,
+          "raw_minus_tick_estimate_s": 2.327417578000005,
+          "main_loop_thread_cpu_delta_s": 9.176671838,
+          "process_user_system_delta_s": 9.337539,
+          "sampled_wall_s": 19.798766613006592
+        }
+      },
+      "qwen": {
+        "cases": [
+          {
+            "case": "default_resume",
+            "mode": "default",
+            "action": "resume",
+            "delivered_full_tokens": 2048,
+            "delivered_partial_tokens": 0,
+            "ASGI_pauses": 0,
+            "ASGI_drains": 0,
+            "drain_total_wall_s": 0,
+            "max_observed_transport_buffer_bytes": 0,
+            "max_live_held_payload_tokens": 3,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1159004160,
+            "max_sampled_RSS": 1160179712,
+            "TCP_max_receiver_window_limited_ms": 8983.0,
+            "TCP_max_notsent_bytes": 61907,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 651
+          },
+          {
+            "case": "constrained_resume",
+            "mode": "constrained",
+            "action": "resume",
+            "delivered_full_tokens": 2048,
+            "delivered_partial_tokens": 0,
+            "ASGI_pauses": 2,
+            "ASGI_drains": 1,
+            "drain_total_wall_s": 10.079275369644165,
+            "max_observed_transport_buffer_bytes": 10424,
+            "max_live_held_payload_tokens": 847,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1160179712,
+            "max_sampled_RSS": 1160196096,
+            "TCP_max_receiver_window_limited_ms": 12193.0,
+            "TCP_max_notsent_bytes": 6144,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 651
+          },
+          {
+            "case": "constrained_close",
+            "mode": "constrained",
+            "action": "close",
+            "delivered_full_tokens": 0,
+            "delivered_partial_tokens": 9,
+            "ASGI_pauses": 1,
+            "ASGI_drains": 1,
+            "drain_total_wall_s": 10.087325811386108,
+            "max_observed_transport_buffer_bytes": 8360,
+            "max_live_held_payload_tokens": 879,
+            "max_live_collectors": 1,
+            "RSS_at_first_sample": 1160196096,
+            "max_sampled_RSS": 1160224768,
+            "TCP_max_receiver_window_limited_ms": 12186.0,
+            "TCP_max_notsent_bytes": 6144,
+            "all_frontend_collectors_finalized": true,
+            "all_engine_owners_empty": true,
+            "KV_free_restored": 651
+          }
+        ],
+        "normal_output_tokens": 12288,
+        "recovery_output_tokens": 8192,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0,
+        "all_collectors_finalized": true,
+        "max_held_tokens_from_every_put": 879,
+        "max_held_outputs_per_collector": 1,
+        "final_KV_free": 651,
+        "close_abort_EngineCore_events": 2,
+        "close_abort_before_request_states": [
+          {
+            "cmpl-bp-qwen-constrained_close-0-a42296aa": {
+              "status": "RUNNING",
+              "outputs": 1127
+            }
+          },
+          {}
+        ],
+        "API_CPU_profile_summary": {
+          "timer": "time.thread_time",
+          "scope": "API mainthread only,tokenID input,noGPU orwaiting-walltime attribution",
+          "raw_profile_self_cpu_s": 36.324365138000005,
+          "diagnostic_tick_inclusive_cpu_s": 20.758935912000002,
+          "raw_minus_tick_estimate_s": 15.565429226000003,
+          "main_loop_thread_cpu_delta_s": 37.000914508,
+          "process_user_system_delta_s": 38.178430999999996,
+          "sampled_wall_s": 107.59937262535095
+        }
+      }
+    },
+    "cases_passed": 6,
+    "constrained_real_ASGI_backpressure_cases": 4,
+    "complete_normal_output_tokens": 19132,
+    "recovery_output_tokens": 14268,
+    "normal_failed_requests": 0,
+    "AR_tokens": 0,
+    "new_product_defect_reproduced": false,
+    "production_code_changes": false,
+    "performance_qualification": false,
+    "CPU_TCP_fixture_passed": true,
+    "owned_group_kills": 0,
+    "limits": [
+      "Finite original-budget per-request envelope,notglobaladmissionmemory bound orallTCPclient behavior",
+      "Constrainedserver buffers areprivate faultfixture;defaultserver control retained unchanged",
+      "TCP receiver-window pressure can occur withoutASGI writepause whenkernel sendbuffer holdswhole finite response",
+      "One coalescedRequestOutput canholdremainingbudget;constantcontainer count doesnotmeanconstantpayloadbytes",
+      "SampledRSS mayretain allocator memory;this isnotlong-soak leakage proof orinstantaneouspeak bound",
+      "API mainthread profile includes instrumentation;noactualtextinputtokenization/allthreadCPU certification",
+      "No currentfullperformance qualification ornewTPS gain;algorithm/frozenbudgets unchanged"
+    ],
+    "next": [
+      "NaturalKVpressure/progress andGPU-work/Drop/Reset fault boundaries",
+      "Broader asynchronousfrontend/thread andtexttokenization attribution;chooseimplementation candidates onlyfromevidence",
+      "Isolateddeployment,declaredresource/APIcontracts,current sameGPU native/fullprotocolperformance"
+    ]
+  },
+  "private_diagnostic_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/backpressure_20261129",
+  "private_script_sha256": {
+    "raw_client.py": "9fbabf0d9a5e90b9b5c3d2a797f1813bbd779ad097c76140cd44dd5a79c2d69d",
+    "transport_fixture.py": "96883a7f37b98f811d04485febda5e068368cb183534b3c027165a242942f372",
+    "cleanup_trace_probe.py": "1511ed9b0d6bbeea98e384297cc78a2af1b39ff866a0bd3b5669b52d9e73ea9c",
+    "backpressure_probe.py": "ec663fa0276e6e5eea314f0347b6fcc173d023919a36548f26dd672cdc104ba8",
+    "build_review.py": "f90e5ff0d1b4053dc14bd7b549241d450bd37c05cf5cd5dad84739b0d602d510",
+    "rpc_sse_probe.py": "8fa70de35094aa811a68694356c7090c1622028fecc2cebc764fbe021b869a62",
+    "run_gate.py": "317c91e749cd2dc88dd711cbd4cbe1616bebec61359b978090537916536b2460",
+    "final_checkpoint.py": "4b653bbc0774cb5549d1393893179e694f14e0624a4462eabafe84841fe8e43b",
+    "shared_gate.py": "f78cf461614ec0f7d2c459ad2e6b4fb531692585325ebe99720a3a6d46c0385c"
+  },
+  "production_code_changed": false,
+  "source_implementation_status": "Existing coalescing RequestOutputCollector, ASGI flow control and transactional abort; no new runtime implementation",
+  "CPU_validation": {
+    "execution_source_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+    "passed": 860,
+    "skipped": 16,
+    "subtests_passed": 27,
+    "full_rerun_this_iteration": false,
+    "inherited_by_code_and_test_byte_identity": true,
+    "additional_real_TCP_CPU_fixture_cases": 1,
+    "fixture_is_CDB_model_test": false
+  },
+  "GPU_functional_status": "Two real model services; six finite read-stall/transport scenarios plus original-budget recovery passed",
+  "GPU_performance_status": "Not run; no throughput gain claim; private profiling is invasive",
+  "CPU_profile_status": "API main thread time.thread_time profiles only; probe tick cost separated; not clean production cost or text tokenization/all-thread coverage",
+  "profiles": [
+    "llama_1024",
+    "qwen_4096"
+  ],
+  "model_dtype_backend": "Real Llama 8B/1B and Qwen 8B/1.7B; BF16/FA2; TP/PP/DP=1; synchronous UniExecutor",
+  "immutable_rules": "H=8, K cap=8, HF, acceptance, verification, queue policy and frozen prompts/output budgets/seed/numeric gates unchanged",
+  "transport_scope": "Client raw socket SO_RCVBUF requested 4096 (actual 8192); default server unchanged; private constrained new connections use SO_SNDBUF requested 4096 (actual 8192), transport high8192/low4096; no forced pause_writing call",
+  "resource_contract": "One coalesced output container per request can hold remaining token budget; observed finite envelope is not a global admission memory bound",
+  "reproduction": [
+    "Use clean execution source 189309950634bf0b005920f0a6e1f900c8b95301 and frozen payload referenced by manifests; runtime byte identity501e434",
+    "Copy run_gate.py, shared_gate.py, raw_client.py, backpressure_probe.py, rpc_sse_probe.py, cleanup_trace_probe.py, transport_fixture.py and PLAN.json into a fresh directory; verify script SHA256",
+    "With port18136 free, CUDA_VISIBLE_DEVICES= /home/yypan/CDB-AV/.venv/bin/python transport_fixture.py validates the private realTCP instrumentation without GPU; not CDB model evidence",
+    "Verify GPU3 idle, run /home/yypan/CDB-AV/.venv/bin/python run_gate.py; driver holds both GPU3 locks, records manifests and only terminates its owned API process groups",
+    "Copy build_review.py and run after RESULT.json exists; retain raw client token IDs, ss snapshots, flow-control events, collector weakref lifetime and EngineCore snapshots",
+    "Read API_CPU_ANALYSIS.json with raw pstats and explicit diagnostic tick costs; never use raw private JSON sampler cost as a production hotspot or TPS improvement",
+    "Use a new result directory for each independent run; do not overwrite this evidence"
+  ],
+  "acceptance": {
+    "comprehensive_infrastructure_accepted": false,
+    "ready_for_comprehensive_freeze": false,
+    "current_source_performance_qualified": false
+  }
+}
