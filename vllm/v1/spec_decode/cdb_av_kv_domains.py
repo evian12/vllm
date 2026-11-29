@@ -53,13 +53,22 @@ def validate_layout_records(records, num_blocks, block_size):
 
 
 def worker_domain_layout(runner):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
     config = runner.kv_cache_config
-    if (len(config.kv_cache_groups) != 1 or runner.shared_kv_cache_layers
-            or not isinstance(config.kv_cache_groups[0].kv_cache_spec,
-                              FullAttentionSpec)):
+    if len(config.kv_cache_groups) != 1 or runner.shared_kv_cache_layers:
         raise ValueError('Model domains require one unshared full-attention group')
     group = config.kv_cache_groups[0]
+    spec = group.kv_cache_spec
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        members = spec.kv_cache_specs
+        full_attention = (set(members) == set(group.layer_names)
+                          and all(isinstance(s, FullAttentionSpec)
+                                  and s.block_size == spec.block_size
+                                  for s in members.values()))
+    else:
+        full_attention = isinstance(spec, FullAttentionSpec)
+    if not full_attention:
+        raise ValueError('Model domains require every layer to use full attention')
     draft_names = set(runner.drafter.attn_layer_names)
     if not draft_names or not draft_names.issubset(group.layer_names):
         raise ValueError('Draft layer domain is missing or ambiguous')

@@ -165,3 +165,18 @@ def test_reset_waits_for_worker_ack_and_frees_only_draft_domain(queue):
     q.reset()
     assert target.get_num_free_blocks()==38 and draft.get_num_free_blocks()==39
     assert not q.cached_leases
+
+
+@pytest.mark.parametrize('invalid', [False, True])
+def test_worker_uniform_full_attention_with_different_model_head_sizes(invalid):
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    t=torch.zeros((2,10,16,1,32));d=torch.zeros((2,10,16,1,16))
+    a=FullAttentionSpec(block_size=16,num_kv_heads=1,head_size=32,dtype=t.dtype)
+    b=FullAttentionSpec(block_size=32 if invalid else 16,num_kv_heads=1,head_size=16,dtype=d.dtype)
+    spec=UniformTypeKVCacheSpecs(block_size=16,kv_cache_specs={'t':a,'d':b})
+    runner=State(kv_cache_config=State(num_blocks=10,kv_cache_groups=[State(layer_names=['t','d'],kv_cache_spec=spec)]),
+        shared_kv_cache_layers={},drafter=State(attn_layer_names=['d']),
+        compilation_config=State(static_forward_context={'t':State(kv_cache=[t]),'d':State(kv_cache=[d])}))
+    if invalid:
+        with pytest.raises(ValueError,match='full attention'):worker_domain_layout(runner)
+    else:validate_layout_ack(worker_domain_layout(runner),10,16)
