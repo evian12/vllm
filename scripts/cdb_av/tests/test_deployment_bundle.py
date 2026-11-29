@@ -28,7 +28,7 @@ class DeploymentTests(unittest.TestCase):
         (self.root/'source/vllm/__init__.py').write_text('marker="relocated-source"\n')
         (self.root/'runtime/sitecustomize.py').write_text('import os\nos.environ["BOOTSTRAP_HOOK"]="installed"\n')
         (self.root/'tools/deployment_bootstrap.py').write_bytes(TOOL.with_name('deployment_bootstrap.py').read_bytes())
-        self.dependencies = dict(stdlib=sysconfig.get_path('stdlib'), site_packages=str(self.root/'deps'))
+        self.dependencies = dict(stdlib=sysconfig.get_path('stdlib'), site_packages=str(self.root/'deps'), interpreter=sys._base_executable)
         bundle.write(self.root/'DEPENDENCIES.json', self.dependencies)
         (self.root/'python').write_text('#!/bin/sh\nROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec '+shlex.quote(sys.executable)+' -S "$ROOT/tools/deployment_bootstrap.py" "$@"\n')
         (self.root/'python').chmod(0o755)
@@ -104,6 +104,11 @@ class DeploymentTests(unittest.TestCase):
         p = self.run_bootstrap('-c', 'import vllm')
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('resolve exclusively', p.stderr)
+
+    def test_bootstrap_applies_optimized_interpreter_flag(self):
+        p = self.run_bootstrap('-O', '-c', 'import sys; print(sys.flags.optimize)')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), '1')
 
     def test_real_spawn_child_uses_same_relocated_bootstrap(self):
         (self.root/'source/spawn_helper.py').write_text('def report(q):\n import vllm,os,sys\n q.put([vllm.__file__,os.environ.get("BOOTSTRAP_HOOK"),sys.flags.no_site,sys.executable])\n')

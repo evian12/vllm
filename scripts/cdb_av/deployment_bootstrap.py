@@ -51,10 +51,17 @@ def configure(root):
 
 def main():
     root = Path(__file__).resolve().parent.parent
-    configure(root)
+    declared = configure(root)
     args = sys.argv[1:]
-    while args and args[0] in ('-S', '-s', '-B', '-u', '-E'):
-        args.pop(0)
+    optimize = 0
+    while args and args[0] in ('-S', '-s', '-B', '-u', '-E', '-O', '-OO'):
+        flag = args.pop(0)
+        if flag in ('-O', '-OO'):
+            optimize = max(optimize, len(flag)-1)
+    if sys.flags.optimize < optimize:
+        interpreter = declared['interpreter']
+        os.execv(interpreter, [interpreter, '-S', '-'+('O'*optimize),
+                              str(Path(__file__).resolve()), *args])
     if not args:
         raise RuntimeError('Expected -m, -c or an explicit Python script')
     if args[0] == '-m' and len(args) >= 2:
