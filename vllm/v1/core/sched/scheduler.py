@@ -480,6 +480,11 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if (getattr(p2, 'safe_kv_enabled', False) is True
+                    and not p2.target_allocation_fits_kv(request, num_new_tokens)):
+                req_index += 1
+                continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -804,8 +809,19 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
-                if (getattr(p2, 'reserved_kv_enabled', False)
-                        and not p2.target_admission_fits_kv(request)):
+                if getattr(p2, 'safe_kv_enabled', False) is True:
+                    # Bound the number of resident requests as well as execution
+                    # rows, so a resource-safe finisher cannot be hidden behind
+                    # an unbounded frozen Ready/Carry population.
+                    fits = (len(self.running) < self.max_num_running_reqs
+                            and p2.target_allocation_fits_kv(
+                                request, num_new_tokens,
+                                computed=num_computed_tokens,
+                                lookahead=effective_lookahead_tokens))
+                else:
+                    fits = (not getattr(p2, 'reserved_kv_enabled', False)
+                            or p2.target_admission_fits_kv(request))
+                if not fits:
                     self.encoder_cache_manager.free(request)
                     break
 

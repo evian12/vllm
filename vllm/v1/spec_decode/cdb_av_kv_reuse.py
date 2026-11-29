@@ -750,6 +750,106 @@ class ReuseDraftSession(PersistentDraftSession):
 
 class ReuseDraftQueue(PersistentDraftQueue):
     @property
+    def safe_kv_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') == 'safe_sequence'
+
+    def _validate_safe_kv_profile(self):
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        scheduler = self.s
+        manager = scheduler.kv_cache_manager
+        groups = manager.kv_cache_config.kv_cache_groups
+        if (not self.reserved_kv_enabled or not self.draft_wait_enabled
+                or manager.enable_caching or scheduler.connector is not None
+                or len(groups) != 1
+                or not isinstance(groups[0].kv_cache_spec, FullAttentionSpec)
+                or groups[0].kv_cache_spec.block_size != self.block_size
+                or os.getenv('CDB_AV_REUSE_VALIDATE') == '1'
+                or getattr(self.engine, 'async_scheduling', False)
+                or scheduler.max_num_scheduled_tokens <
+                   scheduler.max_num_running_reqs * (self.max_k + 1)):
+            raise RuntimeError('Safe KV sequence requires synchronous single-pool '
+                               'full-attention, progress reservation, Draft wait, '
+                               'no prefix cache/connector/audit, and full Ready token capacity')
+
+    def _safe_kv_claims(self, candidate=None):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+        manager = self.s.kv_cache_manager
+        requests = list(self.s.running)
+        if candidate is not None and all(r is not candidate for r in requests):
+            if any(r.request_id == candidate.request_id for r in requests):
+                raise RuntimeError('KV candidate request identity mismatch')
+            requests.append(candidate)
+        claims = []
+        for request in requests:
+            rid = request.request_id
+            end = request.num_prompt_tokens + request.max_tokens
+            def pages(tokens):
+                return (min(tokens, self.s.max_model_len) + self.block_size - 1) // self.block_size
+            target_blocks, = manager.get_blocks(rid).blocks
+            draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+            claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
+                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
+                                  pages(end+self.max_k)))
+        return claims
+
+    def _safe_kv_order(self):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
+        order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                              self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
+        if order is None:
+            raise RuntimeError('Safe KV sequence invariant lost')
+        return {rid: i for i, rid in enumerate(order)}
+
+    def target_allocation_fits_kv(self, request, num_new_tokens, *,
+                                 computed=None, lookahead=None):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        if computed is None:
+            computed = request.num_computed_tokens
+        if lookahead is None:
+            lookahead = self.s.num_lookahead_tokens
+        tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
+        pages = (tokens+self.block_size-1)//self.block_size
+        claims = self._safe_kv_claims(request)
+        claim = next(c for c in claims if c.request_id == request.request_id)
+        order = sequence_after_growth(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
+            request.request_id, target=max(0, pages-claim.target),
+            margin=2*self.s.max_num_running_reqs)
+        if order is None and not self.s.running:
+            raise RuntimeError('Safe KV reservation cannot fit one request')
+        return order is not None
+
+    def draft_allocation_fits_kv(self, request, extra):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        return sequence_after_growth(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self._safe_kv_claims(), request.request_id, draft=extra,
+            margin=2*self.s.max_num_running_reqs) is not None
+
+    def begin_target_schedule(self, token_budget=None):
+        if self.safe_kv_enabled:
+            # The resource proof must have a scheduling opportunity. Preserve
+            # original request order among feasible finishers; blocked requests
+            # cannot occupy every Ready slot ahead of the progress request.
+            order = self._safe_kv_order()
+            self.s.running.sort(key=lambda request: order[request.request_id])
+        return super().begin_target_schedule(token_budget)
+
+    def draft_plan_requests(self):
+        requests = super().draft_plan_requests()
+        if self.safe_kv_enabled:
+            order = self._safe_kv_order()
+            requests.sort(key=lambda request: order[request.request_id])
+        return requests
+
+    def draft_wait_reason(self, request):
+        reason = super().draft_wait_reason(request)
+        if self.safe_kv_enabled and reason == 'kv_resource':
+            # Resource contention is waiting, never permission for AR fallback.
+            return None
+        return reason
+
+    @property
     def reserved_kv_enabled(self):
         return os.getenv('CDB_AV_RESERVE_KV_FOR_PROGRESS') == '1'
 
@@ -803,6 +903,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.history_pages=set();self.replayed=set();self.replay_blocks=[]
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
+        self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        if self._kv_reservation_policy not in ('complete', 'safe_sequence'):
+            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete or safe_sequence')
+        if self.safe_kv_enabled:
+            self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
         self._audit_cleanup_safe = True
         self._audit_staged = False
@@ -1017,6 +1122,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
             if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
                 self.discard_cached([rid] if cached else [],'capacity_fallback');continue
+
+            if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
+                continue
 
             # Stage all fallible work before transferring cached lease ownership,
             # publishing an active lease, or consuming the commit certificate.

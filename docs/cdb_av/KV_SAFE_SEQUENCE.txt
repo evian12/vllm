@@ -1,0 +1,41 @@
+CDB single-pool safe KV sequence (experimental, opt-in)
+
+Enable CDB_AV_KV_RESERVATION_POLICY=safe_sequence together with the existing
+CDB_AV_RESERVE_KV_FOR_PROGRESS=1, KV reuse and Draft wait. The default complete
+reservation policy is unchanged. HF threshold/K policy/Kmax and fixed H are
+unchanged. The frozen baseline tag and native comparisons are not modified.
+
+At each new Target allocation (both running and waiting passes) and private
+Draft lease growth, project the exact next allocation. Each resident request
+retains maximum claims covering its complete output budget, Target lookahead
+and private Draft context. Actual held Target and Draft pages are subtracted
+from its claim. With free pages minus the existing 2*capacity margin as work,
+find a request whose remaining need fits, hypothetically finish it and return
+its held pages, then repeat. Grant only if a complete sequence exists.
+
+For one fungible full-attention page pool this finish-order test is exact:
+completing any currently feasible request cannot decrease available work.
+Induction over granted allocations preserves a finish order. Freeing pages or
+reducing the resident set cannot destroy it. This does not prove arbitrary
+schedulers fair: the implementation also visits feasible finishers first in
+Target scheduling and Draft preparation, bounds resident count by the existing
+Target row capacity and requires enough Target tokens for all Ready rows.
+An unfinished Active/Carry still owns its already allocated window capacity;
+it can finish its fixed-K segment without acquiring new pages. Unsafe growth
+waits; it cannot borrow the margin or cause a resource-based AR fallback.
+
+All existing Worker ACK-before-free, context/candidate provenance and rollback
+rules remain. Failed ownership transactions fail closed, not speculative free.
+Candidates that cannot fit alone are rejected rather than queued forever.
+
+Scope: synchronous single shared full-attention pool, no automatic prefix
+cache, KV connector, audit-copy lease or async scheduling. Other allocations
+not represented by a resident claim remain conservatively charged against
+free space; they are not hypothetically reclaimed. Actual model execution,
+pressure/cancellation correctness and performance need separate GPU gates.
+
+Tests include exhaustive comparison against all finish-order permutations,
+adversarial allocation trajectories, exact boundaries, queue integration and
+actual Scheduler rejection without allocations/preemption. CPU success is
+not a GPU correctness or throughput result. The feature remains opt-in until
+relevant GPU functionality and paired CDB performance justify adoption.
