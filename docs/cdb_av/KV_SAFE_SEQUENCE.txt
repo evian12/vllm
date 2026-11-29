@@ -46,3 +46,14 @@ Project commands (after activating the pinned environment):
 The default KV_POLICY=complete is unchanged. The launcher clears inherited
 CDB variables: use this explicit option, not a shell-only CDB override. It
 rejects safe_sequence when the verified package lacks the implementation.
+
+Finite layout/numerical diagnostic (2026-11-29):
+Worker byte-range checks found disjoint Target/Draft KV regions for the tested
+Qwen/Llama profiles. Reusing block numbers across model domains is therefore a
+separate allocator candidate; it has not been implemented or benchmarked.
+First-divergence checks validated input/position/slot mapping on 16 Qwen
+contexts. Isolated references repeated exactly, while concurrent fresh-prefix
+references changed argmax on 7/16 contexts. This demonstrates numerical shape
+sensitivity; it is not a universal tokenwise-equivalence certificate.
+The default remains complete. See the finite diagnostic record:
+scripts/cdb_av/release_records/kv_layout_numeric_20261129.json
