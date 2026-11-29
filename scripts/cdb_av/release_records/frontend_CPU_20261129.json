@@ -1,0 +1,1218 @@
+{
+  "title": "API and text-tokenizer CPU attribution with measured observer controls",
+  "review": {
+    "completed": true,
+    "at": 1795924472.5636985,
+    "execution_source_commit": "aa55d46ca425804239ea8ff83143b3a2c8419336",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "models": {
+      "llama": {
+        "profile": "llama_1024",
+        "complete_frozen_output_tokens": 30380,
+        "complete_synthetic_text_output_tokens": 7680,
+        "total_output_tokens": 38060,
+        "text_token_reference_matched": true,
+        "phases": {
+          "warmup_off_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.216810999999999,
+            "control_thread_CPU_s": 0.108415187,
+            "API_process_minus_control_CPU_s": 1.108395812999999,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.18242195737327171,
+            "stage_wall_s": 20.67860198020935,
+            "client_stream_wall_s": 20.582339635118842,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "warmup_off_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.3012970000000008,
+            "control_thread_CPU_s": 0.025040930000000003,
+            "API_process_minus_control_CPU_s": 0.2762560700000008,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.17985421223958387,
+            "stage_wall_s": 4.388444662094116,
+            "client_stream_wall_s": 4.338164239190519,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off0_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.214541000000004,
+            "control_thread_CPU_s": 0.10357261299999998,
+            "API_process_minus_control_CPU_s": 1.1109683870000042,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.18284535664911195,
+            "stage_wall_s": 18.916328191757202,
+            "client_stream_wall_s": 18.83022735454142,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off0_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.32711699999999944,
+            "control_thread_CPU_s": 0.02664198000000001,
+            "API_process_minus_control_CPU_s": 0.3004750199999994,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.1956217578124996,
+            "stage_wall_s": 4.453703165054321,
+            "client_stream_wall_s": 4.391591927967966,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "on1_frozen_ids": {
+            "profile": true,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.1752730000000016,
+            "control_thread_CPU_s": 0.10259688900000002,
+            "API_process_minus_control_CPU_s": 1.0726761110000016,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.17654313874259409,
+            "stage_wall_s": 18.869200944900513,
+            "client_stream_wall_s": 18.79435678664595,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "input_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 32,
+                "inclusive_CPU_s": 0.0068211870000105534
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 562,
+                "inclusive_CPU_s": 0.02057279900000175
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 561,
+                "inclusive_CPU_s": 0.13555501700000505
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 562,
+                "inclusive_CPU_s": 0.06356056499999063
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 2078,
+                "inclusive_CPU_s": 0.034620376000027875
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 2078,
+                "inclusive_CPU_s": 0.04718493600000784
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 2078,
+                "inclusive_CPU_s": 0.034620376000027875
+              },
+              "metrics_record": {
+                "calls": 562,
+                "inclusive_CPU_s": 0.06356056499999063
+              },
+              "IPC_decode": {
+                "calls": 562,
+                "inclusive_CPU_s": 0.02057279900000175
+              },
+              "SSE_model_dump_json": {
+                "calls": 2078,
+                "inclusive_CPU_s": 0.04718493600000784
+              },
+              "output_processor": {
+                "calls": 561,
+                "inclusive_CPU_s": 0.13555501700000505
+              },
+              "input_processor": {
+                "calls": 32,
+                "inclusive_CPU_s": 0.0068211870000105534
+              }
+            }
+          },
+          "on1_synthetic_text": {
+            "profile": true,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.366703000000002,
+            "control_thread_CPU_s": 0.02575795000000003,
+            "API_process_minus_control_CPU_s": 0.34094505000000197,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.2219694335937513,
+            "stage_wall_s": 4.448974370956421,
+            "client_stream_wall_s": 4.369999715127051,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "tokenizer_worker",
+                "python_thread_ident": 135199339738688,
+                "native_tid": 3113963,
+                "thread_name": "ThreadPoolExecutor-2_0",
+                "calls": 1,
+                "inclusive_CPU_s": 0.0007896599999999998
+              },
+              {
+                "label": "input_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 16,
+                "inclusive_CPU_s": 0.0034803289999985054
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 107,
+                "inclusive_CPU_s": 0.004416392000017311
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 106,
+                "inclusive_CPU_s": 0.029828919000005172
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 107,
+                "inclusive_CPU_s": 0.015149282000006536
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 346,
+                "inclusive_CPU_s": 0.008246619000020772
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 346,
+                "inclusive_CPU_s": 0.01067748900001142
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 346,
+                "inclusive_CPU_s": 0.008246619000020772
+              },
+              "metrics_record": {
+                "calls": 107,
+                "inclusive_CPU_s": 0.015149282000006536
+              },
+              "tokenizer_worker": {
+                "calls": 1,
+                "inclusive_CPU_s": 0.0007896599999999998
+              },
+              "IPC_decode": {
+                "calls": 107,
+                "inclusive_CPU_s": 0.004416392000017311
+              },
+              "SSE_model_dump_json": {
+                "calls": 346,
+                "inclusive_CPU_s": 0.01067748900001142
+              },
+              "output_processor": {
+                "calls": 106,
+                "inclusive_CPU_s": 0.029828919000005172
+              },
+              "input_processor": {
+                "calls": 16,
+                "inclusive_CPU_s": 0.0034803289999985054
+              }
+            },
+            "tokenizer_worker_context_ids": [
+              3113963
+            ]
+          },
+          "on2_frozen_ids": {
+            "profile": true,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.3257399999999988,
+            "control_thread_CPU_s": 0.10536183399999999,
+            "API_process_minus_control_CPU_s": 1.2203781659999988,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.20085223271889383,
+            "stage_wall_s": 19.029279708862305,
+            "client_stream_wall_s": 18.943247992545366,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "input_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 32,
+                "inclusive_CPU_s": 0.007313010000002507
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 562,
+                "inclusive_CPU_s": 0.023309184000037675
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 561,
+                "inclusive_CPU_s": 0.15034903099998687
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 562,
+                "inclusive_CPU_s": 0.07293062999999833
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 2078,
+                "inclusive_CPU_s": 0.04212197900000447
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 2078,
+                "inclusive_CPU_s": 0.055011415999986824
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 2078,
+                "inclusive_CPU_s": 0.04212197900000447
+              },
+              "metrics_record": {
+                "calls": 562,
+                "inclusive_CPU_s": 0.07293062999999833
+              },
+              "IPC_decode": {
+                "calls": 562,
+                "inclusive_CPU_s": 0.023309184000037675
+              },
+              "SSE_model_dump_json": {
+                "calls": 2078,
+                "inclusive_CPU_s": 0.055011415999986824
+              },
+              "output_processor": {
+                "calls": 561,
+                "inclusive_CPU_s": 0.15034903099998687
+              },
+              "input_processor": {
+                "calls": 32,
+                "inclusive_CPU_s": 0.007313010000002507
+              }
+            }
+          },
+          "on2_synthetic_text": {
+            "profile": true,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.3193109999999999,
+            "control_thread_CPU_s": 0.025940955999999904,
+            "API_process_minus_control_CPU_s": 0.293370044,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.19099612239583333,
+            "stage_wall_s": 4.3947296142578125,
+            "client_stream_wall_s": 4.339347328990698,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "tokenizer_worker",
+                "python_thread_ident": 135199339738688,
+                "native_tid": 3113963,
+                "thread_name": "ThreadPoolExecutor-2_0",
+                "calls": 1,
+                "inclusive_CPU_s": 0.0007930150000000002
+              },
+              {
+                "label": "input_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 16,
+                "inclusive_CPU_s": 0.003050969000002013
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 107,
+                "inclusive_CPU_s": 0.003993662000009834
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 106,
+                "inclusive_CPU_s": 0.026427192000001654
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 107,
+                "inclusive_CPU_s": 0.014244330000011018
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 346,
+                "inclusive_CPU_s": 0.006613912000004163
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 135227485501248,
+                "native_tid": 3103815,
+                "thread_name": "MainThread",
+                "calls": 346,
+                "inclusive_CPU_s": 0.008637055999999532
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 346,
+                "inclusive_CPU_s": 0.006613912000004163
+              },
+              "metrics_record": {
+                "calls": 107,
+                "inclusive_CPU_s": 0.014244330000011018
+              },
+              "tokenizer_worker": {
+                "calls": 1,
+                "inclusive_CPU_s": 0.0007930150000000002
+              },
+              "IPC_decode": {
+                "calls": 107,
+                "inclusive_CPU_s": 0.003993662000009834
+              },
+              "SSE_model_dump_json": {
+                "calls": 346,
+                "inclusive_CPU_s": 0.008637055999999532
+              },
+              "output_processor": {
+                "calls": 106,
+                "inclusive_CPU_s": 0.026427192000001654
+              },
+              "input_processor": {
+                "calls": 16,
+                "inclusive_CPU_s": 0.003050969000002013
+              }
+            },
+            "tokenizer_worker_context_ids": [
+              3113963
+            ]
+          },
+          "off3_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.160461999999998,
+            "control_thread_CPU_s": 0.09875250299999994,
+            "API_process_minus_control_CPU_s": 1.061709496999998,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.17473823189598386,
+            "stage_wall_s": 18.697064876556396,
+            "client_stream_wall_s": 18.665572706609964,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off3_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.29460599999999904,
+            "control_thread_CPU_s": 0.022887956000000043,
+            "API_process_minus_control_CPU_s": 0.271718043999999,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.176899768229166,
+            "stage_wall_s": 4.33539342880249,
+            "client_stream_wall_s": 4.2823251048102975,
+            "final_KV_free": 1518,
+            "all_CPU_Worker_owners_empty": true
+          }
+        },
+        "overhead_screen": {
+          "frozen_ids": {
+            "off_mean_API_CPU_s_per1000tokens": 0.1787917942725479,
+            "on_mean_API_CPU_s_per1000tokens": 0.18869768573074397,
+            "profiler_CPU_ratio": 1.055404620209223,
+            "profiler_CPU_increment_percent": 5.54046202092231,
+            "off_mean_client_wall_s": 18.747900030575693,
+            "on_mean_client_wall_s": 18.868802389595658,
+            "profiler_client_wall_ratio": 1.0064488480748663,
+            "paired_CPU_ratios": [
+              0.9655325241941359,
+              1.1494464064307048
+            ],
+            "profiler_screen_CPU_overhead_within10pct": true,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          },
+          "synthetic_text": {
+            "off_mean_API_CPU_s_per1000tokens": 0.1862607630208328,
+            "on_mean_API_CPU_s_per1000tokens": 0.2064827779947923,
+            "profiler_CPU_ratio": 1.1085683030928941,
+            "profiler_CPU_increment_percent": 10.85683030928941,
+            "off_mean_client_wall_s": 4.3369585163891315,
+            "on_mean_client_wall_s": 4.354673522058874,
+            "profiler_client_wall_ratio": 1.00408466108283,
+            "paired_CPU_ratios": [
+              1.1346868368625207,
+              1.079685543445179
+            ],
+            "profiler_screen_CPU_overhead_within10pct": false,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          }
+        }
+      },
+      "qwen": {
+        "profile": "qwen_1024",
+        "complete_frozen_output_tokens": 30380,
+        "complete_synthetic_text_output_tokens": 7680,
+        "total_output_tokens": 38060,
+        "text_token_reference_matched": true,
+        "phases": {
+          "warmup_off_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.376800000000002,
+            "control_thread_CPU_s": 0.147799758,
+            "API_process_minus_control_CPU_s": 1.229000242000002,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.20227127090190947,
+            "stage_wall_s": 26.7125346660614,
+            "client_stream_wall_s": 26.589510415680707,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "warmup_off_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.35773499999999814,
+            "control_thread_CPU_s": 0.02954632700000001,
+            "API_process_minus_control_CPU_s": 0.3281886729999981,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.21366450065104045,
+            "stage_wall_s": 5.392057657241821,
+            "client_stream_wall_s": 5.351254972629249,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off0_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.2987290000000025,
+            "control_thread_CPU_s": 0.11921705100000002,
+            "API_process_minus_control_CPU_s": 1.1795119490000023,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.19412639055299577,
+            "stage_wall_s": 23.653254747390747,
+            "client_stream_wall_s": 23.563563550822437,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off0_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.36122400000000177,
+            "control_thread_CPU_s": 0.02642437200000003,
+            "API_process_minus_control_CPU_s": 0.33479962800000174,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.21796850781250113,
+            "stage_wall_s": 5.29228949546814,
+            "client_stream_wall_s": 5.243669182993472,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "on1_frozen_ids": {
+            "profile": true,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.3821280000000007,
+            "control_thread_CPU_s": 0.11829772700000002,
+            "API_process_minus_control_CPU_s": 1.2638302730000006,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.20800366573403567,
+            "stage_wall_s": 23.57877230644226,
+            "client_stream_wall_s": 23.45865653268993,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "input_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 32,
+                "inclusive_CPU_s": 0.007663702000002104
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 711,
+                "inclusive_CPU_s": 0.024356941999995385
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 537,
+                "inclusive_CPU_s": 0.14784256199999923
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 711,
+                "inclusive_CPU_s": 0.07702948999997794
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 1942,
+                "inclusive_CPU_s": 0.039100017000054166
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 1942,
+                "inclusive_CPU_s": 0.05068639400002617
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 1942,
+                "inclusive_CPU_s": 0.039100017000054166
+              },
+              "metrics_record": {
+                "calls": 711,
+                "inclusive_CPU_s": 0.07702948999997794
+              },
+              "IPC_decode": {
+                "calls": 711,
+                "inclusive_CPU_s": 0.024356941999995385
+              },
+              "SSE_model_dump_json": {
+                "calls": 1942,
+                "inclusive_CPU_s": 0.05068639400002617
+              },
+              "output_processor": {
+                "calls": 537,
+                "inclusive_CPU_s": 0.14784256199999923
+              },
+              "input_processor": {
+                "calls": 32,
+                "inclusive_CPU_s": 0.007663702000002104
+              }
+            }
+          },
+          "on1_synthetic_text": {
+            "profile": true,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.3938730000000028,
+            "control_thread_CPU_s": 0.026321770999999994,
+            "API_process_minus_control_CPU_s": 0.3675512290000028,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.2392911647135435,
+            "stage_wall_s": 5.147284030914307,
+            "client_stream_wall_s": 5.116217724047601,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "tokenizer_worker",
+                "python_thread_ident": 131556553193024,
+                "native_tid": 3144406,
+                "thread_name": "ThreadPoolExecutor-2_0",
+                "calls": 1,
+                "inclusive_CPU_s": 0.001098412
+              },
+              {
+                "label": "input_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 16,
+                "inclusive_CPU_s": 0.0046546349999996295
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 260,
+                "inclusive_CPU_s": 0.00748417099999088
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 90,
+                "inclusive_CPU_s": 0.027060082999996737
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 260,
+                "inclusive_CPU_s": 0.01959993899999546
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 301,
+                "inclusive_CPU_s": 0.006313713000002608
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 301,
+                "inclusive_CPU_s": 0.008712573999998696
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 301,
+                "inclusive_CPU_s": 0.006313713000002608
+              },
+              "metrics_record": {
+                "calls": 260,
+                "inclusive_CPU_s": 0.01959993899999546
+              },
+              "tokenizer_worker": {
+                "calls": 1,
+                "inclusive_CPU_s": 0.001098412
+              },
+              "IPC_decode": {
+                "calls": 260,
+                "inclusive_CPU_s": 0.00748417099999088
+              },
+              "SSE_model_dump_json": {
+                "calls": 301,
+                "inclusive_CPU_s": 0.008712573999998696
+              },
+              "output_processor": {
+                "calls": 90,
+                "inclusive_CPU_s": 0.027060082999996737
+              },
+              "input_processor": {
+                "calls": 16,
+                "inclusive_CPU_s": 0.0046546349999996295
+              }
+            },
+            "tokenizer_worker_context_ids": [
+              3144406
+            ]
+          },
+          "on2_frozen_ids": {
+            "profile": true,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.365371999999998,
+            "control_thread_CPU_s": 0.12394497699999996,
+            "API_process_minus_control_CPU_s": 1.2414270229999982,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.2043164948979589,
+            "stage_wall_s": 23.339118242263794,
+            "client_stream_wall_s": 23.308278815820813,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "input_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 32,
+                "inclusive_CPU_s": 0.007895434999996453
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 711,
+                "inclusive_CPU_s": 0.02461632100003719
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 537,
+                "inclusive_CPU_s": 0.14496706999999276
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 711,
+                "inclusive_CPU_s": 0.07542150799996428
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 1942,
+                "inclusive_CPU_s": 0.03741264099995867
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 1942,
+                "inclusive_CPU_s": 0.049554377999989185
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 1942,
+                "inclusive_CPU_s": 0.03741264099995867
+              },
+              "metrics_record": {
+                "calls": 711,
+                "inclusive_CPU_s": 0.07542150799996428
+              },
+              "IPC_decode": {
+                "calls": 711,
+                "inclusive_CPU_s": 0.02461632100003719
+              },
+              "SSE_model_dump_json": {
+                "calls": 1942,
+                "inclusive_CPU_s": 0.049554377999989185
+              },
+              "output_processor": {
+                "calls": 537,
+                "inclusive_CPU_s": 0.14496706999999276
+              },
+              "input_processor": {
+                "calls": 32,
+                "inclusive_CPU_s": 0.007895434999996453
+              }
+            }
+          },
+          "on2_synthetic_text": {
+            "profile": true,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.3713199999999981,
+            "control_thread_CPU_s": 0.028614933999999925,
+            "API_process_minus_control_CPU_s": 0.34270506599999817,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.2231152773437488,
+            "stage_wall_s": 5.290961027145386,
+            "client_stream_wall_s": 5.221415187232196,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true,
+            "CPU_scopes": [
+              {
+                "label": "tokenizer_worker",
+                "python_thread_ident": 131556553193024,
+                "native_tid": 3144406,
+                "thread_name": "ThreadPoolExecutor-2_0",
+                "calls": 1,
+                "inclusive_CPU_s": 0.0006360109999999997
+              },
+              {
+                "label": "input_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 16,
+                "inclusive_CPU_s": 0.003060795999996202
+              },
+              {
+                "label": "IPC_decode",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 260,
+                "inclusive_CPU_s": 0.006421518000006898
+              },
+              {
+                "label": "output_processor",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 90,
+                "inclusive_CPU_s": 0.022362889999991253
+              },
+              {
+                "label": "metrics_record",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 260,
+                "inclusive_CPU_s": 0.016627814999994328
+              },
+              {
+                "label": "SSE_model_construct",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 301,
+                "inclusive_CPU_s": 0.004912723000007446
+              },
+              {
+                "label": "SSE_model_dump_json",
+                "python_thread_ident": 131585503139648,
+                "native_tid": 3133215,
+                "thread_name": "MainThread",
+                "calls": 301,
+                "inclusive_CPU_s": 0.006834615000006039
+              }
+            ],
+            "scope_by_label": {
+              "SSE_model_construct": {
+                "calls": 301,
+                "inclusive_CPU_s": 0.004912723000007446
+              },
+              "metrics_record": {
+                "calls": 260,
+                "inclusive_CPU_s": 0.016627814999994328
+              },
+              "tokenizer_worker": {
+                "calls": 1,
+                "inclusive_CPU_s": 0.0006360109999999997
+              },
+              "IPC_decode": {
+                "calls": 260,
+                "inclusive_CPU_s": 0.006421518000006898
+              },
+              "SSE_model_dump_json": {
+                "calls": 301,
+                "inclusive_CPU_s": 0.006834615000006039
+              },
+              "output_processor": {
+                "calls": 90,
+                "inclusive_CPU_s": 0.022362889999991253
+              },
+              "input_processor": {
+                "calls": 16,
+                "inclusive_CPU_s": 0.003060795999996202
+              }
+            },
+            "tokenizer_worker_context_ids": [
+              3144406
+            ]
+          },
+          "off3_frozen_ids": {
+            "profile": false,
+            "kind": "frozen_ids",
+            "requests": 32,
+            "output_tokens": 6076,
+            "whole_API_process_CPU_s": 1.2734149999999973,
+            "control_thread_CPU_s": 0.11779693000000002,
+            "API_process_minus_control_CPU_s": 1.1556180699999974,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.19019388907175733,
+            "stage_wall_s": 23.38955855369568,
+            "client_stream_wall_s": 23.304820643737912,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          },
+          "off3_synthetic_text": {
+            "profile": false,
+            "kind": "synthetic_text",
+            "requests": 16,
+            "output_tokens": 1536,
+            "whole_API_process_CPU_s": 0.4006340000000028,
+            "control_thread_CPU_s": 0.028717642000000043,
+            "API_process_minus_control_CPU_s": 0.3719163580000028,
+            "API_process_minus_control_CPU_s_per1000tokens": 0.24213304557291848,
+            "stage_wall_s": 5.102856159210205,
+            "client_stream_wall_s": 5.064383478835225,
+            "final_KV_free": 651,
+            "all_CPU_Worker_owners_empty": true
+          }
+        },
+        "overhead_screen": {
+          "frozen_ids": {
+            "off_mean_API_CPU_s_per1000tokens": 0.19216013981237656,
+            "on_mean_API_CPU_s_per1000tokens": 0.20616008031599728,
+            "profiler_CPU_ratio": 1.0728555907447306,
+            "profiler_CPU_increment_percent": 7.285559074473058,
+            "off_mean_client_wall_s": 23.434192097280174,
+            "on_mean_client_wall_s": 23.38346767425537,
+            "profiler_client_wall_ratio": 0.997835452452799,
+            "paired_CPU_ratios": [
+              1.0714857734773133,
+              1.0742537307330275
+            ],
+            "profiler_screen_CPU_overhead_within10pct": true,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          },
+          "synthetic_text": {
+            "off_mean_API_CPU_s_per1000tokens": 0.2300507766927098,
+            "on_mean_API_CPU_s_per1000tokens": 0.23120322102864616,
+            "profiler_CPU_ratio": 1.0050095216043358,
+            "profiler_CPU_increment_percent": 0.5009521604335765,
+            "off_mean_client_wall_s": 5.154026330914348,
+            "on_mean_client_wall_s": 5.168816455639899,
+            "profiler_client_wall_ratio": 1.00286962537169,
+            "paired_CPU_ratios": [
+              1.0978244844405889,
+              0.9214573616576327
+            ],
+            "profiler_screen_CPU_overhead_within10pct": true,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          }
+        }
+      }
+    },
+    "complete_frozen_output_tokens": 60760,
+    "complete_synthetic_text_output_tokens": 15360,
+    "total_output_tokens": 76120,
+    "complete_requests": 480,
+    "normal_failed_requests": 0,
+    "AR_tokens": 0,
+    "scoped_CPU_measurements": 8,
+    "CPU_scoped_fixture_passed": true,
+    "text_tokenizer_worker_attribution_verified": true,
+    "no_added_active_phase_JSON_sampler": true,
+    "production_code_changes": false,
+    "new_product_defect_reproduced": false,
+    "performance_qualification": false,
+    "owned_group_kills": 0,
+    "all_scoped_CPU_overhead_screens_within10pct": false,
+    "limits": [
+      "Scopetimer overhead measuredoff/on/on/off;two samplesperarm mayincludeorderdrift,notexactuniversaloverheadbound",
+      "CPUclock excludesawait/wait walltime;thread/contextinclusivefunctions overlap andmustnotbesummed",
+      "NativeRustinternalworkerthreads areoutsidePythoncallgraph;wholeprocessCPU includesthem,notnativeinstruction-levelattribution",
+      "Synthetictext diagnostic separatedfromunchangedfrozen tokenID workload;notfullfrozenarrival/performance acceptance",
+      "Sameprocesspairedcontrols haveorder/cache drift;twosamplesperarm arediagnostic,notstatisticalcertainty",
+      "Synchronousscopes coverselectedAPI stages,notalltransport/Python/nativeCPU;existingstrictauditobserverwriter retained;noTPSclaim"
+    ],
+    "next": [
+      "Chooseproductioncandidate onlyifuninstrumented costandsourceevidencejustifyit;otherwisecontinue deployment/resourcecontracts",
+      "Isolateddeployment/nativeartifact reproduction,explicitstoprestart/APIcontracts,andcurrent sameGPU fullprotocolperformance qualification"
+    ],
+    "historical_full_call_profiler": {
+      "complete_frozen_output_tokens": 60760,
+      "complete_synthetic_text_output_tokens": 15360,
+      "total_output_tokens": 76120,
+      "CPU_profiles": 8,
+      "all_profiler_CPU_overhead_screens_within10pct": false,
+      "evidence": "frontend_cpu_20261129/REVIEW.json",
+      "overhead_screens": {
+        "llama": {
+          "frozen_ids": {
+            "off_mean_API_CPU_s_per1000tokens": 0.16560752756747854,
+            "on_mean_API_CPU_s_per1000tokens": 0.61843255957867,
+            "profiler_CPU_ratio": 3.734326383966352,
+            "profiler_CPU_increment_percent": 273.4326383966352,
+            "off_mean_client_wall_s": 18.626916107721627,
+            "on_mean_client_wall_s": 18.700896410271525,
+            "profiler_client_wall_ratio": 1.0039716881808058,
+            "paired_CPU_ratios": [
+              3.9639226725099275,
+              3.5528384582506263
+            ],
+            "profiler_screen_CPU_overhead_within10pct": false,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          },
+          "synthetic_text": {
+            "off_mean_API_CPU_s_per1000tokens": 0.1955668818359375,
+            "on_mean_API_CPU_s_per1000tokens": 0.6189291686197921,
+            "profiler_CPU_ratio": 3.1647954030325867,
+            "profiler_CPU_increment_percent": 216.47954030325866,
+            "off_mean_client_wall_s": 4.292463259305805,
+            "on_mean_client_wall_s": 4.5475930902175605,
+            "profiler_client_wall_ratio": 1.059436695319092,
+            "paired_CPU_ratios": [
+              3.0819354656514366,
+              3.255810482276261
+            ],
+            "profiler_screen_CPU_overhead_within10pct": false,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          }
+        },
+        "qwen": {
+          "frozen_ids": {
+            "off_mean_API_CPU_s_per1000tokens": 0.19684160097103387,
+            "on_mean_API_CPU_s_per1000tokens": 0.6663970168696516,
+            "profiler_CPU_ratio": 3.385448063733819,
+            "profiler_CPU_increment_percent": 238.5448063733819,
+            "off_mean_client_wall_s": 23.221649140585214,
+            "on_mean_client_wall_s": 23.785731635522097,
+            "profiler_client_wall_ratio": 1.0242912332161207,
+            "paired_CPU_ratios": [
+              3.519266180447451,
+              3.248593111476911
+            ],
+            "profiler_screen_CPU_overhead_within10pct": false,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          },
+          "synthetic_text": {
+            "off_mean_API_CPU_s_per1000tokens": 0.22640214420572796,
+            "on_mean_API_CPU_s_per1000tokens": 0.6612951500651054,
+            "profiler_CPU_ratio": 2.920887310431995,
+            "profiler_CPU_increment_percent": 192.0887310431995,
+            "off_mean_client_wall_s": 5.114043950103223,
+            "on_mean_client_wall_s": 5.194170939736068,
+            "profiler_client_wall_ratio": 1.01566802913988,
+            "paired_CPU_ratios": [
+              2.9851412855152395,
+              2.8560965913798784
+            ],
+            "profiler_screen_CPU_overhead_within10pct": false,
+            "caution": "Twooff/twoon sameprocess controls screen observercost/orderdrift;notformalTPSgain orpreciseproductionfunctioncost"
+          }
+        }
+      },
+      "not_counted_in_current_total": true
+    }
+  },
+  "private_diagnostic_root": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/frontend_cpu_scoped_20261129",
+  "private_script_sha256": {
+    "cpu_probe.py": "cf7800d02bbca6c605a9a4fd97cce6e10891847996dba8aa1e0bbf80360aeacf",
+    "cleanup_trace_probe.py": "1511ed9b0d6bbeea98e384297cc78a2af1b39ff866a0bd3b5669b52d9e73ea9c",
+    "build_review.py": "cf930621aaa65c872c0c7f931fda3a24369eb83e000f655ef3cfce936affc61a",
+    "rpc_sse_probe.py": "8fa70de35094aa811a68694356c7090c1622028fecc2cebc764fbe021b869a62",
+    "run_gate.py": "7d6731b315ed604499a65e98d90bdd163eba712b60afe83c6915ae545aa7d58b",
+    "build_record.py": "2400d4d71a70323f900c2648ea3ff814cde543e15b56a580adc3a5a391e77f18",
+    "final_checkpoint.py": "d8aea147d37b84e84b9fe379ab5903cab040b8f14e0be00f260bc67638073fb6",
+    "shared_gate.py": "f78cf461614ec0f7d2c459ad2e6b4fb531692585325ebe99720a3a6d46c0385c",
+    "scoped_fixture.py": "7ed422afb98c7bd9fe94f3e6c1caffc4bf8555316c5d6ee8856a680862894d3c"
+  },
+  "full_call_profiler_root": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/frontend_cpu_20261129",
+  "full_call_profiler_script_sha256": {
+    "cpu_probe.py": "b20356af2a27212d864adfd8dd0e5957f3511939f4e34d71043252bda49e2c74",
+    "cleanup_trace_probe.py": "1511ed9b0d6bbeea98e384297cc78a2af1b39ff866a0bd3b5669b52d9e73ea9c",
+    "build_review.py": "c443d401b23e169fb3d63f7661c9f983af67122b9f5d21a636fefdad859f4869",
+    "rpc_sse_probe.py": "8fa70de35094aa811a68694356c7090c1622028fecc2cebc764fbe021b869a62",
+    "run_gate.py": "1b8bde175b3fce7b11ffa1f6ee30b7163fc566794346fb0b178d398c342c34e1",
+    "shared_gate.py": "f78cf461614ec0f7d2c459ad2e6b4fb531692585325ebe99720a3a6d46c0385c",
+    "profiler_fixture.py": "168d988b56ad539948deebcd37f36518e612a9cae0b561fd51055be77739be4f"
+  },
+  "tool_provenance": {
+    "package": "yappi",
+    "version": "1.7.6",
+    "scope": "Privatediagnosticdependencyonly,notinproductionvenv/repository",
+    "files": {
+      "yappi.py": "aa19cc0afa544ee8622333c9b3e48d070f8e9c6e55296cfa67f2eeebcb1d33e5",
+      "_yappi.cpython-311-x86_64-linux-gnu.so": "7b5ea5256e0bed71471971b03da586eb856d0f24d2ee54e31d3de36901658202",
+      "bin/yappi": "045e8de8a19429f2818806267b06e877c551567413c61a6307be45eef8b1bc85",
+      "yappi-1.7.6.dist-info/INSTALLER": "ceebae7b8927a3227e5303cf5e0f1f7b34bb542ad7250ac03fbcde36ec2f1508",
+      "yappi-1.7.6.dist-info/RECORD": "ace78f9f6e2b210204f5694dbd5afc7c3e45a841df3621c4acfbb872c355c55f",
+      "yappi-1.7.6.dist-info/entry_points.txt": "695888094201ba59ede643d2c72229029ace793d127296866a543a96138e2593",
+      "yappi-1.7.6.dist-info/REQUESTED": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "yappi-1.7.6.dist-info/top_level.txt": "61273f99582e84e94f97ed1f60e96aad22f3cb13d4b25f16dfae8b708444ccba",
+      "yappi-1.7.6.dist-info/METADATA": "2b21578b66a8df165193836cbe4ccf93395a9f3e1a4d28a73e0e5771ca9f3c6d",
+      "yappi-1.7.6.dist-info/WHEEL": "339c19aaf9b444fcf8df892cbd2da3caa1ca27d7ec6455c21fc265aef6c5b8db",
+      "yappi-1.7.6.dist-info/licenses/LICENSE": "2e4f645918b90463b18d277f7a4fc6f15c98b3004747f9306e37a5c4f4150b71"
+    }
+  },
+  "source_implementation_status": "No production code changes; selective synchronous CPU scopes are private diagnostics only",
+  "CPU_validation": {
+    "execution_source_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+    "passed": 860,
+    "skipped": 16,
+    "subtests_passed": 27,
+    "full_rerun_this_iteration": false,
+    "inherited_by_code_and_test_byte_identity": true,
+    "private_fixtures": "CPU Yappi thread/await clock sanity and selected main/worker CPU timer controls, separate from production suite"
+  },
+  "GPU_functional_status": "Two scoped services passed 480 complete requests; frozen tokenID60760 and separate synthetic text15360 tokens; strict0AR/0failure. Historical full-call services separately passed same counts",
+  "GPU_performance_status": "Not run; no production TPS gain or full performance qualification; off/on controls assess measurement cost only",
+  "scope": "Selected synchronous CPU scopes plus tokenizer executor work; not CPU across await, native instruction breakdown or all internal Rust threads",
+  "profiles": [
+    "llama_1024",
+    "qwen_1024"
+  ],
+  "execution": "Real BF16/FA2 target8B and actual Draft models; synchronous UniExecutor; original Target/Draft Graph flags",
+  "immutable_rules": "H=8, K cap=8, HF, acceptance, verification, queue policy, original frozen prompt/output budgets/seed/numeric gates unchanged; synthetic text diagnostic budget96 clearly separate",
+  "reproduction": [
+    "Use clean execution source aa55d46ca425804239ea8ff83143b3a2c8419336 and frozen payload recorded in per-service manifests; runtime identity501e434",
+    "Copy run_gate.py, shared_gate.py, cpu_probe.py, rpc_sse_probe.py, cleanup_trace_probe.py, scoped_fixture.py and PLAN.json into a new empty directory; verify script SHA256",
+    "Run CUDA_VISIBLE_DEVICES= /home/yypan/CDB-AV/.venv/bin/python scoped_fixture.py to validate private disabled/main/worker CPU timer behavior",
+    "Verify GPU3 idle; run /home/yypan/CDB-AV/.venv/bin/python run_gate.py; formal manifests precede launch, both GPU3 locks held, only owned API process groups stopped",
+    "Keep original ShareGPT token-ID full budgets and synthetic text dataset separate. Text reference is independent AutoTokenizer(target,use_fast,local_files_only).encode(add_special_tokens=True)",
+    "Warm both datasets then off/on/on/off in one service; record processCPU, separate control-threadCPU and stage wall time; preserve raw phase rows and strict output callback counts",
+    "Historical full-call profiler mode uses private Yappi1.7.6 with tool hashes and CPU clock fixture; do not call its inflated function times production cost",
+    "After both suites complete run build_review.py; preserve exact-reference text tokenization, selected scope coverage, observer cost ratios and quiescent ownership checks",
+    "Use a new evidence directory for independent reproduction; keep all raw server/request/profile data and source identities"
+  ],
+  "acceptance": {
+    "comprehensive_infrastructure_accepted": false,
+    "ready_for_comprehensive_freeze": false,
+    "current_source_performance_qualified": false
+  }
+}
