@@ -84,6 +84,21 @@ The launcher rejects older packages that lack the feature. See
 Higher admission can shift waiting into the output phase, so this option is
 experimental and does not replace the fixed research baseline.
 
+The experimental `model_domains` policy gives Draft an independent CPU block
+ledger over its already allocated model KV tensors. Worker byte-range checks
+reject aliases, and both domains retain complete future progress reservation.
+It keeps H, HF confidence, the K cap and verification semantics unchanged:
+
+```bash
+make plan PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=model_domains
+make serve PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=model_domains \
+  RUN_DIR="$PWD/runs/qwen-domains-example"
+```
+
+See [the model-domain contract](docs/cdb_av/KV_MODEL_DOMAINS.txt) and
+[the finite validation record](scripts/cdb_av/release_records/kv_model_domains_20261130.json).
+The default remains `complete`; finite screening does not replace the fixed baseline.
+
 ## History and upstream
 
 Old d6 limited acceptance remains a separate historical reference. Six fully incorporated, unreferenced branch aliases were archived and removed, and superseded PRs #3 and #4 were closed; their commits and discussion remain recoverable. Running or independently developed worktrees are preserved.

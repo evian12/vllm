@@ -27,3 +27,10 @@ The complete shared-pool and safe_sequence paths retain their previous
 allocators. This experimental policy does not replace the fixed baseline.
 CPU checks, GPU functionality and finite throughput results are recorded
 separately; CPU success is not GPU acceptance or a performance claim.
+
+Project entrypoint (after activating the pinned environment):
+  make plan PACKAGE=/path/to/verified/package PROFILE=qwen_4096 KV_POLICY=model_domains
+  make serve PACKAGE=/path/to/verified/package PROFILE=qwen_4096 KV_POLICY=model_domains RUN_DIR=/new/owned/run
+The launcher requires the verified package to contain the implementation.
+Inherited experimental overrides are cleared; choose the option explicitly.
+The finite validation record is scripts/cdb_av/release_records/kv_model_domains_20261130.json.

@@ -55,9 +55,24 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'safe_sequence')
         self.assertEqual((self.root/'PROFILES.json').read_bytes(),before)
 
+    def test_model_domains_requires_its_own_verified_implementation(self):
+        folder=self.root/'source/vllm/v1/spec_decode'
+        folder.mkdir(parents=True);(folder/'cdb_av_kv_safety.py').write_text('# older safe feature')
+        with self.assertRaisesRegex(ValueError, 'does not implement'):
+            self.call(inherited={},kv_policy='model_domains')
+        (folder/'cdb_av_kv_domains.py').write_text('# model domains feature')
+        before=(self.root/'PROFILES.json').read_bytes()
+        result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':'safe_sequence'},kv_policy='model_domains')
+        self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'model_domains')
+        self.assertEqual(result['environment']['CDB_AV_WINDOW_H'],'8')
+        self.assertEqual((self.root/'PROFILES.json').read_bytes(),before)
+        self.assertFalse((self.root/'run').exists())
+
     def test_default_policy_does_not_inherit_experimental_override(self):
-        result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':'safe_sequence'})
-        self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'complete')
+        for policy in ['safe_sequence','model_domains']:
+            with self.subTest(policy=policy):
+                result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':policy})
+                self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'complete')
 
     def test_unknown_policy_is_rejected_before_starting_a_service(self):
         with self.assertRaisesRegex(ValueError, 'Unknown KV'):
