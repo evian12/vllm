@@ -25,26 +25,6 @@
       "delete_authorized": false
     },
     {
-      "branch": "cdb-av-512-runner-fix-20261103",
-      "sha": "0d00d4de4bad3d4aad9e5a141d37e43fde855dfe",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1793698686,
-      "subject": "CDB-AV: never terminate pre-existing services in benchmark runner",
-      "URL": "https://github.com/evian12/vllm/tree/cdb-av-512-runner-fix-20261103",
-      "delete_authorized": false
-    },
-    {
-      "branch": "cdb-av-complete-runtime-20261103",
-      "sha": "4a8500ab6799ae3f8f10931df9596e7fa78f8118",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1793697341,
-      "subject": "CDB-AV: isolate 512-runner environment from stale flags",
-      "URL": "https://github.com/evian12/vllm/tree/cdb-av-complete-runtime-20261103",
-      "delete_authorized": false
-    },
-    {
       "branch": "cdb-av-core-hardening",
       "sha": "9ec450e58c91c8caec860eb182b52181b4a170a6",
       "category": "independent_or_not_incorporated_requires_review",
@@ -65,16 +45,6 @@
       "delete_authorized": false
     },
     {
-      "branch": "cdb-av-full-flow-review",
-      "sha": "dc3fbe9df729db735950f953b5ae4bd977a8a561",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1793520203,
-      "subject": "CDB-AV: complete runtime snapshot for architecture review",
-      "URL": "https://github.com/evian12/vllm/tree/cdb-av-full-flow-review",
-      "delete_authorized": false
-    },
-    {
       "branch": "cdb-av-h8-integration-work-20261103",
       "sha": "0de66a26e6b6c94139245745aeae09e18afbd440",
       "category": "independent_or_not_incorporated_requires_review",
@@ -92,16 +62,6 @@
       "commit_timestamp": 1793685773,
       "subject": "CDB-AV: suppress empty Ready admission traces",
       "URL": "https://github.com/evian12/vllm/tree/cdb-av-h8-runtime-20261103",
-      "delete_authorized": false
-    },
-    {
-      "branch": "cdb-av-intrawindow-admission-snapshot-20261103",
-      "sha": "e579e77d7bfc8f425da4ba6dd64db2dc4ede3757",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1793678677,
-      "subject": "CDB-AV: improve persistent KV reuse and reset safety",
-      "URL": "https://github.com/evian12/vllm/tree/cdb-av-intrawindow-admission-snapshot-20261103",
       "delete_authorized": false
     },
     {
@@ -372,16 +332,6 @@
       "commit_timestamp": 1795090067,
       "subject": "perf: add opt-in FA2 ragged Draft sequence-bound floor",
       "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-seq-bound-20261119",
-      "delete_authorized": false
-    },
-    {
-      "branch": "codex/cdb-draft-stage-profile-20261109",
-      "sha": "ed344ff4ae7d78e80bc242e54530b3a9d6801a70",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1794202649,
-      "subject": "docs: record matched Draft Graph diagnostic results and next benchmark",
-      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-stage-profile-20261109",
       "delete_authorized": false
     },
     {
@@ -735,16 +685,6 @@
       "delete_authorized": false
     },
     {
-      "branch": "codex/cdb-target-stage-profile-capped-20261109",
-      "sha": "f7213cb78f0f55a3463547e3d6b851233b884213",
-      "category": "historical_commit_is_ancestor_of_active",
-      "ancestor_of_active": true,
-      "commit_timestamp": 1794193289,
-      "subject": "fix: restrict Target Graph timing to warmed replay calls",
-      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-stage-profile-capped-20261109",
-      "delete_authorized": false
-    },
-    {
       "branch": "codex/cdb-verify-graph-20261120",
       "sha": "b2668720aa50b1e4e045c1db7d2ae6868b8f8df1",
       "category": "independent_or_not_incorporated_requires_review",
@@ -825,11 +765,11 @@
       "delete_authorized": false
     }
   ],
-  "branch_count": 82,
+  "branch_count": 76,
   "branch_categories": {
     "independent_or_not_incorporated_requires_review": 39,
-    "historical_commit_is_ancestor_of_active": 39,
     "older_integration_line": 1,
+    "historical_commit_is_ancestor_of_active": 33,
     "historical_frozen_reference": 1,
     "active_infrastructure_work": 1,
     "repository_default_upstream_entry": 1
@@ -856,30 +796,6 @@
       "head_sha": "0de66a26e6b6c94139245745aeae09e18afbd440",
       "head_commit_is_ancestor_of_active": false,
       "disposition": "retain_independent_research_or_review",
-      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
-      "closure_authorized": false
-    },
-    {
-      "number": 3,
-      "head": "cdb-av/optimize-kv-reuse-20261104",
-      "title": "Optimize accepted-prefix KV reuse and Draft-step overhead",
-      "draft": true,
-      "URL": "https://github.com/evian12/vllm/pull/3",
-      "head_sha": "934e83eb54cc3967a3053a5457e4e4293e370855",
-      "head_commit_is_ancestor_of_active": true,
-      "disposition": "review_for_historical_closure",
-      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
-      "closure_authorized": false
-    },
-    {
-      "number": 4,
-      "head": "cdb-av/fix-kv-reuse-diagnostics-20261104",
-      "title": "Expose precise KV reuse fallback diagnostics",
-      "draft": true,
-      "URL": "https://github.com/evian12/vllm/pull/4",
-      "head_sha": "846bcd14e4128b582dafb90da11a52b1e52e918e",
-      "head_commit_is_ancestor_of_active": true,
-      "disposition": "review_for_historical_closure",
       "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
       "closure_authorized": false
     },
@@ -968,6 +884,46 @@
       "closure_authorized": false
     }
   ],
-  "open_PR_count": 11,
-  "snapshot_note": "Branch/PR snapshot before documentation-only index commit;no branch deletion or PR closure"
+  "open_PR_count": 9,
+  "remote_mutations": "6fullyancestor/unreferenced branchrefs archived andremoved;PR3/4closed;no force/historyrewrite/defaultbranch change",
+  "pre_cleanup_branch_count": 82,
+  "pre_cleanup_open_PR_count": 11,
+  "closed_historical_PRs": [
+    {
+      "number": 3,
+      "head": "cdb-av/optimize-kv-reuse-20261104",
+      "title": "Optimize accepted-prefix KV reuse and Draft-step overhead",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/3",
+      "head_sha": "934e83eb54cc3967a3053a5457e4e4293e370855",
+      "head_commit_is_ancestor_of_active": true,
+      "disposition": "superseded_historical_closed",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "state": "closed"
+    },
+    {
+      "number": 4,
+      "head": "cdb-av/fix-kv-reuse-diagnostics-20261104",
+      "title": "Expose precise KV reuse fallback diagnostics",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/4",
+      "head_sha": "846bcd14e4128b582dafb90da11a52b1e52e918e",
+      "head_commit_is_ancestor_of_active": true,
+      "disposition": "superseded_historical_closed",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "state": "closed"
+    }
+  ],
+  "cleanup": {
+    "removed_remote_branch_refs": 6,
+    "closed_historical_PRs": [
+      3,
+      4
+    ],
+    "archive_tag": "archive/cdb-base-before-cleanup-20261129",
+    "force_push": false,
+    "history_rewrite": false,
+    "other_worktrees_preserved": true
+  },
+  "updated_after_cleanup_at": 1795938803.563979
 }

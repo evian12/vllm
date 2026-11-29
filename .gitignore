@@ -258,3 +258,6 @@ vllm/grpc/vllm_engine_pb2.pyi
 /.cdb_p1_backup_*/
 /p3_state_machine_backup/
 /cdb_*_results
+
+# CDB-AV local service output
+/runs/

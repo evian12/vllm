@@ -1,0 +1,35 @@
+{
+  "project": "CDB-AV",
+  "runtime_source_commit": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+  "phase": "single_GPU_research_baseline_ready",
+  "algorithm_work_ready": true,
+  "comprehensive_frozen": false,
+  "full_CPU": {
+    "source": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+    "passed": 907,
+    "skipped": 16,
+    "subtests": 29
+  },
+  "latest_developer_tools": {
+    "workflow_passed": 48,
+    "launch_profile_tests": 4,
+    "full_runtime_suite_not_repeated_for_tool_only_change": true,
+    "CI_pytest_passed": 54,
+    "CI_environment": "Fresh Python3.11 virtualenv with pytest8.3.5 only, pluginautoload disabled"
+  },
+  "current_work_branch": "codex/cdb-av-base-audit-20261128",
+  "upstream_branch": "main",
+  "data_policy": "Externalweights/nativeartifacts/rawlogs,pinnedmanifests;Gitcontainssource/tests/docs/smallrecords",
+  "cleanup": {
+    "remote_branches_before": 82,
+    "remote_branches_after": 76,
+    "closed_PRs": [
+      3,
+      4
+    ],
+    "open_PRs_after": 9,
+    "archive_tag": "archive/cdb-base-before-cleanup-20261129"
+  },
+  "next": "Algorithm-specific feature branch from fixedvalidatedbase;extended infrastructure work only forconcreteissue orrequest",
+  "project_baseline_tag": "cdb-av-base-20261129"
+}
