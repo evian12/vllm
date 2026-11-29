@@ -17,7 +17,11 @@ import msgspec
 import zmq
 
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.distributed import stateless_destroy_torch_distributed_process_group
+from vllm.distributed import (
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    stateless_destroy_torch_distributed_process_group,
+)
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -1169,10 +1173,24 @@ class EngineCoreProc(EngineCore):
         signal.signal(signal.SIGINT, signal_handler)
 
         engine_core: EngineCoreProc | None = None
+        owns_process_groups = False
         try:
             vllm_config: VllmConfig = kwargs["vllm_config"]
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
+            # This entry point owns a dedicated EngineCore process. Only clean
+            # global groups created here by the singleton UniProc executor;
+            # external launchers and preexisting distributed owners keep theirs.
+            import torch.distributed as dist
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+            owns_process_groups = (
+                kwargs.get("executor_class") is UniProcExecutor
+                and not data_parallel
+                and parallel_config.world_size == 1
+                and not vllm_config.scheduler_config.async_scheduling
+                and not dist.is_initialized()
+            )
             if data_parallel:
                 parallel_config.data_parallel_rank_local = local_dp_rank
                 set_process_title("EngineCore", f"DP{dp_rank}")
@@ -1218,8 +1236,17 @@ class EngineCoreProc(EngineCore):
                 engine_core._send_engine_dead()
             raise e
         finally:
-            if engine_core is not None:
-                engine_core.shutdown()
+            try:
+                if engine_core is not None:
+                    engine_core.shutdown()
+            finally:
+                # Also cover constructor and Worker shutdown failures. The world
+                # group gets its own attempt even when a subgroup cleanup fails.
+                if owns_process_groups:
+                    try:
+                        destroy_model_parallel()
+                    finally:
+                        destroy_distributed_environment()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
