@@ -68,8 +68,20 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertEqual((self.root/'PROFILES.json').read_bytes(),before)
         self.assertFalse((self.root/'run').exists())
 
+    def test_domain_sequence_requires_both_domain_and_vector_implementations(self):
+        folder=self.root/'source/vllm/v1/spec_decode';folder.mkdir(parents=True)
+        (folder/'cdb_av_kv_domains.py').write_text('# domains')
+        with self.assertRaisesRegex(ValueError,'does not implement'):
+            self.call(inherited={},kv_policy='domain_sequence')
+        (folder/'cdb_av_kv_domain_safety.py').write_text('# vector safety')
+        value=self.call(inherited={},kv_policy='domain_sequence')
+        self.assertEqual(value['environment']['CDB_AV_KV_RESERVATION_POLICY'],'domain_sequence')
+        (folder/'cdb_av_kv_domains.py').unlink()
+        with self.assertRaisesRegex(ValueError,'does not implement'):
+            self.call(inherited={},kv_policy='domain_sequence')
+
     def test_default_policy_does_not_inherit_experimental_override(self):
-        for policy in ['safe_sequence','model_domains']:
+        for policy in ['safe_sequence','model_domains','domain_sequence']:
             with self.subTest(policy=policy):
                 result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':policy})
                 self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'complete')

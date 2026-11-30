@@ -1,0 +1,19 @@
+Experimental two-domain completion sequence
+
+Explicit option: make plan PACKAGE=... PROFILE=qwen_4096 KV_POLICY=domain_sequence
+or launch_profile.py --kv-reservation-policy domain_sequence. Default complete and
+existing model_domains are unchanged. K/HF/H and generation rules are unchanged.
+
+Uses the same proven disjoint physical KV layout and independent Draft ledger.
+Admission projects actual Target prefill. Every Target/Draft growth must leave
+an independent two-resource completion order, with the existing8-page margin in
+EACH pool for Target capacity4. Target and Draft pages cannot be exchanged.
+Existing scheduler gates bound resident requests to4; running and Draft-wait
+ordering follow a feasible finisher, with full Ready verification capacity.
+Per-allocation safety is not permission to bypass ownership or Worker ACKs.
+Cancel/reset/rollback/release use existing model-domain lifecycle paths.
+
+Synchronous,single full-attention group,no prefix cache/connector/audit replay;
+actual Worker layout validation remains required. This is opt-in experimental.
+Implementation,CPU,GPU functionality and GPU performance acceptance must be
+reported separately. A mathematical order alone is not runtime acceptance.

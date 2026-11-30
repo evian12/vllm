@@ -13,12 +13,14 @@ from deployment_bundle import verify
 
 def plan(root, profile, gpu, port, seed, run_dir, inherited=None, kv_policy="complete"):
     manifest = verify(root)
-    if kv_policy not in ('complete', 'safe_sequence', 'model_domains'):
+    if kv_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence'):
         raise ValueError('Unknown KV reservation policy')
-    features = {'safe_sequence': 'cdb_av_kv_safety.py',
-                'model_domains': 'cdb_av_kv_domains.py'}
+    features = {'safe_sequence': ('cdb_av_kv_safety.py',),
+                'model_domains': ('cdb_av_kv_domains.py',),
+                'domain_sequence': ('cdb_av_kv_domains.py', 'cdb_av_kv_domain_safety.py')}
     if (kv_policy in features
-            and not (root/'source/vllm/v1/spec_decode'/features[kv_policy]).is_file()):
+            and not all((root/'source/vllm/v1/spec_decode'/name).is_file()
+                        for name in features[kv_policy])):
         raise ValueError('Deployment does not implement KV policy: '+kv_policy)
     profiles = json.loads((root/'PROFILES.json').read_text())
     if profile not in profiles:
@@ -48,7 +50,7 @@ def main():
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--run-dir',type=Path,required=True)
     parser.add_argument('--dry-run',action='store_true')
-    parser.add_argument('--kv-reservation-policy',choices=('complete','safe_sequence','model_domains'),default='complete')
+    parser.add_argument('--kv-reservation-policy',choices=('complete','safe_sequence','model_domains','domain_sequence'),default='complete')
     args=parser.parse_args();root=args.package.resolve();run_dir=args.run_dir.resolve()
     value=plan(root,args.profile,args.gpu,args.port,args.seed,run_dir,kv_policy=args.kv_reservation_policy)
     public={k:v for k,v in value.items() if k!='environment'}

@@ -751,11 +751,11 @@ class ReuseDraftSession(PersistentDraftSession):
 class ReuseDraftQueue(PersistentDraftQueue):
     @property
     def model_domains_enabled(self):
-        return getattr(self, '_kv_reservation_policy', 'complete') == 'model_domains'
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('model_domains', 'domain_sequence')
 
     @property
     def safe_kv_enabled(self):
-        return getattr(self, '_kv_reservation_policy', 'complete') == 'safe_sequence'
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('safe_sequence', 'domain_sequence')
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -798,8 +798,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _safe_kv_order(self):
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
-        order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                              self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
+        if self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
+            order = domain_safe_sequence(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+                margin=2*self.s.max_num_running_reqs)
+        else:
+            order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                                  self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
         if order is None:
             raise RuntimeError('Safe KV sequence invariant lost')
         return {rid: i for i, rid in enumerate(order)}
@@ -815,16 +822,31 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
-        order = sequence_after_growth(
-            self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
-            request.request_id, target=max(0, pages-claim.target),
-            margin=2*self.s.max_num_running_reqs)
+        if self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
+            order = domain_sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                target=max(0, pages-claim.target),
+                margin=2*self.s.max_num_running_reqs)
+        else:
+            order = sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
+                request.request_id, target=max(0, pages-claim.target),
+                margin=2*self.s.max_num_running_reqs)
         if order is None and not self.s.running:
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
 
     def draft_allocation_fits_kv(self, request, extra):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        if self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
+            return domain_sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+                request.request_id, draft=extra,
+                margin=2*self.s.max_num_running_reqs) is not None
         return sequence_after_growth(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
             self._safe_kv_claims(), request.request_id, draft=extra,
@@ -923,8 +945,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
-        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains'):
-            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence or model_domains')
+        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence'):
+            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains or domain_sequence')
         if self.safe_kv_enabled:
             self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
