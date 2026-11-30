@@ -619,26 +619,12 @@ class PersistentDraftQueue:
             raise RuntimeError("P2 Target scheduling began with in-flight verification")
         self.refresh_draft_wait()
 
-        from vllm.v1.spec_decode.cdb_av_config import (
-            select_ready_request_ids,
-        )
-
         running_ids = [req.request_id for req in self.s.running]
         ready_ids = list(self.ready)
         occupied = (set(self.leases) | set(self.inflight)
                     | set(getattr(self, "draft_wait", ())))
         non_ready_running = set(running_ids) - set(ready_ids) - occupied
-        selected = select_ready_request_ids(
-            running_ids,
-            ready_ids,
-            occupied,
-            self.s.max_num_running_reqs,
-            ready_token_costs={
-                rid: len(record["tokens"]) + 1
-                for rid, record in self.ready.items()
-            },
-            token_budget=token_budget,
-        )
+        selected = self.select_target_ready(running_ids, ready_ids, occupied, token_budget)
         eligible_ready_ids = {
             req.request_id
             for req in self.s.running
@@ -657,6 +643,13 @@ class PersistentDraftQueue:
             deferred=[rid for rid in ready_ids if rid not in set(selected)],
             token_budget=token_budget,
         )
+
+    def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
+        from vllm.v1.spec_decode.cdb_av_config import select_ready_request_ids
+        return select_ready_request_ids(
+            running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
+            ready_token_costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
+            token_budget=token_budget)
 
     def can_schedule_verify(self, request, num_new_tokens):
         """Require the complete candidate sequence in one Target forward."""
@@ -1444,6 +1437,7 @@ class PersistentDraftQueue:
                     if self._uses_mixed_prefill
                     else None
                 )
+                self._draft_admission_active_ids = frozenset(status['active_req_ids'])
                 try:
                     plans = self.plans()
                     if plans:
@@ -1474,6 +1468,7 @@ class PersistentDraftQueue:
                         ) from cleanup_error
                     raise
                 finally:
+                    self.__dict__.pop('_draft_admission_active_ids', None)
                     self._cdb_admit_limit = None
                     self._cdb_admit_token_limit = None
 

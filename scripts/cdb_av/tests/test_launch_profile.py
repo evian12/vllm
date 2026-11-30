@@ -80,8 +80,18 @@ class LaunchPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'does not implement'):
             self.call(inherited={},kv_policy='domain_sequence')
 
+    def test_domain_refill_requires_progress_implementation(self):
+        folder=self.root/'source/vllm/v1/spec_decode';folder.mkdir(parents=True)
+        for name in ['cdb_av_kv_domains.py','cdb_av_kv_domain_safety.py']:
+            (folder/name).write_text('# previous implementation')
+        with self.assertRaisesRegex(ValueError,'does not implement'):
+            self.call(inherited={},kv_policy='domain_refill')
+        (folder/'cdb_av_kv_progress.py').write_text('# progress implementation')
+        value=self.call(inherited={},kv_policy='domain_refill')
+        self.assertEqual(value['environment']['CDB_AV_KV_RESERVATION_POLICY'],'domain_refill')
+
     def test_default_policy_does_not_inherit_experimental_override(self):
-        for policy in ['safe_sequence','model_domains','domain_sequence']:
+        for policy in ['safe_sequence','model_domains','domain_sequence','domain_refill']:
             with self.subTest(policy=policy):
                 result=self.call(inherited={'CDB_AV_KV_RESERVATION_POLICY':policy})
                 self.assertEqual(result['environment']['CDB_AV_KV_RESERVATION_POLICY'],'complete')

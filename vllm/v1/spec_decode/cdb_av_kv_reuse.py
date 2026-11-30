@@ -751,11 +751,36 @@ class ReuseDraftSession(PersistentDraftSession):
 class ReuseDraftQueue(PersistentDraftQueue):
     @property
     def model_domains_enabled(self):
-        return getattr(self, '_kv_reservation_policy', 'complete') in ('model_domains', 'domain_sequence')
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('model_domains', 'domain_sequence', 'domain_refill')
 
     @property
     def safe_kv_enabled(self):
-        return getattr(self, '_kv_reservation_policy', 'complete') in ('safe_sequence', 'domain_sequence')
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('safe_sequence', 'domain_sequence', 'domain_refill')
+
+    @property
+    def progress_kv_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
+
+    @property
+    def preempt_protected(self):
+        protected = super().preempt_protected
+        progress = getattr(self, '_kv_progress_request_id', None)
+        if self.progress_kv_enabled and progress is not None:
+            protected = protected | {progress}
+        return protected
+
+    def _live_progress_id(self, claims):
+        progress = getattr(self, '_kv_progress_request_id', None)
+        return progress if any(c.request_id == progress for c in claims) else None
+
+    def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
+        if not self.progress_kv_enabled:
+            return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
+        from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
+        return select_progress_ready(
+            running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
+            costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
+            token_budget=token_budget, progress=getattr(self, '_kv_progress_request_id', None))
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -798,7 +823,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _safe_kv_order(self):
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
-        if self.model_domains_enabled:
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+            claims = self._safe_kv_claims()
+            order = progress_sequence(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims,
+                margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims))
+            if order is not None:
+                self._kv_progress_request_id = order[0] if order else None
+        elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
             order = domain_safe_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
@@ -822,7 +857,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
-        if self.model_domains_enabled:
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            order = progress_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                target=max(0, pages-claim.target), margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims))
+        elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
             order = domain_sequence_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
@@ -840,6 +882,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def draft_allocation_fits_kv(self, request, extra):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            claims = self._safe_kv_claims()
+            return progress_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                draft=extra, margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims)) is not None
         if self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
             return domain_sequence_after_growth(
@@ -945,8 +995,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
-        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence'):
-            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains or domain_sequence')
+        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
+            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.safe_kv_enabled:
             self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
@@ -1070,6 +1120,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (rid in self.leases or rid in self.ready or rid in self.inflight or req.status!=RequestStatus.RUNNING
                     or req.is_finished() or not req.num_output_tokens or req.spec_token_ids
                     or req.num_computed_tokens!=req.num_tokens-1):continue
+            if self.progress_kv_enabled:
+                from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
+                active = getattr(self, '_draft_admission_active_ids', self.carry)
+                if not can_refill_with_progress(
+                        self.s.max_num_running_reqs, active,
+                        [plan['req_id'] for plan in plans], rid,
+                        progress=getattr(self, '_kv_progress_request_id', None)):
+                    continue
             reason = self.unsupported_reason(req)
             if reason is not None:
                 emit(

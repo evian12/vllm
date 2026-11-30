@@ -810,10 +810,13 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if getattr(p2, 'safe_kv_enabled', False) is True:
-                    # Bound the number of resident requests as well as execution
-                    # rows, so a resource-safe finisher cannot be hidden behind
-                    # an unbounded frozen Ready/Carry population.
-                    fits = (len(self.running) < self.max_num_running_reqs
+                    # Older sequence policies bound logical residency because
+                    # their proof is not connected to Ready/Carry opportunities.
+                    # The progress policy protects those opportunities directly;
+                    # its residency is governed by safe growth, execution by the
+                    # existing per-tick row cap.
+                    fits = ((getattr(p2, 'progress_kv_enabled', False) is True
+                             or len(self.running) < self.max_num_running_reqs)
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,

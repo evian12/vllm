@@ -1,0 +1,15 @@
+Experimental domain_refill policy (not accepted by this implementation alone)
+
+Separate execution width4 from logical residency. Long and short requests may
+enter the existing persistent refill path while every actual Target/Draft growth
+preserves a stable feasible finisher and a completion sequence for the remainder.
+The same finisher retains priority until completion/cancel;both domains retain
+the existing8-page margins. No capacity is borrowed across model domains.
+Ready selection grants its published candidates a real Target opportunity.
+Draft planning retains one Active opportunity when it is between stages;other
+slots continue admitting eligible long/short requests. No unverified candidate
+becomes a formal prefix,and Worker ACK/ownership/cancel paths stay intact.
+Default complete,prior policies,K/HF/H,native results and physical KV unchanged.
+Explicit CLI option --kv-reservation-policy domain_refill requires new progress
+module in a verified package. CPU/GPU functional/performance states are separate;
+long-request actual Forward refill must be demonstrated before acceptance.
