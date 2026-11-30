@@ -17,3 +17,18 @@ Synchronous,single full-attention group,no prefix cache/connector/audit replay;
 actual Worker layout validation remains required. This is opt-in experimental.
 Implementation,CPU,GPU functionality and GPU performance acceptance must be
 reported separately. A mathematical order alone is not runtime acceptance.
+
+Finite acceptance (2026-11-30):
+Runtime f29ee7d9;fullCPU970passed/16skipped/32subtests;related63,newvector tests16,workflow53,launcher9.
+Qwen/Llama4096 functional33708normal tokens/104requests+8SSEcancellations;both pools fully recovered.
+Qwen pressure minimum9free pages in each domain,220fullownershipaudits;Llama161audits.
+CDB-only originalCodeElofirst16 budgets,closedC16 seed42;ShareGPT16original warmup;orderA/B/B/A.
+model_domains187.2257->domain_sequence213.1453tok/s(+13.8440%);reverse186.6311->213.8713(+14.5957%).
+Each formal16requests32768tokens;four formal rounds0AR/0fail/0observedpreemptions,KVcapacity10432tokensunchanged.
+No>1second formal delivery gaps;meanpostfirst32.80->35.76seconds;TTFTP95141.25->119.70s,E2EP95170.75->151.72s.
+This is not originalopen128/fullmatrix acceptance or proof of reaching existingnativebest.
+More requested residency is bounded to4 for finisher visibility;configuredTargetexecutioncap4 remains.
+Defaultcomplete and existingmodel_domains remain unchanged;newpolicy stays opt-in.
+Details:scripts/cdb_av/release_records/kv_domain_sequence_20261130.json.
+Qwen mixedlongfunctionalpressure had3 deliverygaps>1s,max5.231s;limited observer/CPU overlap not causally isolated.
+ShortShareGPT warmup146.67 vs198.69TPS warns of queueing tradeoff;not a formal short-workload regression.

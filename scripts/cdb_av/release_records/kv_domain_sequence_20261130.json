@@ -1,0 +1,383 @@
+{
+  "runtime_source_commit": "f29ee7d9e634ab247d18854d56a5facb5da0cee3",
+  "code_implemented": true,
+  "CPU_full": {
+    "passed": 970,
+    "skipped": 16,
+    "subtests": 32
+  },
+  "CPU_related_passed": 63,
+  "new_domain_tests": 16,
+  "workflow_tests": 53,
+  "launcher_tests": 9,
+  "GPU_functional_passed": true,
+  "functional_normal_tokens": 33708,
+  "SSE_cancellations": 8,
+  "GPU_finite_performance_passed": true,
+  "pairs": [
+    {
+      "A": "screen_A_domains",
+      "B": "screen_B_sequence",
+      "A_TPS": 187.22574712805235,
+      "B_TPS": 213.14527084586612,
+      "gain_percent": 13.843995345408455
+    },
+    {
+      "A": "screen_A2_domains",
+      "B": "screen_B2_sequence",
+      "A_TPS": 186.6311390479269,
+      "B_TPS": 213.87129096754194,
+      "gain_percent": 14.59571648042064
+    }
+  ],
+  "phases": {
+    "functional_qwen": {
+      "pressure": {
+        "post_first_mean_s": 17.207406624142703,
+        "max_delivery_gap_s": 5.231465390883386,
+        "gaps_gt1_count": 3,
+        "gaps_gt1_sum_request_s": 15.35044905450195,
+        "requests": 12,
+        "tokens": 9485,
+        "TPS": 166.94994261877835,
+        "plan_sha256": "571becaae431e1c8e19dad6c727026003d393f5d7cb01c0ca649627d6b0df90f",
+        "mean_client_output_stage_overlap": 3.6345078104610784,
+        "TTFT_P95": 24.638579681515672,
+        "E2E_P95": 55.95647833454422,
+        "TPOT_P95": 0.036131132708918205,
+        "delivery_ITL_P95": 0.10016887169331312
+      },
+      "recovery": {
+        "post_first_mean_s": 4.736669651640113,
+        "max_delivery_gap_s": 0.2582108285278082,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 32,
+        "tokens": 6076,
+        "TPS": 155.2982194917186,
+        "plan_sha256": "5ff225fcd8aa3af10d69b78dc6323722d418540ad48c61fa5ca4d870403a4f70",
+        "mean_client_output_stage_overlap": 3.874108562054871,
+        "TTFT_P95": 17.615234105009584,
+        "E2E_P95": 24.083877908531576,
+        "TPOT_P95": 0.03156703957179672,
+        "delivery_ITL_P95": 0.09453292437829076
+      },
+      "after_cancel": {
+        "post_first_mean_s": 3.5419706179527566,
+        "max_delivery_gap_s": 0.19440812896937132,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 8,
+        "tokens": 1293,
+        "TPS": 152.0543825077164,
+        "plan_sha256": "aba50cb9d64d7fbf42d126e08706808aaacb7943e2479a46b25a8518f9ae37e8",
+        "mean_client_output_stage_overlap": 3.3322329786436575,
+        "TTFT_P95": 3.899361334787681,
+        "E2E_P95": 8.221184683684259,
+        "TPOT_P95": 0.034758517855842566,
+        "delivery_ITL_P95": 0.08699705991894006
+      }
+    },
+    "functional_llama": {
+      "pressure": {
+        "post_first_mean_s": 12.852245776215568,
+        "max_delivery_gap_s": 0.5990093694999814,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 12,
+        "tokens": 9485,
+        "TPS": 227.07695226078957,
+        "plan_sha256": "571becaae431e1c8e19dad6c727026003d393f5d7cb01c0ca649627d6b0df90f",
+        "mean_client_output_stage_overlap": 3.6922915768935836,
+        "TTFT_P95": 18.9738740117289,
+        "E2E_P95": 40.583500913809985,
+        "TPOT_P95": 0.031154986325791334,
+        "delivery_ITL_P95": 0.08271382097154856
+      },
+      "recovery": {
+        "post_first_mean_s": 3.7558561875193845,
+        "max_delivery_gap_s": 0.17060968279838562,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 32,
+        "tokens": 6076,
+        "TPS": 197.1506821050514,
+        "plan_sha256": "5ff225fcd8aa3af10d69b78dc6323722d418540ad48c61fa5ca4d870403a4f70",
+        "mean_client_output_stage_overlap": 3.899774110640814,
+        "TTFT_P95": 13.82577736484818,
+        "E2E_P95": 19.18898465419188,
+        "TPOT_P95": 0.026126047060736485,
+        "delivery_ITL_P95": 0.07199698970653116
+      },
+      "after_cancel": {
+        "post_first_mean_s": 2.909677422954701,
+        "max_delivery_gap_s": 0.16061971243470907,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 8,
+        "tokens": 1293,
+        "TPS": 194.30396163030332,
+        "plan_sha256": "aba50cb9d64d7fbf42d126e08706808aaacb7943e2479a46b25a8518f9ae37e8",
+        "mean_client_output_stage_overlap": 3.497985152954989,
+        "TTFT_P95": 3.6253395847976204,
+        "E2E_P95": 6.468808583496138,
+        "TPOT_P95": 0.02482714025667151,
+        "delivery_ITL_P95": 0.0663806291297078
+      }
+    },
+    "screen_A_domains": {
+      "warmup": {
+        "post_first_mean_s": 8.818292877462227,
+        "max_delivery_gap_s": 0.56213906314224,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 2885,
+        "TPS": 198.69419745199292,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 9.717261011765588,
+        "TTFT_P95": 0.6144396050367504,
+        "E2E_P95": 13.780079586664215,
+        "TPOT_P95": 0.09146252508175426,
+        "delivery_ITL_P95": 0.2271633453667163
+      },
+      "measurement": {
+        "post_first_mean_s": 32.79546811315231,
+        "max_delivery_gap_s": 0.29433132242411375,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 187.22574712805235,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 2.998123056591386,
+        "TTFT_P95": 141.25279207504354,
+        "E2E_P95": 170.74788099434227,
+        "TPOT_P95": 0.02176537808669166,
+        "delivery_ITL_P95": 0.09353529391810297
+      }
+    },
+    "screen_B_sequence": {
+      "warmup": {
+        "post_first_mean_s": 4.52167165587889,
+        "max_delivery_gap_s": 0.33669423032552004,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 2885,
+        "TPS": 146.67347574386608,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 3.6781104911765916,
+        "TTFT_P95": 15.729905738029629,
+        "E2E_P95": 18.76348617649637,
+        "TPOT_P95": 0.034499023955745195,
+        "delivery_ITL_P95": 0.10415990855544806
+      },
+      "measurement": {
+        "post_first_mean_s": 35.75698935595574,
+        "max_delivery_gap_s": 0.321499090641737,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 213.14527084586612,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 3.721402920365204,
+        "TTFT_P95": 119.70135170593858,
+        "E2E_P95": 151.72376292129047,
+        "TPOT_P95": 0.021802157868936467,
+        "delivery_ITL_P95": 0.09805715088732538
+      }
+    },
+    "screen_B2_sequence": {
+      "warmup": {
+        "post_first_mean_s": 4.329676324210595,
+        "max_delivery_gap_s": 0.30848079081624746,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 2885,
+        "TPS": 153.3538500238753,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 3.6823433410047297,
+        "TTFT_P95": 15.054207096574828,
+        "E2E_P95": 18.01086101680994,
+        "TPOT_P95": 0.03230780571126021,
+        "delivery_ITL_P95": 0.09567092265933749
+      },
+      "measurement": {
+        "post_first_mean_s": 35.634720398520585,
+        "max_delivery_gap_s": 0.33923592790961266,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 213.87129096754194,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 3.7213103783686514,
+        "TTFT_P95": 119.06571053224616,
+        "E2E_P95": 151.19561415794306,
+        "TPOT_P95": 0.021532545579027732,
+        "delivery_ITL_P95": 0.09790588314644992
+      }
+    },
+    "screen_A2_domains": {
+      "warmup": {
+        "post_first_mean_s": 8.787611809850205,
+        "max_delivery_gap_s": 0.4887160360813141,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 2885,
+        "TPS": 200.20354995664843,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 9.75701118875829,
+        "TTFT_P95": 0.6472361849155277,
+        "E2E_P95": 13.85461826971732,
+        "TPOT_P95": 0.10707407190153996,
+        "delivery_ITL_P95": 0.22820936180651186
+      },
+      "measurement": {
+        "post_first_mean_s": 32.86269391805399,
+        "max_delivery_gap_s": 0.2749011302366853,
+        "gaps_gt1_count": 0,
+        "gaps_gt1_sum_request_s": 0,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 186.6311390479269,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 2.9947275381395486,
+        "TTFT_P95": 140.95611900347285,
+        "E2E_P95": 170.8953519803472,
+        "TPOT_P95": 0.021444710085403246,
+        "delivery_ITL_P95": 0.09464872749522321
+      }
+    }
+  },
+  "forward_counts": {
+    "screen_A_domains": {
+      "scope": "Cumulative warmup+measurement",
+      "draft_dispatches": 15928,
+      "draft_request_rows": 32454,
+      "Draft_rows_per_dispatch": 2.0375439477649424,
+      "Target_calls_with_verify": 2298,
+      "Verify_rows_per_call": 2.976936466492602,
+      "Ready_wait_mean_ms": 25.943876486181768,
+      "Ready_wait_max_ms": 190.052667632699
+    },
+    "screen_B_sequence": {
+      "scope": "Cumulative warmup+measurement",
+      "draft_dispatches": 14502,
+      "draft_request_rows": 32455,
+      "Draft_rows_per_dispatch": 2.2379671769411114,
+      "Target_calls_with_verify": 1930,
+      "Verify_rows_per_call": 3.4637305699481864,
+      "Ready_wait_mean_ms": 25.36300708976537,
+      "Ready_wait_max_ms": 164.97261635959148
+    },
+    "screen_B2_sequence": {
+      "scope": "Cumulative warmup+measurement",
+      "draft_dispatches": 14502,
+      "draft_request_rows": 32455,
+      "Draft_rows_per_dispatch": 2.2379671769411114,
+      "Target_calls_with_verify": 1930,
+      "Verify_rows_per_call": 3.4637305699481864,
+      "Ready_wait_mean_ms": 25.20973340663209,
+      "Ready_wait_max_ms": 166.8015057221055
+    },
+    "screen_A2_domains": {
+      "scope": "Cumulative warmup+measurement",
+      "draft_dispatches": 15948,
+      "draft_request_rows": 32461,
+      "Draft_rows_per_dispatch": 2.0354276398294457,
+      "Target_calls_with_verify": 2295,
+      "Verify_rows_per_call": 2.9821350762527232,
+      "Ready_wait_mean_ms": 25.878246967375393,
+      "Ready_wait_max_ms": 253.98352090269327
+    }
+  },
+  "K_diagnostics": {
+    "screen_A_domains": {
+      "observed_metrics_delta": {
+        "drafts": 5986.0,
+        "draft_tokens": 29441.0,
+        "accepted_tokens": 26831.0
+      },
+      "mean_K": 4.918309388573338,
+      "acceptance_ratio": 0.9113481199687511
+    },
+    "screen_B_sequence": {
+      "observed_metrics_delta": {
+        "drafts": 5833.0,
+        "draft_tokens": 29455.0,
+        "accepted_tokens": 26975.0
+      },
+      "mean_K": 5.049717126692954,
+      "acceptance_ratio": 0.9158037684603633
+    },
+    "screen_B2_sequence": {
+      "observed_metrics_delta": {
+        "drafts": 5833.0,
+        "draft_tokens": 29455.0,
+        "accepted_tokens": 26975.0
+      },
+      "mean_K": 5.049717126692954,
+      "acceptance_ratio": 0.9158037684603633
+    },
+    "screen_A2_domains": {
+      "observed_metrics_delta": {
+        "drafts": 5986.0,
+        "draft_tokens": 29441.0,
+        "accepted_tokens": 26831.0
+      },
+      "mean_K": 4.918309388573338,
+      "acceptance_ratio": 0.9113481199687511
+    }
+  },
+  "physical_KV_token_capacity": {
+    "screen_A_domains": 10432,
+    "screen_B_sequence": 10432,
+    "screen_B2_sequence": 10432,
+    "screen_A2_domains": 10432
+  },
+  "observed_formal_preemption_deltas": {
+    "screen_A_domains": 0.0,
+    "screen_B_sequence": 0.0,
+    "screen_B2_sequence": 0.0,
+    "screen_A2_domains": 0.0
+  },
+  "repeat_output_sequences": {
+    "screen_A_domains__screen_A2_domains": {
+      "requests": 16,
+      "equal_sequences": 16
+    },
+    "screen_B_sequence__screen_B2_sequence": {
+      "requests": 16,
+      "equal_sequences": 16
+    }
+  },
+  "candidate_hashes_verified": 4109,
+  "formal_requests": 64,
+  "formal_tokens": 131072,
+  "all_normal_requests_including_functional_warmup": 232,
+  "all_normal_tokens": 176320,
+  "normal_failures": 0,
+  "AR_fallback_tokens": 0,
+  "policy": "domain_sequence",
+  "comparison": "model_domains",
+  "resident_bound": 4,
+  "Target_configured_max_num_seqs": 4,
+  "K_HF_H_unchanged": true,
+  "native_runs": 0,
+  "default_promoted": false,
+  "scope": "Finite closedC16 CodeElo16 seed42;not originalopen128 or fullmatrix or universal numerical equivalence",
+  "tradeoff": "More output-stage overlap and lower queueing/E2E;mean perrequest postfirst duration32.80->35.76s",
+  "evidence": "rtx4090:/home/yypan/CDB-AV/results/cdb_kv_domain_sequence_20261130",
+  "initial_CPU_failures": "Adversarial test initially did not force a denied grant;fixed rotation. Fresh worktree initially missing pinnedFA wrappers;10fixedartifacts restored/hashed. Both failures retained,related63/full970 passed.",
+  "limits": [
+    "Functional Qwen mixedlongpressure3 delivery gaps>1s,max5.231s;not a global latency certificate",
+    "Short ShareGPT warmup146.67 vs198.69TPS;not formal ShareGPT regression,but resident cap4 may hurt short-load queueing",
+    "Originalopen128 and multiseed/fullmatrix are still untested for newpolicy",
+    "Different batch shapes may change generated token paths;not universal numerical equivalence"
+  ]
+}
