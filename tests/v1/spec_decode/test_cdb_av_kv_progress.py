@@ -279,3 +279,53 @@ def test_real_scheduler_reclaims_verify_rows_from_blocked_prefill(
     assert queue._target_selected_ready == set(result.scheduled_spec_decode_tokens)
     assert not result.preempted_req_ids
     assert len(scheduler.running) == 7
+
+
+@pytest.mark.parametrize("produced,guard,extra_draft_hold,expected", [
+    (0, False, 0, True),
+    (0, True, 0, False),
+    (1607, True, 0, False),
+    (1608, True, 0, True),
+    (1608, True, 3, False),
+])
+def test_prefill_cohort_protects_both_kv_domains(produced, guard, extra_draft_hold, expected):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    target = BlockPool(652, False, 16)
+    draft = DraftDomainBlockPool(652, False, 16)
+    prompts = (1006, 632, 1061, 920)
+    requests = [
+        State(request_id=str(i), num_prompt_tokens=prompt, max_tokens=2048,
+              num_output_tokens=produced, num_computed_tokens=prompt + produced)
+        for i, prompt in enumerate(prompts[:3])
+    ]
+    candidate = State(request_id="new", num_prompt_tokens=prompts[3], max_tokens=2048,
+                      num_output_tokens=0, num_computed_tokens=0)
+
+    def held_pages(req):
+        return (req.num_prompt_tokens + produced + 15) // 16
+
+    target_owned = {req.request_id: target.get_new_blocks(held_pages(req)) for req in requests}
+    draft_owned = {req.request_id: draft.get_new_blocks(held_pages(req)) for req in requests}
+    if extra_draft_hold:
+        draft.get_new_blocks(extra_draft_hold)
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._kv_reservation_policy = "domain_refill"
+    q._kv_progress_request_id = requests[0].request_id
+    q._preserve_prefill_kv_headroom = guard
+    q.block_size = 16
+    q.max_k = 8
+    q.s = State(running=requests, max_model_len=4096, max_num_running_reqs=4,
+                num_lookahead_tokens=8,
+                kv_cache_manager=State(block_pool=target, get_blocks=lambda rid: State(
+                    blocks=(target_owned.get(rid, ()),))))
+    q._model_domain_pool = draft
+    q.leases = {}
+    q.cached_leases = draft_owned
+    before = (target.get_num_free_blocks(), draft.get_num_free_blocks())
+    assert q.target_allocation_fits_kv(
+        candidate, candidate.num_prompt_tokens, computed=0, lookahead=0) is expected
+    assert (target.get_num_free_blocks(), draft.get_num_free_blocks()) == before
+    assert q.target_allocation_fits_kv(requests[0], 1)

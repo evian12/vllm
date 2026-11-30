@@ -881,9 +881,43 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise RuntimeError('Safe KV sequence invariant lost')
         return {rid: i for i, rid in enumerate(order)}
 
+    def _prefill_cohort_fits(self, candidate, claims, target_free, draft_free):
+        """Leave each resident room for equal progress to the next completion.
+
+        This admission check counts the candidate's Draft prefix before its
+        Target prefill starts. Actual growth still uses the full completion
+        proof and the allocator in both domains.
+        """
+        from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
+
+        margin = 2 * self.s.max_num_running_reqs
+        if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+            return True
+
+        members = (*self.s.running, candidate)
+        remaining = [max(0, req.max_tokens - req.num_output_tokens)
+                     for req in members]
+        horizon = min((tokens for tokens in remaining if tokens), default=0)
+        target_room = target_free - margin
+        draft_room = draft_free - margin
+        for req, claim, tokens in zip(members, claims, remaining, strict=True):
+            assert req.request_id == claim.request_id
+            length = (req.num_prompt_tokens + req.num_output_tokens
+                      + min(tokens, horizon) + self.max_k)
+            target_length = min(length + self.s.num_lookahead_tokens, self.s.max_model_len)
+            draft_length = min(length, self.s.max_model_len)
+            target_pages = (target_length + self.block_size - 1) // self.block_size
+            draft_pages = (draft_length + self.block_size - 1) // self.block_size
+            target_room -= max(0, target_pages - claim.target)
+            draft_room -= max(0, draft_pages - claim.draft)
+            if min(target_room, draft_room) < 0:
+                return False
+        return True
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        waiting_admission = computed is not None
         if computed is None:
             computed = request.num_computed_tokens
         if lookahead is None:
@@ -894,9 +928,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claim = next(c for c in claims if c.request_id == request.request_id)
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+            draft_free = self.draft_pool.get_num_free_blocks()
+            if (waiting_admission and self.s.running
+                    and getattr(self, '_preserve_prefill_kv_headroom', False)
+                    and not request.num_output_tokens
+                    and all(req is not request for req in self.s.running)
+                    and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
+                return False
             order = progress_after_growth(
-                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                target_free, draft_free, claims, request.request_id,
                 target=max(0, pages-claim.target), margin=2*self.s.max_num_running_reqs,
                 progress=self._live_progress_id(claims))
         elif self.model_domains_enabled:
@@ -1031,6 +1072,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
+        self._preserve_prefill_kv_headroom = is_enabled(
+            'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.safe_kv_enabled:
