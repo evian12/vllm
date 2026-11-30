@@ -34,3 +34,17 @@ Project entrypoint (after activating the pinned environment):
 The launcher requires the verified package to contain the implementation.
 Inherited experimental overrides are cleared; choose the option explicitly.
 The finite validation record is scripts/cdb_av/release_records/kv_model_domains_20261130.json.
+
+Original-protocol regression (2026-11-30)
+- Actual runtime a8fa86d5; experiment project HEAD205e3207; same candidate and physical GPU3.
+- Single seed42 and one CDB-only complete/model_domains pair per setting; original plans/budgets preserved.
+- Llama ShareGPT closedC16/512:349.2316 ->347.7319 tok/s (-0.4294%).
+- Qwen AIME original finite Poisson128:140.6898 ->215.4060 (+53.1070%).
+- Qwen CodeElo original finite Poisson128:89.5478 ->187.1099 (+108.9498%).
+- Formal1536requests/1250582tokens; with warmup2304requests/1348886tokens;strict0AR/0normalfail.
+- Within each pair physical KV capacity unchanged;observed formal preemption delta0. K/HF/H/native unchanged.
+- TTFT/E2E improve on long workloads,but post-first-token duration increases;see latency fields in small record.
+- Six services API0/noSIGKILL/noNCCLshutdownwarning;CodeEloB warmup had one1.193s deliverygap,formal gaps>1s all0.
+- Existing native SD1 references remain faster on the two long workloads;do not promote defaults or claim fullmatrix acceptance.
+- One Share complete run recovered after a harness realpath-check false rejection;raw bytes and failed status retained.
+- Details:scripts/cdb_av/release_records/kv_model_domains_original_protocol_20261130.json.
