@@ -1,0 +1,248 @@
+{
+  "runtime_source_commit": "f29ee7d9e634ab247d18854d56a5facb5da0cee3",
+  "experiment_project_HEAD": "bde1c61b8bac2c18cfe7bee1493a02b7f11863d0",
+  "policy": "domain_sequence",
+  "comparison": "model_domains",
+  "pairs": [
+    {
+      "setting": "closed_llama_sharegpt_16_42",
+      "A_TPS": 343.58678436348896,
+      "B_TPS": 220.0424803872559,
+      "gain_percent": -35.95723397950385,
+      "physical_KV_token_capacity": 24304
+    },
+    {
+      "setting": "open_qwen_codeelo_4_42",
+      "A_TPS": 186.04819539744724,
+      "B_TPS": 217.35643504756868,
+      "gain_percent": 16.828026513903517,
+      "physical_KV_token_capacity": 10432
+    }
+  ],
+  "cases": {
+    "closed_llama_sharegpt_16_42__model_domains": {
+      "fair_live_checks": 12,
+      "shutdown_NCCL_warning": false,
+      "phases": {
+        "warmup": {
+          "requests": 128,
+          "tokens": 16384,
+          "TPS": 311.9903228851106,
+          "elapsed_s": 52.51444932166487,
+          "TTFT_P95": 0.48543791733682157,
+          "E2E_P95": 8.186269330885262,
+          "TPOT_P95": 0.06285152650753578,
+          "post_first_mean_s": 6.228123233719089,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.47334407549351454,
+          "plan_sha256": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        },
+        "measurement": {
+          "requests": 512,
+          "tokens": 101003,
+          "TPS": 343.58678436348896,
+          "elapsed_s": 293.9664870612323,
+          "TTFT_P95": 0.10555437142029404,
+          "E2E_P95": 16.10735149993561,
+          "TPOT_P95": 0.06305984337679825,
+          "post_first_mean_s": 9.013466049855197,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.3366727642714977,
+          "plan_sha256": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        }
+      },
+      "physical_KV_token_capacity": 24304,
+      "formal_preemptions_observed": 0.0,
+      "K_diagnostic": {
+        "mean_K": 2.5767294089437716,
+        "acceptance_ratio": 0.791031755263464
+      },
+      "forward_counts": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 27308,
+        "Draft_rows_per_dispatch": 3.6552658561593674,
+        "Verify_rows_per_call": 3.8254014884449665,
+        "Ready_wait_mean_ms": 59.70741796878122,
+        "Ready_wait_max_ms": 221.53364773839712
+      }
+    },
+    "closed_llama_sharegpt_16_42__domain_sequence": {
+      "fair_live_checks": 12,
+      "shutdown_NCCL_warning": false,
+      "phases": {
+        "warmup": {
+          "requests": 128,
+          "tokens": 16384,
+          "TPS": 204.5102524463247,
+          "elapsed_s": 80.11334299389273,
+          "TTFT_P95": 8.294007889647036,
+          "E2E_P95": 10.748281451454385,
+          "TPOT_P95": 0.0244425247606682,
+          "post_first_mean_s": 2.4348484745714813,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.27660883218050003,
+          "plan_sha256": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        },
+        "measurement": {
+          "requests": 512,
+          "tokens": 101003,
+          "TPS": 220.0424803872559,
+          "elapsed_s": 459.0159128466621,
+          "TTFT_P95": 13.685060971602796,
+          "E2E_P95": 18.419005930563436,
+          "TPOT_P95": 0.02444084302518755,
+          "post_first_mean_s": 3.5428014672597783,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.18056623358279467,
+          "plan_sha256": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        }
+      },
+      "physical_KV_token_capacity": 24304,
+      "formal_preemptions_observed": 0.0,
+      "K_diagnostic": {
+        "mean_K": 2.579589139836617,
+        "acceptance_ratio": 0.7928396786587496
+      },
+      "forward_counts": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 50639,
+        "Draft_rows_per_dispatch": 1.9696478998400442,
+        "Verify_rows_per_call": 3.905726607160766,
+        "Ready_wait_mean_ms": 19.23800387246907,
+        "Ready_wait_max_ms": 111.54520697891712
+      }
+    },
+    "open_qwen_codeelo_4_42__model_domains": {
+      "fair_live_checks": 0,
+      "shutdown_NCCL_warning": false,
+      "phases": {
+        "warmup": {
+          "requests": 128,
+          "tokens": 16384,
+          "TPS": 194.4701523733445,
+          "elapsed_s": 84.24943262524903,
+          "TTFT_P95": 5.226506372028961,
+          "E2E_P95": 12.581462217867372,
+          "TPOT_P95": 0.06372405978572357,
+          "post_first_mean_s": 6.676900763428421,
+          "gaps_gt1_count": 1,
+          "max_delivery_gap_s": 1.2040513465180993,
+          "plan_sha256": "f170934824d13f5e4eda59038ed94879234e163e3812c1510b6f6cd48edf19f8",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        },
+        "measurement": {
+          "requests": 128,
+          "tokens": 262144,
+          "TPS": 186.04819539744724,
+          "elapsed_s": 1409.0112480800599,
+          "TTFT_P95": 879.3677597040776,
+          "E2E_P95": 914.0014856005087,
+          "TPOT_P95": 0.019821065049855067,
+          "post_first_mean_s": 32.67113852711191,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.3523491956293583,
+          "plan_sha256": "b4446b28b272473d53b465cf941cc56ab0640474e537ca7f902e11f10265680d",
+          "dispatch_lag_P95": 0.0019250507518414387,
+          "arrival_timing_qualified": true
+        }
+      },
+      "physical_KV_token_capacity": 10432,
+      "formal_preemptions_observed": 0.0,
+      "K_diagnostic": {
+        "mean_K": 4.991630030436253,
+        "acceptance_ratio": 0.911243881370573
+      },
+      "forward_counts": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 121701,
+        "Draft_rows_per_dispatch": 2.066827717109966,
+        "Verify_rows_per_call": 2.9878484220225756,
+        "Ready_wait_mean_ms": 25.107830729276596,
+        "Ready_wait_max_ms": 363.90461027622223
+      }
+    },
+    "open_qwen_codeelo_4_42__domain_sequence": {
+      "fair_live_checks": 0,
+      "shutdown_NCCL_warning": false,
+      "phases": {
+        "warmup": {
+          "requests": 128,
+          "tokens": 16384,
+          "TPS": 158.7409343397971,
+          "elapsed_s": 103.21219330187887,
+          "TTFT_P95": 10.592867881339043,
+          "E2E_P95": 13.805102029815316,
+          "TPOT_P95": 0.029902335123239657,
+          "post_first_mean_s": 3.0957848703255877,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.6883972678333521,
+          "plan_sha256": "f170934824d13f5e4eda59038ed94879234e163e3812c1510b6f6cd48edf19f8",
+          "dispatch_lag_P95": null,
+          "arrival_timing_qualified": true
+        },
+        "measurement": {
+          "requests": 128,
+          "tokens": 262144,
+          "TPS": 217.35643504756868,
+          "elapsed_s": 1206.055849888362,
+          "TTFT_P95": 681.1339428352658,
+          "E2E_P95": 717.092305607535,
+          "TPOT_P95": 0.02261396137315963,
+          "post_first_mean_s": 37.06141547279549,
+          "gaps_gt1_count": 0,
+          "max_delivery_gap_s": 0.38743355870246887,
+          "plan_sha256": "b4446b28b272473d53b465cf941cc56ab0640474e537ca7f902e11f10265680d",
+          "dispatch_lag_P95": 0.0021312820502462407,
+          "arrival_timing_qualified": true
+        }
+      },
+      "physical_KV_token_capacity": 10432,
+      "formal_preemptions_observed": 0.0,
+      "K_diagnostic": {
+        "mean_K": 5.027940926115083,
+        "acceptance_ratio": 0.9121905592259801
+      },
+      "forward_counts": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 104399,
+        "Draft_rows_per_dispatch": 2.409467523635284,
+        "Verify_rows_per_call": 3.7241528791272307,
+        "Ready_wait_mean_ms": 26.084594247102476,
+        "Ready_wait_max_ms": 390.8099550753832
+      }
+    }
+  },
+  "formal_requests": 1280,
+  "formal_output_tokens": 726294,
+  "normal_requests_including_warmup": 1792,
+  "normal_tokens_including_warmup": 791830,
+  "normal_failures": 0,
+  "AR_fallback_tokens": 0,
+  "native_runs": 0,
+  "K_HF_H_unchanged": true,
+  "CPU_full_inherited": {
+    "passed": 970,
+    "skipped": 16,
+    "subtests": 32
+  },
+  "code_implemented": true,
+  "CPU_tests_passed": true,
+  "GPU_functional_previously_passed": true,
+  "GPU_protocol_execution_and_evidence_audit_passed": true,
+  "global_performance_acceptance_passed": false,
+  "default_promoted": false,
+  "material_short_regression": true,
+  "scope": "One seed42 pair per setting;Llama ShareGPT closedC16/512 and Qwen CodeElo original finitePoisson/128;not full matrix or universal numerical equivalence",
+  "design_limitation": "Global resident<=4 conflates execution rows with pipeline residency and restricts CDB persistent refill;not an acceptable final CDB scheduling design",
+  "next_design": "Both long and short workloads require real refill. Separate execution cap from residency;connect resource progress proof to actual Ready selection and Draft active opportunity. Short-only full-reservation exemptions are insufficient. No fix implemented by this validation.",
+  "evidence": "rtx4090:/home/yypan/CDB-AV/results/cdb_domain_sequence_protocol_20261130"
+}

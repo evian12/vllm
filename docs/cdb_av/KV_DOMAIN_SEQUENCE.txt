@@ -32,3 +32,15 @@ Defaultcomplete and existingmodel_domains remain unchanged;newpolicy stays opt-i
 Details:scripts/cdb_av/release_records/kv_domain_sequence_20261130.json.
 Qwen mixedlongfunctionalpressure had3 deliverygaps>1s,max5.231s;limited observer/CPU overlap not causally isolated.
 ShortShareGPT warmup146.67 vs198.69TPS warns of queueing tradeoff;not a formal short-workload regression.
+
+Original-protocol regression (2026-11-30):
+Runtime f29ee7d9;experiment HEAD bde1c61b;unchanged candidate and CPU970/functionality gates inherited.
+Original Llama ShareGPT closedC16/512: model_domains 343.586784 -> domain_sequence 220.042480 tokens/s (-35.957234%).
+Original Qwen CodeElo finitePoisson128: model_domains 186.048195 -> domain_sequence 217.356435 tokens/s (+16.828027%).
+Four newly run services,1280formal requests/726294formal tokens;including warmup1792requests/791830tokens.
+Input IDs,budgets,plans,actual arrival timing,raw SSE output counts and process/package provenance audited;no new native services.
+Short-workload loss exceeds the predeclared5% gate. Successful execution is not global performance acceptance.
+The global resident<=4 guard restricts the defining CDB Active/Ready/Carry refill pipeline;execution rows and pipeline residency must be separated before integration.
+Preserve safety and finisher visibility;do not merely remove the cap. No follow-up runtime fix is included in this validation.
+Defaultcomplete,K/HF/H,native references and fixed baseline tag unchanged;policy stays experimental.
+Details:scripts/cdb_av/release_records/domain_sequence_protocol_20261130.json.
