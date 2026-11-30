@@ -28,3 +28,14 @@ Next:Code shadow-only audit of actual admission rejects and growth claims,then c
 AIME separately needs bounded Draft/Ready/RPC execution-cost diagnosis;relaxing admission alone does not target its remaining duration gap.
 K/HF/H/native/default/tag unchanged;no claimed new throughput gain.
 Raw source and response SHA plus CPU model are retained at rtx4090:/home/yypan/CDB-AV/results/cdb_remaining_gap_cost_20261130.
+
+Bounded live shadow diagnostic (same day;no policy change):
+- Original a8fa runtime with a separate read-only observer overlay;projectHEADac946b62.
+- Qwen original CodeElo inputs/budgets;128x128 warmup plus closed16x2048 diagnostic,49152 normal tokens/144requests;strict0AR/0fail.
+- Original admission verdict always returned unchanged;not a new throughput optimization result.
+- Formal suffix:12260 deferred admission checks,all vector-resource feasible;these are repeated checks,not failed HTTP requests.
+- Whole diagnostic:17249 deferred checks,all vector feasible;24 state samples checked.
+- Base4103 hashes and4102 unchanged overlay base files verified;only runtime observer sitecustomize/additions differ.
+- API0/noSIGKILL/noownedGPUresidue;protectedGPU2health200.
+- Resource feasibility does not prove an executable scheduler finish order or performance;real growth/Ready/progress integration still required.
+- Raw review:cdb_remaining_gap_cost_20261130/SHADOW_REVIEW.json.
