@@ -25,3 +25,18 @@ Functionality and performance are separate;boundedperformancegate=False;defaultc
 Both pools recovered and8SSE cancellations passed;normal functional tokens67769.
 Two private observer/controller defects retained;valid completed Qwen phases recovered by raw audit,no performance rerun or runtime change.
 Details:scripts/cdb_av/release_records/domain_refill_20261130.json.
+
+Demand admission revision (implementation;not yet accepted):
+New Target prefill requires an actual missing Draft slot after counting current
+Worker Active/pending members and already-staged Target/Draft-wait contexts.
+Ready members retain their ownership but free execution slots,including insideH.
+Fully reserved resident sets use all Draft slots and a linear proof fastpath:
+free-margin covers the sum of remaining need in EACH domain;actual growth of a
+fixed resident set decreases free and remaining need equally.
+A full Active set never admits a new prefill,including in fully reserved mode.
+On transition to contested memory,the stable pin still has an execution slot or
+an open protected opportunity;new staged work cannot take its final slot.
+Actual Ready membership is tracked for the progress policy even without Ready
+coalescing. Execution4,H8,K/HF,olderpolicies,native,physicalKV unchanged.
+Finalusergates:originalShareGPT>=350tokens/s and matching nativebest on each
+original long-context protocol. CPU,functional,longrefill,performance separate.

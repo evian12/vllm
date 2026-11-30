@@ -815,8 +815,10 @@ class Scheduler(SchedulerInterface):
                     # The progress policy protects those opportunities directly;
                     # its residency is governed by safe growth, execution by the
                     # existing per-tick row cap.
-                    fits = ((getattr(p2, 'progress_kv_enabled', False) is True
+                    progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
+                    fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
+                            and (not progress_policy or p2.target_refill_demand_allows())
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,

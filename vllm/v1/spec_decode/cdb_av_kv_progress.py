@@ -10,8 +10,43 @@ from dataclasses import replace
 from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
 
 
+def complete_reservations_fit(target_free, draft_free, claims, *, margin):
+    """Every request can grow to its maximum simultaneously in BOTH domains."""
+    if any(type(v) is not int or v < 0 for v in (target_free, draft_free, margin)):
+        raise ValueError('Reservation resources must be nonnegative integers')
+    claims = list(claims)
+    if len({c.request_id for c in claims}) != len(claims):
+        raise ValueError('Duplicate reservation claims')
+    return (target_free-margin >= sum(c.max_target-c.target for c in claims)
+            and draft_free-margin >= sum(c.max_draft-c.draft for c in claims))
+
+
+def has_refill_demand(capacity, active_ids, staged_ids, *, progress, fully_reserved):
+    """Prefill only the missing Draft work; Ready can free slots within H.
+
+    A full Active set cannot admit another prefill even in the fully reserved
+    mode. Thus leaving that mode cannot hide the pin behind four other Carry
+    members. If the pin is between stages in a contested state, keep its slot.
+    """
+    if type(capacity) is not int or capacity < 1 or type(fully_reserved) is not bool:
+        raise ValueError('Invalid Draft demand capacity or reservation mode')
+    active, staged = set(active_ids), set(staged_ids)
+    if active & staged or len(active) > capacity:
+        raise ValueError('Invalid Draft demand membership')
+    reserve = int(not fully_reserved and progress is not None
+                  and progress not in active and progress not in staged)
+    return len(active)+len(staged)+reserve < capacity
+
+
 def progress_sequence(target_free, draft_free, claims, *, margin, progress=None):
     claims = list(claims)
+    if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+        order = tuple(c.request_id for c in claims)
+        if progress is None:
+            return order
+        if progress not in order:
+            raise ValueError('Progress request requires exactly one live claim')
+        return (progress, *[rid for rid in order if rid != progress])
     # Validate resources and identities even if a pinned request cannot finish.
     ordinary = domain_safe_sequence(target_free, draft_free, claims, margin=margin)
     if progress is None or ordinary is None:

@@ -10,7 +10,7 @@ from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
 from vllm.v1.spec_decode.cdb_av_kv_progress import (
     progress_sequence, progress_after_growth, can_refill_with_progress,
-    select_progress_ready,
+    select_progress_ready, complete_reservations_fit, has_refill_demand,
 )
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
@@ -128,13 +128,14 @@ def test_real_scheduler_can_prefill_fifth_long_resident_with_four_frozen(tmp_pat
     from tests.v1.core.utils import create_scheduler,create_requests
     from vllm.v1.request import RequestStatus
     from transformers import OPTConfig
-    OPTConfig().save_pretrained(tmp_path)
-    s=create_scheduler(model=str(tmp_path),max_num_seqs=4,max_num_batched_tokens=1024,skip_tokenizer_init=True)
+    OPTConfig(max_position_embeddings=4096).save_pretrained(tmp_path)
+    s=create_scheduler(model=str(tmp_path),max_num_seqs=4,max_num_batched_tokens=1024,max_model_len=4096,skip_tokenizer_init=True)
     frozen=set();checks=[]
     class Gate:
-        safe_kv_enabled=True;progress_kv_enabled=True;ready={}
+        safe_kv_enabled=True;progress_kv_enabled=True;ready={};demand=True
         def begin_target_schedule(self,budget):pass
         def can_schedule_verify(self,*args):return True
+        def target_refill_demand_allows(self):return self.demand
         def target_allocation_fits_kv(self,request,n,**kw):checks.append((request.request_id,n));return True
         def target_recompute_limit(self,*args):return None
         def update_target_selection(self,*args):pass
@@ -144,7 +145,76 @@ def test_real_scheduler_can_prefill_fifth_long_resident_with_four_frozen(tmp_pat
     for req in requests:s.add_request(req)
     first=s.schedule();assert len(first.num_scheduled_tokens)==4
     for req in s.running:req.append_output_token_ids(42);frozen.add(req.request_id)
+    gate.demand=False
+    free=s.kv_cache_manager.block_pool.get_num_free_blocks()
+    assert not s.schedule().num_scheduled_tokens
+    assert len(s.running)==4 and len(s.waiting)==1 and s.kv_cache_manager.block_pool.get_num_free_blocks()==free
+    gate.demand=True
     output=s.schedule()
     assert requests[4].request_id in output.num_scheduled_tokens
     assert len(s.running)==5 and len(output.num_scheduled_tokens)<=4
     assert requests[4].status==RequestStatus.RUNNING and any(rid==requests[4].request_id for rid,n in checks)
+
+
+def test_full_reservations_require_both_domains_and_keep_margins():
+    claims=[KVClaim('a',1,2,4,5),KVClaim('b',2,1,5,4)]
+    assert complete_reservations_fit(8,8,claims,margin=2)
+    assert not complete_reservations_fit(8,7,claims,margin=2)
+    assert not complete_reservations_fit(7,8,claims,margin=2)
+    with pytest.raises(ValueError):complete_reservations_fit(8,8,claims*2,margin=0)
+    with pytest.raises(ValueError):complete_reservations_fit(True,8,claims,margin=0)
+
+
+def test_fully_reserved_mode_survives_every_legal_growth_of_fixed_residents():
+    rng=random.Random(4202)
+    for _ in range(1000):
+        claims=[]
+        for i in range(6):
+            maximum=[rng.randrange(1,10) for _ in range(2)]
+            held=[rng.randrange(n+1) for n in maximum]
+            claims.append(KVClaim(str(i),*held,*maximum))
+        free=[3+sum(c.max_target-c.target for c in claims),3+sum(c.max_draft-c.draft for c in claims)]
+        selected=rng.randrange(len(claims));c=claims[selected]
+        growth=[rng.randrange(c.max_target-c.target+1),rng.randrange(c.max_draft-c.draft+1)]
+        projected=claims.copy();projected[selected]=replace(c,target=c.target+growth[0],draft=c.draft+growth[1])
+        assert complete_reservations_fit(*free,claims,margin=3)
+        assert complete_reservations_fit(free[0]-growth[0],free[1]-growth[1],projected,margin=3)
+        assert progress_sequence(free[0]-growth[0],free[1]-growth[1],projected,margin=3,progress='0')[0]=='0'
+
+
+def test_demand_counts_existing_staging_and_reserves_contested_pin_opportunity():
+    assert has_refill_demand(4,['pin','a'],['b'],progress='pin',fully_reserved=False)
+    assert not has_refill_demand(4,['pin','a'],['b','c'],progress='pin',fully_reserved=False)
+    assert not has_refill_demand(4,['a','b','c'],[],progress='pin',fully_reserved=False)
+    assert has_refill_demand(4,['a','b'],[],progress='pin',fully_reserved=False)
+    assert has_refill_demand(4,['a','b','c'],[],progress='pin',fully_reserved=True)
+    # A Draft-wait pin itself accounts for its staging slot;do not count it twice.
+    assert has_refill_demand(4,['a','b'],['pin'],progress='pin',fully_reserved=False)
+
+
+@pytest.mark.parametrize('fully_reserved',[False,True])
+def test_four_active_members_never_admit_another_context(fully_reserved):
+    assert not has_refill_demand(4,['a','b','c','d'],[],progress='pin',fully_reserved=fully_reserved)
+
+
+def test_full_to_contested_transition_keeps_an_actual_pin_slot():
+    claims=[KVClaim(r,1,1,2,2) for r in ['pin','a','b','c']]
+    assert complete_reservations_fit(7,7,claims,margin=1)
+    assert has_refill_demand(4,['a','b','c'],[],progress='pin',fully_reserved=True)
+    # One new long prefix changes the reservation mode. Growth remains safe,
+    # but that prefix cannot take the last Active slot while the pin is Ready.
+    claims.append(KVClaim('new_long',0,0,4,4))
+    assert progress_after_growth(7,7,claims,'new_long',target=1,margin=1,progress='pin')
+    assert not complete_reservations_fit(6,7,[*claims[:-1],replace(claims[-1],target=1)],margin=1)
+    assert not can_refill_with_progress(4,['a','b','c'],[],'new_long',progress='pin')
+    assert can_refill_with_progress(4,['a','b','c'],[],'pin',progress='pin')
+    assert not has_refill_demand(4,['a','b','c'],['new_long'],progress='pin',fully_reserved=False)
+
+
+def test_real_queue_uses_worker_ready_membership_to_open_new_prefill_demand(queue):
+    q,_,_,_=queue;q.ready={};q.inflight={};q._worker_step_ready_ids=set();q._kv_progress_request_id='a'
+    assert q.target_refill_demand_allows()  # one Active,two staged,one open slot
+    q.s.running.append(State(request_id='d',num_prompt_tokens=240,max_tokens=16,num_computed_tokens=15,num_tokens=17))
+    assert not q.target_refill_demand_allows()  # one Active,three staged
+    q._worker_step_ready_ids={'a'}
+    assert q.target_refill_demand_allows()  # Ready retains KV but frees execution

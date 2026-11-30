@@ -773,6 +773,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
         progress = getattr(self, '_kv_progress_request_id', None)
         return progress if any(c.request_id == progress for c in claims) else None
 
+    def _complete_domain_reservations_fit(self):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
+        return complete_reservations_fit(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+            margin=2*self.s.max_num_running_reqs)
+
+    def target_refill_demand_allows(self):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
+        ready_in_worker = set(getattr(self, '_worker_step_ready_ids', ()))
+        active = set(self.leases) - ready_in_worker
+        owned = set(self.leases) | set(self.ready) | set(self.inflight)
+        staged = {r.request_id for r in self.s.running} - owned
+        return has_refill_demand(
+            self.s.max_num_running_reqs, active, staged,
+            progress=getattr(self, '_kv_progress_request_id', None),
+            fully_reserved=self._complete_domain_reservations_fit())
+
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
@@ -1112,7 +1130,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
-        for req in self.draft_plan_requests():
+        requests = self.draft_plan_requests()
+        refill_progress = getattr(self, '_kv_progress_request_id', None)
+        if self.progress_kv_enabled and self._complete_domain_reservations_fit():
+            # For a fixed resident set, actual growth decreases free and total
+            # remaining need by the same amount. This mode remains fully
+            # reserved throughout this planning call; no pin slot is needed.
+            refill_progress = None
+        for req in requests:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
                 break
@@ -1126,7 +1151,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if not can_refill_with_progress(
                         self.s.max_num_running_reqs, active,
                         [plan['req_id'] for plan in plans], rid,
-                        progress=getattr(self, '_kv_progress_request_id', None)):
+                        progress=refill_progress):
                     continue
             reason = self.unsupported_reason(req)
             if reason is not None:

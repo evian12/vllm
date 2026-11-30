@@ -1407,7 +1407,8 @@ class PersistentDraftQueue:
             status["slots"],
         )
         self._p3_ready_seen = bool(status.get("ready_req_ids"))
-        if getattr(self, "ready_coalesce_enabled", False):
+        if (getattr(self, "ready_coalesce_enabled", False)
+                or getattr(self, "progress_kv_enabled", False) is True):
             self._worker_step_ready_ids = frozenset(status["ready_req_ids"])
 
         for rid, progress in status["progress"].items():
