@@ -40,3 +40,15 @@ Actual Ready membership is tracked for the progress policy even without Ready
 coalescing. Execution4,H8,K/HF,olderpolicies,native,physicalKV unchanged.
 Finalusergates:originalShareGPT>=350tokens/s and matching nativebest on each
 original long-context protocol. CPU,functional,longrefill,performance separate.
+
+Ready row reclamation experiment (2026-11-30)
+Runtime 52216f8a1efd135c1173a4ba7f3d93aafbb84fdc passed CPU and the two-model KV functional checks.
+Both arms used domain_refill and the same runtime, GPU and request plans. Paired arms vary only the opt-in Ready reclaim flag.
+Original ShareGPT closed C16/512 seed42: 320.0617 to 319.7268 tokens/s.
+CodeElo closed C16 screening seed42: 116.3004 to 110.8458 tokens/s.
+Mixed Qwen closed C32 seed42: 189.7778 to 200.6339 tokens/s.
+Original Qwen CodeElo finite Poisson/128 seed42: 101.5399 to 96.1823 tokens/s.
+Original ShareGPT seed42, same runtime: domain_refill 320.0617, complete 350.2851 tokens/s with standard instrumentation.
+ShareGPT seed42 with the reclaim flag on: standard diagnostics 319.7268, reduced diagnostics 321.2162 tokens/s. Own Graphs and the strict output guard stayed active.
+The Ready experiment remains opt-in. The fixed baseline and historical Native reference retain their existing identities. Three-seed ShareGPT and original AIME acceptance remain pending.
+Measurements and reproduced plans are identified in scripts/cdb_av/release_records/ready_reclaim_20261130.json.

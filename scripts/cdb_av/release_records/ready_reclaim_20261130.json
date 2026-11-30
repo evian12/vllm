@@ -1,0 +1,598 @@
+{
+  "runtime_source_commit": "52216f8a1efd135c1173a4ba7f3d93aafbb84fdc",
+  "acceptance": {
+    "code_implemented": true,
+    "CPU_passed": true,
+    "GPU_functional_passed": true,
+    "GPU_paired_measurements_audited": true,
+    "original_3seed_ShareGPT_gate_verified": false,
+    "original_AIME_and_CodeElo_native_gate_verified": false,
+    "bounded_gate_passed": false,
+    "default_promoted": false
+  },
+  "options": {
+    "simultaneous_KV_reservation": "domain_refill",
+    "opt_in": "CDB_AV_RECLAIM_READY_ROWS",
+    "window_H": 8,
+    "dynamic_K": "hf_confidence",
+    "threshold": 0.8,
+    "cap": 8,
+    "max_Target_execution_rows": 4,
+    "max_Draft_execution_rows": 4
+  },
+  "seed": 42,
+  "cpu": {
+    "passed": 993,
+    "skipped": 16,
+    "subtests": 33
+  },
+  "artifacts_verified": 4115,
+  "physical_KV_tokens": {
+    "code_A_off": 10432,
+    "code_B_on": 10432,
+    "share_B_on": 24304,
+    "share_A_off": 24304,
+    "mixed32_B_on": 10432,
+    "mixed32_A_off": 10432,
+    "code128_B_on": 10432,
+    "code128_A_off": 10432
+  },
+  "functional_tokens": 93646,
+  "empty_Target_Draft_progress_yield_CPU": {
+    "empty_Target_scheduler_Draft_advances": {
+      "requested_sleeps_s": [
+        0.001
+      ],
+      "advance_count": 1
+    },
+    "bypassed_Target_Draft_advances": {
+      "requested_sleeps_s": [
+        0
+      ],
+      "advance_count": 1
+    },
+    "bypassed_Target_no_Draft_progress": {
+      "requested_sleeps_s": [
+        0.001
+      ],
+      "advance_count": 0
+    },
+    "Target_executes": {
+      "requested_sleeps_s": [],
+      "advance_count": 1
+    }
+  },
+  "cancellations": 8,
+  "functional": {
+    "functional_qwen": {
+      "provisioned_long_refills": 6,
+      "long_resident_peak": 6,
+      "pressure_C32": {
+        "max_running": 16,
+        "max_waiting": 28,
+        "min_free": 11,
+        "min_draft_free": 11,
+        "preemptions_max": 0
+      },
+      "shadow": {
+        "TARGET_RECLAIM_long_refill": {
+          "offered_turns": 2858,
+          "issued_extra_turns": 12,
+          "issued_extra_rows": 13,
+          "max_ready": 6,
+          "max_actual_verify": 4,
+          "examples": [
+            {
+              "ready": 5,
+              "baseline_selected": 4,
+              "actual_verify": 3,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 5,
+              "baseline_selected": 4,
+              "actual_verify": 3,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 5,
+              "baseline_selected": 4,
+              "actual_verify": 2,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 6,
+              "baseline_selected": 4,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 6,
+              "baseline_selected": 4,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 6,
+              "baseline_selected": 4,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 6,
+              "baseline_selected": 4,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 6,
+              "baseline_selected": 4,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            }
+          ]
+        },
+        "TARGET_RECLAIM_pressure_c32": {
+          "offered_turns": 302,
+          "issued_extra_turns": 2,
+          "issued_extra_rows": 2,
+          "max_ready": 14,
+          "max_actual_verify": 4,
+          "examples": [
+            {
+              "ready": 11,
+              "baseline_selected": 3,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 7,
+              "baseline_selected": 3,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            }
+          ]
+        },
+        "TARGET_RECLAIM_pressure": {
+          "offered_turns": 152,
+          "issued_extra_turns": 2,
+          "issued_extra_rows": 2,
+          "max_ready": 11,
+          "max_actual_verify": 4,
+          "examples": [
+            {
+              "ready": 8,
+              "baseline_selected": 3,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            },
+            {
+              "ready": 4,
+              "baseline_selected": 3,
+              "actual_verify": 4,
+              "rows_outside_old_selection": 1
+            }
+          ]
+        }
+      },
+      "growth": {
+        "GROWTH_DENIALS_recovery": {
+          "Target waiting:Draft demand guard": 700
+        },
+        "GROWTH_DENIALS_pressure_c32": {
+          "Target waiting:Draft demand guard": 1252
+        },
+        "GROWTH_DENIALS_after_cancel": {
+          "Target waiting:Draft demand guard": 9
+        },
+        "GROWTH_DENIALS_long_refill": {
+          "Target waiting:Draft demand guard": 200,
+          "Target waiting:no_safe_order": 3515,
+          "Draft growth:no_safe_order": 9845,
+          "Target Verify:no_safe_order": 36005,
+          "Target waiting:physical_shortage": 2138,
+          "Target Verify:pin_required": 1139
+        },
+        "GROWTH_DENIALS_pressure": {
+          "Target waiting:Draft demand guard": 82,
+          "Draft growth:pin_required": 182,
+          "Target Verify:pin_required": 320,
+          "Target Verify:no_safe_order": 2690,
+          "Draft growth:no_safe_order": 1328
+        }
+      }
+    },
+    "functional_llama": {
+      "provisioned_long_refills": 5,
+      "long_resident_peak": 8,
+      "pressure_C32": {
+        "max_running": 19,
+        "max_waiting": 27,
+        "min_free": 929,
+        "min_draft_free": 929,
+        "preemptions_max": 0
+      },
+      "shadow": {
+        "TARGET_RECLAIM_long_refill": {
+          "offered_turns": 446,
+          "issued_extra_turns": 0,
+          "issued_extra_rows": 0,
+          "max_ready": 8,
+          "max_actual_verify": 4,
+          "examples": []
+        }
+      },
+      "growth": {
+        "GROWTH_DENIALS_recovery": {
+          "Target waiting:Draft demand guard": 201
+        },
+        "GROWTH_DENIALS_pressure_c32": {
+          "Target waiting:Draft demand guard": 767
+        },
+        "GROWTH_DENIALS_after_cancel": {
+          "Target waiting:Draft demand guard": 3
+        },
+        "GROWTH_DENIALS_long_refill": {
+          "Target waiting:Draft demand guard": 5
+        },
+        "GROWTH_DENIALS_pressure": {
+          "Target waiting:Draft demand guard": 20
+        }
+      }
+    }
+  },
+  "performance": [
+    {
+      "A": "share_A_off",
+      "B": "share_B_on",
+      "A_TPS": 320.0617292553551,
+      "B_TPS": 319.7268044370737,
+      "gain_percent": -0.10464381950963109,
+      "workload": "Llama ShareGPT 原闭环 C16 / 512",
+      "metrics_a": {
+        "post_first_mean_s": 9.451247969989709,
+        "max_delivery_gap_s": 1.4000091459602118,
+        "gaps_gt1_count": 6,
+        "gaps_gt1_sum_request_s": 7.328615845181048,
+        "requests": 512,
+        "tokens": 101003,
+        "TPS": 320.0617292553551,
+        "plan_sha256": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+        "mean_client_output_stage_overlap": 15.334110646958884,
+        "TTFT_P95": 0.7550772351212799,
+        "E2E_P95": 16.094913413468745,
+        "TPOT_P95": 0.07611102163484518,
+        "delivery_ITL_P95": 0.19418205507099628
+      },
+      "metrics_b": {
+        "post_first_mean_s": 9.467469930723382,
+        "max_delivery_gap_s": 1.4119863836094737,
+        "gaps_gt1_count": 5,
+        "gaps_gt1_sum_request_s": 5.722274890169501,
+        "requests": 512,
+        "tokens": 101003,
+        "TPS": 319.7268044370737,
+        "plan_sha256": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+        "mean_client_output_stage_overlap": 15.344356112311383,
+        "TTFT_P95": 0.7593388294801116,
+        "E2E_P95": 16.41935849180445,
+        "TPOT_P95": 0.07683103930493186,
+        "delivery_ITL_P95": 0.19408061681315303
+      },
+      "forward_off": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 27299,
+        "draft_request_rows": 99871,
+        "Draft_rows_per_dispatch": 3.6584123960584636,
+        "Target_calls_with_verify": 10366,
+        "Verify_rows_per_call": 3.7523634960447616,
+        "Ready_wait_mean_ms": 65.29370157669818,
+        "Ready_wait_max_ms": 213.3064828813076
+      },
+      "forward_on": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 27246,
+        "draft_request_rows": 99704,
+        "Draft_rows_per_dispatch": 3.659399544887323,
+        "Target_calls_with_verify": 10344,
+        "Verify_rows_per_call": 3.754833720030936,
+        "Ready_wait_mean_ms": 65.26136299476303,
+        "Ready_wait_max_ms": 248.52763954550028
+      },
+      "observed_preemptions_off": 0.0,
+      "observed_preemptions_on": 0.0
+    },
+    {
+      "A": "code_A_off",
+      "B": "code_B_on",
+      "A_TPS": 116.3004371208304,
+      "B_TPS": 110.84582051421658,
+      "gain_percent": -4.690108430931117,
+      "workload": "Qwen CodeElo 闭环 C16 / 16",
+      "metrics_a": {
+        "post_first_mean_s": 155.59867837227648,
+        "max_delivery_gap_s": 27.773635334335268,
+        "gaps_gt1_count": 95,
+        "gaps_gt1_sum_request_s": 1837.581056136638,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 116.3004371208304,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 8.836032377987916,
+        "TTFT_P95": 144.7414298900403,
+        "E2E_P95": 280.37861361028627,
+        "TPOT_P95": 0.12279713474842845,
+        "delivery_ITL_P95": 0.12149294093251219
+      },
+      "metrics_b": {
+        "post_first_mean_s": 154.60299405804835,
+        "max_delivery_gap_s": 27.31473480258137,
+        "gaps_gt1_count": 91,
+        "gaps_gt1_sum_request_s": 1862.0597965717316,
+        "requests": 16,
+        "tokens": 32768,
+        "TPS": 110.84582051421658,
+        "plan_sha256": "9b5a938246b715337ad09b31680fa5d3d0e5d6f14bdec07a87b88a4392cb8655",
+        "mean_client_output_stage_overlap": 8.367722524569785,
+        "TTFT_P95": 171.63974342518486,
+        "E2E_P95": 292.45482295332476,
+        "TPOT_P95": 0.13939680259970064,
+        "delivery_ITL_P95": 0.11545333554968232
+      },
+      "forward_off": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 21684,
+        "draft_request_rows": 32464,
+        "Draft_rows_per_dispatch": 1.49714074893931,
+        "Target_calls_with_verify": 3941,
+        "Verify_rows_per_call": 1.6714031971580816,
+        "Ready_wait_mean_ms": 280.2219958072442,
+        "Ready_wait_max_ms": 26874.674341641366
+      },
+      "forward_on": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 22729,
+        "draft_request_rows": 32434,
+        "Draft_rows_per_dispatch": 1.42698754894628,
+        "Target_calls_with_verify": 3923,
+        "Verify_rows_per_call": 1.6362477695641091,
+        "Ready_wait_mean_ms": 245.3143497620519,
+        "Ready_wait_max_ms": 26657.92338643223
+      },
+      "observed_preemptions_off": 0.0,
+      "observed_preemptions_on": 0.0
+    },
+    {
+      "A": "mixed32_A_off",
+      "B": "mixed32_B_on",
+      "A_TPS": 189.77775606318295,
+      "B_TPS": 200.63394083751007,
+      "gain_percent": 5.7204727253244325,
+      "workload": "Qwen 长短混合闭环 C32 / 32",
+      "metrics_a": {
+        "post_first_mean_s": 17.572605138411745,
+        "max_delivery_gap_s": 7.608256944455206,
+        "gaps_gt1_count": 17,
+        "gaps_gt1_sum_request_s": 44.201140424236655,
+        "requests": 32,
+        "tokens": 13585,
+        "TPS": 189.77775606318295,
+        "plan_sha256": "5ff225fcd8aa3af10d69b78dc6323722d418540ad48c61fa5ca4d870403a4f70",
+        "mean_client_output_stage_overlap": 7.855463105135699,
+        "TTFT_P95": 26.60821290058084,
+        "E2E_P95": 67.93649916853755,
+        "TPOT_P95": 0.09396046356887071,
+        "delivery_ITL_P95": 0.21639960147440432
+      },
+      "metrics_b": {
+        "post_first_mean_s": 17.26363395532826,
+        "max_delivery_gap_s": 8.659800705499947,
+        "gaps_gt1_count": 26,
+        "gaps_gt1_sum_request_s": 54.310836295597255,
+        "requests": 32,
+        "tokens": 13585,
+        "TPS": 200.63394083751007,
+        "plan_sha256": "5ff225fcd8aa3af10d69b78dc6323722d418540ad48c61fa5ca4d870403a4f70",
+        "mean_client_output_stage_overlap": 8.158812604805323,
+        "TTFT_P95": 24.556357258372007,
+        "E2E_P95": 64.39364608945324,
+        "TPOT_P95": 0.09989329909085047,
+        "delivery_ITL_P95": 0.20164524838328357
+      },
+      "forward_off": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 6247,
+        "draft_request_rows": 16027,
+        "Draft_rows_per_dispatch": 2.5655514647030575,
+        "Target_calls_with_verify": 1302,
+        "Verify_rows_per_call": 3.236559139784946,
+        "Ready_wait_mean_ms": 53.10241531869764,
+        "Ready_wait_max_ms": 3167.871023528278
+      },
+      "forward_on": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 6143,
+        "draft_request_rows": 16146,
+        "Draft_rows_per_dispatch": 2.6283574800586034,
+        "Target_calls_with_verify": 1279,
+        "Verify_rows_per_call": 3.236903831118061,
+        "Ready_wait_mean_ms": 51.673901392875806,
+        "Ready_wait_max_ms": 266.41718950122595
+      },
+      "observed_preemptions_off": 0.0,
+      "observed_preemptions_on": 0.0
+    },
+    {
+      "A": "code128_A_off",
+      "B": "code128_B_on",
+      "A_TPS": 101.53988287396658,
+      "B_TPS": 96.18231598501134,
+      "gain_percent": -5.2763177751595,
+      "workload": "Qwen CodeElo 原有限泊松 / 128",
+      "metrics_a": {
+        "post_first_mean_s": 164.49803683906794,
+        "max_delivery_gap_s": 50.58933676965535,
+        "gaps_gt1_count": 898,
+        "gaps_gt1_sum_request_s": 16132.25324708689,
+        "requests": 128,
+        "tokens": 262144,
+        "TPS": 101.53988287396658,
+        "plan_sha256": "b4446b28b272473d53b465cf941cc56ab0640474e537ca7f902e11f10265680d",
+        "mean_client_output_stage_overlap": 8.15581611017402,
+        "TTFT_P95": 1872.9505009111015,
+        "E2E_P95": 2077.2093305406624,
+        "TPOT_P95": 0.1024400783360139,
+        "delivery_ITL_P95": 0.11561853461898863
+      },
+      "metrics_b": {
+        "post_first_mean_s": 154.72782405655744,
+        "max_delivery_gap_s": 34.32336958590895,
+        "gaps_gt1_count": 765,
+        "gaps_gt1_sum_request_s": 15135.601506392471,
+        "requests": 128,
+        "tokens": 262144,
+        "TPS": 96.18231598501134,
+        "plan_sha256": "b4446b28b272473d53b465cf941cc56ab0640474e537ca7f902e11f10265680d",
+        "mean_client_output_stage_overlap": 7.266640852090355,
+        "TTFT_P95": 2070.5116556064227,
+        "E2E_P95": 2248.8450678862628,
+        "TPOT_P95": 0.17703373504472272,
+        "delivery_ITL_P95": 0.11157139297574759
+      },
+      "forward_off": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 192066,
+        "draft_request_rows": 251073,
+        "Draft_rows_per_dispatch": 1.307222517259692,
+        "Target_calls_with_verify": 35732,
+        "Verify_rows_per_call": 1.4608194335609537,
+        "Ready_wait_mean_ms": 311.6536050330485,
+        "Ready_wait_max_ms": 27188.157077878714
+      },
+      "forward_on": {
+        "scope": "Cumulative warmup+measurement",
+        "draft_dispatches": 195597,
+        "draft_request_rows": 251542,
+        "Draft_rows_per_dispatch": 1.2860217692500395,
+        "Target_calls_with_verify": 36807,
+        "Verify_rows_per_call": 1.4066889450376288,
+        "Ready_wait_mean_ms": 284.98632973122966,
+        "Ready_wait_max_ms": 34239.662097766995
+      },
+      "observed_preemptions_off": 0.0,
+      "observed_preemptions_on": 0.0
+    }
+  ],
+  "share_observation_overhead": {
+    "passed": true,
+    "source_commit": "52216f8a1efd135c1173a4ba7f3d93aafbb84fdc",
+    "requests": 512,
+    "seed": 42,
+    "standard": {
+      "TPS": 319.7268044370737,
+      "phase_seconds": 315.90407372266054,
+      "TTFT_P95": 0.7593388294801116,
+      "E2E_P95": 16.41935849180445,
+      "AR_tokens": 0,
+      "output_tokens": 101003,
+      "warmup_tokens": 16384,
+      "preemptions": 0.0,
+      "http_completion_access_lines": 640,
+      "context_cache_snapshot_lines": 1071,
+      "refill_aggregate_lines": 275,
+      "fair_graph_checks": 12,
+      "fair_checks_last_seconds_before_first_dispatch": 50.52408504486084,
+      "GPU_KV_cache_tokens": 24304,
+      "reference_measurement_hash": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+      "reference_warmup_hash": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+      "Draft_dispatches_recorded": 27246,
+      "target_schedules_recorded": 10889
+    },
+    "reduced": {
+      "TPS": 321.2161697316129,
+      "phase_seconds": 314.43933873064816,
+      "TTFT_P95": 0.6710360237397253,
+      "E2E_P95": 16.543602514173834,
+      "AR_tokens": 0,
+      "output_tokens": 101003,
+      "warmup_tokens": 16384,
+      "preemptions": 0.0,
+      "http_completion_access_lines": 0,
+      "context_cache_snapshot_lines": 0,
+      "refill_aggregate_lines": 0,
+      "fair_graph_checks": 12,
+      "fair_checks_last_seconds_before_first_dispatch": 52.61231446266174,
+      "GPU_KV_cache_tokens": 24304,
+      "reference_measurement_hash": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+      "reference_warmup_hash": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+      "Draft_dispatches_recorded": 0,
+      "target_schedules_recorded": 0
+    },
+    "gain_TPS": 1.4893652945391977,
+    "gain_percent": 0.46582434561952546,
+    "absolute_seconds_delta": 1.4647349920123816,
+    "remaining_to_350_TPS": 28.783830268387078,
+    "same_runtime_reservation_policy_control": {
+      "domain_refill": {
+        "TPS": 320.0617292553551,
+        "phase_seconds": 315.5734996339306,
+        "TTFT_P95": 0.7550772351212799,
+        "E2E_P95": 16.094913413468745,
+        "AR_tokens": 0,
+        "output_tokens": 101003,
+        "warmup_tokens": 16384,
+        "preemptions": 0.0,
+        "http_completion_access_lines": 640,
+        "context_cache_snapshot_lines": 1076,
+        "refill_aggregate_lines": 276,
+        "fair_graph_checks": 12,
+        "fair_checks_last_seconds_before_first_dispatch": 50.88717246055603,
+        "GPU_KV_cache_tokens": 24304,
+        "reference_measurement_hash": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+        "reference_warmup_hash": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+        "Draft_dispatches_recorded": 27299,
+        "target_schedules_recorded": 10917
+      },
+      "complete": {
+        "TPS": 350.2851011855107,
+        "phase_seconds": 288.345121325925,
+        "TTFT_P95": 0.1017847126815468,
+        "E2E_P95": 15.914686907781288,
+        "AR_tokens": 0,
+        "output_tokens": 101003,
+        "warmup_tokens": 16384,
+        "preemptions": 0.0,
+        "http_completion_access_lines": 640,
+        "context_cache_snapshot_lines": 991,
+        "refill_aggregate_lines": 275,
+        "fair_graph_checks": 12,
+        "fair_checks_last_seconds_before_first_dispatch": 46.95058512687683,
+        "GPU_KV_cache_tokens": 24304,
+        "reference_measurement_hash": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+        "reference_warmup_hash": "ac1189209da133f4effca4fcbe2f6536d8220be35f6c20e193eca4a90a69fd1e",
+        "Draft_dispatches_recorded": 27313,
+        "target_schedules_recorded": 10435
+      },
+      "complete_gain_percent": 9.442982139874179
+    },
+    "historical_350_observer_files_match": {
+      "runtime/manual_observer.py": true,
+      "runtime/cdb_ar_output_audit.py": true,
+      "runtime/sitecustomize.py": true,
+      "runtime/fair_graph_loader.py": true,
+      "runtime/cdb_bundle_loader.py": true
+    },
+    "historical_seed42_TPS": 350.36222499431864,
+    "historical_three_seed_mean_TPS": 350.9940619330735,
+    "scope": "One single-seed pair with manual telemetry and access logs reduced, unchanged production runtime and strict AR check, no independent component attribution or repeated-run uncertainty."
+  },
+  "historical": {
+    "Llama_ShareGPT_three_seed_mean": 350.9940619330735,
+    "Qwen_native_original_Open128": {
+      "AIME": 276.05208693534905,
+      "CodeElo": 259.90262620467763
+    }
+  },
+  "evidence_root": "rtx4090:/home/yypan/CDB-AV/results/cdb_ready_reclaim_20261130",
+  "next": "Prioritize preserving next-window growth headroom in both KV domains for runnable requests before admitting prefill. Use admission shadows and real Verify/Draft batch widths, then test on CDB-only arms."
+}
