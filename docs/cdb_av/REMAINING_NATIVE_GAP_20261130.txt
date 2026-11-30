@@ -1,0 +1,30 @@
+Remaining native gap (2026-11-30;existing raw evidence only)
+
+Actual CDB runtime a8fa86d5;experimentHEAD205e3207;analysis projectHEAD704e1463.
+No new GPU/native trial or production runtime change in this analysis.
+AIME215.4060 vs existing bestNativeSD1 276.0521 requires +28.1543% CDB TPS to catch up.
+CodeElo187.1099 vs existing bestNativeSD1 259.9026 requires +38.9037%.
+The22%/28% relative shortfalls use the native denominator;they are not the required CDB gains.
+
+Recomputed original128x2048 client intervals:
+AIME mean output-stage overlap3.94084 vs native3.94295;mean post-first duration37.4681 vs29.2523s.
+Code overlap2.97527 vs3.92694;duration32.5656 vs30.9438s.
+TPS=overlap*2048/mean duration is an exact accounting identity,not additive causal attribution or GPU batch size.
+AIME now mainly differs in output-stage duration;Code still has materially lower useful output overlap.
+Native is old1892993/GPU1/date evidence;no new concurrent or isolated causal comparison.
+
+Code admission hypothesis:
+Current model_domains retains COMPLETE future reservation independently in both pools.
+Original first4 Code prompts1006/632/1061/920 tokens need741..744 Target and741 Draft maximum pages.
+Usable capacity651/domain minus existing8page margin=643,so complete parallel maxima do not fit.
+AIME first4 need576..578 Target/576 Draft pages and fit.
+These are modeled first-token-prefilled states from real inputs,NOT live allocator traces.
+A CPU two-resource completion-order prototype finds feasible orders for both models.
+25328 independently checked small states match a brute-force permutation oracle.
+This is mathematical feasibility only:runtime allocation/Ready scheduling/liveness/GPU correctness/performance remain unimplemented and unaccepted.
+Do not sum Target+Draft as a fungible resource or simply turn on old single-pool safe_sequence together with model_domains.
+
+Next:Code shadow-only audit of actual admission rejects and growth claims,then consider a separate two-domain safe-sequence policy with per-allocation checks/progress scheduling.
+AIME separately needs bounded Draft/Ready/RPC execution-cost diagnosis;relaxing admission alone does not target its remaining duration gap.
+K/HF/H/native/default/tag unchanged;no claimed new throughput gain.
+Raw source and response SHA plus CPU model are retained at rtx4090:/home/yypan/CDB-AV/results/cdb_remaining_gap_cost_20261130.
