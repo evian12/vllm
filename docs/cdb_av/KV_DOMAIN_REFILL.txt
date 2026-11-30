@@ -13,3 +13,15 @@ Default complete,prior policies,K/HF/H,native results and physical KV unchanged.
 Explicit CLI option --kv-reservation-policy domain_refill requires new progress
 module in a verified package. CPU/GPU functional/performance states are separate;
 long-request actual Forward refill must be demonstrated before acceptance.
+
+Finite acceptance and original short regression (2026-11-30):
+Runtime9004afaa;fullCPU982passed/16skipped/33subtests;related65,newprogress11,workflow54.
+Qwen/Llama original2048-budget long requests actually refilled after Ready released Active slots and reached proposal Forward.
+Long phase maximum logical residents:Qwen6,Llama8;actual execution remains<=4.
+Original Llama ShareGPTclosedC16/512:model_domains348.357663->domain_refill316.992282tokens/s(-9.003787%).
+Finite Qwen CodeElo16closedC16:model_domains188.027470->domain_refill115.083363tokens/s(-38.794388%).
+One seed42 pair each;Code16 is not originalopen128 and cannot update the historical native gap.
+Functionality and performance are separate;boundedperformancegate=False;defaultcomplete and all prior policies preserved.
+Both pools recovered and8SSE cancellations passed;normal functional tokens67769.
+Two private observer/controller defects retained;valid completed Qwen phases recovered by raw audit,no performance rerun or runtime change.
+Details:scripts/cdb_av/release_records/domain_refill_20261130.json.
