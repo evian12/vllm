@@ -218,3 +218,64 @@ def test_real_queue_uses_worker_ready_membership_to_open_new_prefill_demand(queu
     assert not q.target_refill_demand_allows()  # one Active,three staged
     q._worker_step_ready_ids={'a'}
     assert q.target_refill_demand_allows()  # Ready retains KV but frees execution
+
+
+
+@pytest.mark.parametrize(
+    ('enabled', 'fully_reserved', 'denied_ready', 'expected_rows'),
+    [(False, False, False, 1), (True, True, False, 1),
+     (True, False, False, 4), (True, False, True, 3)],
+)
+def test_real_scheduler_reclaims_verify_rows_from_blocked_prefill(
+        tmp_path, enabled, fully_reserved, denied_ready, expected_rows):
+    from transformers import OPTConfig
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+
+    OPTConfig(max_position_embeddings=4096).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=1024,
+        max_model_len=4096, skip_tokenizer_init=True, num_speculative_tokens=8,
+    )
+    requests = create_requests(num_requests=7, num_tokens=128, max_tokens=2048)
+    published = requests[:4]
+    prefills = requests[4:]
+    for request in requests:
+        scheduler.add_request(request)
+    assert len(scheduler.schedule().num_scheduled_tokens) == 4
+    for request in published:
+        request.append_output_token_ids(42)
+        request.spec_token_ids = [42, 42]
+    for request in prefills:
+        assert scheduler.waiting.pop_request() is request
+        request.status = RequestStatus.RUNNING
+        scheduler.running.append(request)
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._kv_reservation_policy = 'domain_refill'
+    queue._reclaim_ready_rows = enabled
+    queue.s = scheduler
+    queue.ready = {r.request_id: {'tokens': [42, 42]} for r in published}
+    queue.inflight, queue.leases, queue.draft_wait = {}, {}, {}
+    queue.window = 1
+    progress = published[0].request_id
+    queue._kv_progress_request_id = progress
+    queue._safe_kv_order = lambda: {
+        r.request_id: i for i, r in enumerate([published[0], *prefills, *published[1:]])
+    }
+    queue._complete_domain_reservations_fit = lambda: fully_reserved
+    queue.refresh_draft_wait = lambda: None
+    denied_ids = {r.request_id for r in prefills}
+    if denied_ready:
+        denied_ids.add(published[1].request_id)
+    queue.target_allocation_fits_kv = lambda request, *a, **kw: request.request_id not in denied_ids
+    scheduler._cdb_p2 = queue
+
+    result = scheduler.schedule()
+    assert len(result.scheduled_spec_decode_tokens) == expected_rows
+    assert next(iter(result.scheduled_spec_decode_tokens)) == progress
+    assert set(result.num_scheduled_tokens) == set(result.scheduled_spec_decode_tokens)
+    assert set(result.num_scheduled_tokens).isdisjoint(denied_ids)
+    assert queue._target_selected_ready == set(result.scheduled_spec_decode_tokens)
+    assert not result.preempted_req_ids
+    assert len(scheduler.running) == 7

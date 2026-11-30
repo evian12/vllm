@@ -795,10 +795,27 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
         from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
+
+        capacity = self.s.max_num_running_reqs
+        progress = getattr(self, '_kv_progress_request_id', None)
+        if (getattr(self, '_reclaim_ready_rows', False)
+                and len(ready_ids) > 1
+                and len(set(running_ids).difference(occupied)) > capacity
+                and not self._complete_domain_reservations_fit()):
+            # Offer every published Ready candidate to the running pass. The
+            # Scheduler checks real token/KV costs and freezes what it did not
+            # schedule before considering new prefills. Keep the completion
+            # witness first even when it is currently prefilling.
+            ready_rank = {rid: rank for rank, rid in enumerate(ready_ids)}
+            self.s.running.sort(key=lambda req: (
+                -1 if req.request_id == progress
+                else ready_rank.get(req.request_id, len(ready_rank))))
+            return tuple(ready_ids)
+
         return select_progress_ready(
             running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
             costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
-            token_budget=token_budget, progress=getattr(self, '_kv_progress_request_id', None))
+            token_budget=token_budget, progress=progress)
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -1013,6 +1030,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.safe_kv_enabled:
