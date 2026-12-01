@@ -763,7 +763,7 @@ class ReuseDraftSession(PersistentDraftSession):
             status['draft_extension_offers'] = self._fresh_extension_offers
         return status
 
-    def boundary(self):
+    def boundary(self, *, effective_h=None):
         done = {
             rid: m for rid, m in self.members.items()
             if m['ready']
@@ -777,7 +777,8 @@ class ReuseDraftSession(PersistentDraftSession):
             if m['kv_inputs'] != m['prefix'] + m['tokens'][:-1]:
                 raise RuntimeError('Wrong KV input lineage')
 
-        result = super().boundary()
+        result = (super().boundary(effective_h=effective_h)
+                  if effective_h is not None else super().boundary())
 
         # Transfer cache ownership only after successful parent boundary.
         self.cached.update(done)
@@ -1153,6 +1154,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._dynamic_h_enabled = is_enabled('CDB_AV_DYNAMIC_H_COMPLETED', default=False)
+        if self._dynamic_h_enabled and (not self.progress_kv_enabled or self.horizon != 8):
+            raise RuntimeError('Completed-cohort dynamic H requires domain_refill with Hmax=8')
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (

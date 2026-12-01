@@ -212,10 +212,22 @@ class PersistentDraftSession(RefillSession):
             result.append(kv.index_select(1, ids).contiguous().view(torch.uint8).clone())
         return result
 
-    def boundary(self):
+    def boundary(self, *, effective_h=None):
         if not self.initialized or self.done:
             raise RuntimeError("P2 Worker boundary requires an active Draft window")
-        if self.steps_completed != self.horizon:
+        if effective_h is not None:
+            from vllm.v1.spec_decode.cdb_av_dynamic_h import can_seal_completed_window
+            if (type(effective_h) is not int or effective_h != self.steps_completed
+                    or getattr(self, 'pending_prefill', ())
+                    or not can_seal_completed_window(
+                        steps=self.steps_completed, horizon=self.horizon,
+                        active_ids=self.active_member_ids(),
+                        ready_ids=[rid for rid, m in self.members.items() if m['ready']],
+                        leased_ids=self.members,
+                        prefill_pending=bool(getattr(self, 'pending_prefill', ())),
+                        admitted_ids=())):
+                raise RuntimeError('P2 invalid completed-cohort dynamic H boundary')
+        elif self.steps_completed != self.horizon:
             raise RuntimeError(
                 f"P2 Worker boundary requires exactly H={self.horizon} steps "
                 f"(completed {self.steps_completed})"
@@ -282,7 +294,10 @@ class PersistentDraftSession(RefillSession):
             carry=self.active_member_ids(),
         )
 
-        return {'records': records, 'carry': self.suspended}
+        result = {'records': records, 'carry': self.suspended}
+        if effective_h is not None:
+            result['effective_h'] = effective_h
+        return result
 
     def drop(self, ids):
         # Do not discard ownership records before synchronization succeeds.
@@ -361,6 +376,8 @@ def worker_rpc(runner, operation, payload):
             return session.step(draft_extension=extension)
         return session.step()
     if operation == 'p2_boundary':
+        if payload and 'effective_h' in payload:
+            return session.boundary(effective_h=payload['effective_h'])
         return session.boundary()
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
@@ -1481,6 +1498,15 @@ class PersistentDraftQueue:
                     self._cdb_admit_limit = None
                     self._cdb_admit_token_limit = None
 
+        self._dynamic_h_effective = None
+        if getattr(self, '_dynamic_h_enabled', False):
+            from vllm.v1.spec_decode.cdb_av_dynamic_h import can_seal_completed_window
+            if can_seal_completed_window(
+                    steps=self._p3_steps, horizon=self.horizon,
+                    active_ids=status['active_req_ids'], ready_ids=status['ready_req_ids'],
+                    leased_ids=self.leases, prefill_pending=status.get('prefill_pending', False),
+                    admitted_ids=admitted):
+                self._dynamic_h_effective = self._p3_steps
         self._p3_done = False
         emit(
             "p2_draft_step",
@@ -1494,11 +1520,15 @@ class PersistentDraftQueue:
         )
         return True
 
-    def finish_window(self):
-        """Publish Ready candidates only after exactly H Draft steps."""
+    def finish_window(self, *, effective_h=None):
+        """Publish after fixed H, or an independently acknowledged completed cohort."""
         if not getattr(self, "_p3_window_open", False):
             raise RuntimeError("P3 finish outside open window")
-        if self._p3_steps != self.horizon:
+        early = (getattr(self, '_dynamic_h_enabled', False)
+                 and type(effective_h) is int
+                 and effective_h == self._p3_steps
+                 and 0 < effective_h < self.horizon)
+        if not early and self._p3_steps != self.horizon:
             raise RuntimeError(
                 f"P2 window must complete exactly H={self.horizon} Draft steps "
                 f"(completed {self._p3_steps})"
@@ -1507,13 +1537,17 @@ class PersistentDraftQueue:
         # Reconcile aborts/preemptions and re-check frozen context provenance
         # immediately before the Worker commits its H-boundary partition.
         self.reconcile()
-        result = self.rpc("boundary")
+        result = (self.rpc("boundary", {"effective_h": effective_h})
+                  if early else self.rpc("boundary"))
         records = result["records"]
         self._worker_boundary_ready_ids = {
             record["req_id"]
             for record in records
             if isinstance(record, dict) and "req_id" in record
         }
+        if early and (type(result.get('effective_h')) is not int
+                      or result['effective_h'] != effective_h or result['carry']):
+            raise RuntimeError('P2 dynamic H Worker boundary acknowledgement mismatch')
         record_ids = [record["req_id"] for record in records]
         ready_ids = set(record_ids)
         carry = result["carry"]
@@ -1619,7 +1653,10 @@ class PersistentDraftQueue:
                 return
 
             advanced = self.advance_one_step()
-            if advanced and self._p3_steps == self.horizon:
+            effective_h = getattr(self, '_dynamic_h_effective', None)
+            if advanced and effective_h is not None:
+                self.finish_window(effective_h=effective_h)
+            elif advanced and self._p3_steps == self.horizon:
                 self.finish_window()
         except BaseException:
             try:
