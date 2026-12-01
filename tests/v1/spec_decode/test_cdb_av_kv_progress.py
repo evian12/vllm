@@ -46,6 +46,22 @@ def test_pinned_sequence_matches_independent_permutation_oracle():
         assert (progress_sequence(*free,claims,margin=margin,progress=pin) is not None)==oracle(free,claims,margin,pin)
 
 
+def test_contested_pinned_proof_solves_only_the_suffix(monkeypatch):
+    from vllm.v1.spec_decode import cdb_av_kv_progress as progress
+
+    original = progress.domain_safe_sequence
+    calls = []
+
+    def record(target_free, draft_free, claims, *, margin):
+        calls.append((target_free, draft_free, tuple(c.request_id for c in claims)))
+        return original(target_free, draft_free, claims, margin=margin)
+
+    monkeypatch.setattr(progress, "domain_safe_sequence", record)
+    claims = [KVClaim("other", 0, 0, 2, 2), KVClaim("pin", 1, 1, 4, 4)]
+    assert progress_sequence(3, 3, claims, margin=0, progress="pin") == ("pin", "other")
+    assert calls == [(4, 4, ("other",))]
+
+
 def test_ordinary_banker_may_change_finisher_but_pinned_growth_cannot():
     claims=[KVClaim('pin',1,1,4,4),KVClaim('other',3,3,4,4)]
     assert progress_sequence(3,3,claims,margin=0,progress='pin')==('pin','other')

@@ -47,17 +47,21 @@ def progress_sequence(target_free, draft_free, claims, *, margin, progress=None)
         if progress not in order:
             raise ValueError('Progress request requires exactly one live claim')
         return (progress, *[rid for rid in order if rid != progress])
-    # Validate resources and identities even if a pinned request cannot finish.
-    ordinary = domain_safe_sequence(target_free, draft_free, claims, margin=margin)
-    if progress is None or ordinary is None:
-        return ordinary
-    selected = [c for c in claims if c.request_id == progress]
-    if len(selected) != 1:
+    if progress is None:
+        return domain_safe_sequence(target_free, draft_free, claims, margin=margin)
+    first = next((claim for claim in claims if claim.request_id == progress), None)
+    if first is None:
+        # Preserve the distinction between an infeasible state and an invalid
+        # pin in an otherwise feasible state.
+        if domain_safe_sequence(target_free, draft_free, claims, margin=margin) is None:
+            return None
         raise ValueError('Progress request requires exactly one live claim')
-    first = selected[0]
     if (first.max_target-first.target > target_free-margin
             or first.max_draft-first.draft > draft_free-margin):
         return None
+    # Finishing a feasible first request adds its holdings to both resources.
+    # A complete pinned order itself proves feasibility, so solving the same
+    # claims once without the pin adds no check.
     rest = domain_safe_sequence(
         target_free+first.target, draft_free+first.draft,
         [c for c in claims if c.request_id != progress], margin=margin)
