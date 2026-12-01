@@ -873,6 +873,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
+        if getattr(self, '_unpinned_ready_selection', False):
+            # Let the running pass spend capacity only on Ready rows that
+            # actually pass the token budget and allocation proof. Unscheduled
+            # Ready work is frozen again before the waiting pass.
+            ready_rank = {rid: rank for rank, rid in enumerate(ready_ids)}
+            self.s.running.sort(key=lambda req: ready_rank.get(req.request_id,
+                                                               len(ready_rank)))
+            return tuple(ready_ids)
+
         from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
 
         capacity = self.s.max_num_running_reqs
@@ -940,12 +949,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
             claims = self._safe_kv_claims()
+            unpinned = getattr(self, '_unpinned_ready_selection', False)
+            progress = None if unpinned else self._live_progress_id(claims)
             order = progress_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims))
-            if order is not None:
+                margin=2*self.s.max_num_running_reqs, progress=progress)
+            if order is not None and not unpinned:
                 self._kv_progress_request_id = order[0] if order else None
         elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
@@ -1153,6 +1163,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._unpinned_ready_selection = (
+            self.progress_kv_enabled
+            and is_enabled('CDB_AV_UNPINNED_READY_SELECTION', default=False)
+        )
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (

@@ -111,6 +111,15 @@ def test_progress_queue_keeps_pin_until_completion_then_selects_next(queue):
     assert q._kv_progress_request_id=='c'
 
 
+def test_unpinned_ready_queue_never_stores_a_finisher(queue):
+    q, _, _, _ = queue
+    q._unpinned_ready_selection = True
+    assert tuple(q._safe_kv_order()) == ("a", "b", "c")
+    q.s.running.reverse()
+    assert tuple(q._safe_kv_order()) == ("c", "b", "a")
+    assert not hasattr(q, "_kv_progress_request_id")
+
+
 @pytest.fixture
 def queue():
     from vllm.v1.core.block_pool import BlockPool
@@ -222,12 +231,13 @@ def test_real_queue_uses_worker_ready_membership_to_open_new_prefill_demand(queu
 
 
 @pytest.mark.parametrize(
-    ('enabled', 'fully_reserved', 'denied_ready', 'expected_rows'),
-    [(False, False, False, 1), (True, True, False, 1),
-     (True, False, False, 4), (True, False, True, 3)],
+    ('enabled', 'fully_reserved', 'denied_ready', 'expected_rows', 'unpinned'),
+    [(False, False, False, 1, False), (True, True, False, 1, False),
+     (True, False, False, 4, False), (True, False, True, 3, False),
+     (False, False, False, 4, True), (False, False, True, 3, True)],
 )
 def test_real_scheduler_reclaims_verify_rows_from_blocked_prefill(
-        tmp_path, enabled, fully_reserved, denied_ready, expected_rows):
+        tmp_path, enabled, fully_reserved, denied_ready, expected_rows, unpinned):
     from transformers import OPTConfig
     from tests.v1.core.utils import create_requests, create_scheduler
     from vllm.v1.request import RequestStatus
@@ -254,12 +264,14 @@ def test_real_scheduler_reclaims_verify_rows_from_blocked_prefill(
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
     queue._kv_reservation_policy = 'domain_refill'
     queue._reclaim_ready_rows = enabled
+    queue._unpinned_ready_selection = unpinned
     queue.s = scheduler
     queue.ready = {r.request_id: {'tokens': [42, 42]} for r in published}
     queue.inflight, queue.leases, queue.draft_wait = {}, {}, {}
     queue.window = 1
     progress = published[0].request_id
-    queue._kv_progress_request_id = progress
+    if not unpinned:
+        queue._kv_progress_request_id = progress
     queue._safe_kv_order = lambda: {
         r.request_id: i for i, r in enumerate([published[0], *prefills, *published[1:]])
     }
