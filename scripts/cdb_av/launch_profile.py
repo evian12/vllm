@@ -34,6 +34,8 @@ def plan(root, profile, gpu, port, seed, run_dir, inherited=None, kv_policy="com
            if not k.startswith(('CDB_','BASELINE_','VLLM_','CUDA_'))
            and k not in ('PYTHONPATH','PYTHONHOME','PYTHONSTARTUP')}
     env.update(profiles[profile]['environment'])
+    if kv_policy == 'domain_refill':
+        env.update(profiles[profile].get('domain_refill_environment', {}))
     for key in ['PYTHONPATH','PYTHONHOME','PYTHONSTARTUP']:
         env.pop(key,None)
     env.update(CUDA_VISIBLE_DEVICES=str(gpu),BASELINE_OBSERVE_DIRECTORY=str(run_dir/'observer'),

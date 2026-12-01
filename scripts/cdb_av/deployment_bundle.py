@@ -88,13 +88,21 @@ def git(source, *args):
 
 
 def admission_profiles(profiles):
-    # A single API worker is the declared deployment profile. Existing frozen
-    # profiles are copied, never modified. No scheduler/H/K/budget settings change.
+    # The stable profile keeps its frozen scheduler environment. The explicit
+    # domain_refill launch uses the audited CDB development configuration.
     options = ['--max-http-requests', '128',
                '--max-http-request-body-bytes', str(4 << 20),
                '--http-request-body-timeout', '30']
-    return {name: dict(profile, command=profile['command']+options)
-            for name, profile in profiles.items()}
+    domain_refill_environment = {
+        'CDB_AV_DRAFT_EXTENSION': '1',
+        'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM': '1',
+        'CDB_AV_RECLAIM_READY_ROWS': '0',
+    }
+    return {
+        name: dict(profile, command=profile['command']+options,
+                   domain_refill_environment=domain_refill_environment.copy())
+        for name, profile in profiles.items()
+    }
 
 
 def build(source, frozen, output, artifacts, expected_commit):

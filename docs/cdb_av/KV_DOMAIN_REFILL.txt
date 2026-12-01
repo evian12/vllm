@@ -40,3 +40,12 @@ Actual Ready membership is tracked for the progress policy even without Ready
 coalescing. Execution4,H8,K/HF,olderpolicies,native,physicalKV unchanged.
 Finalusergates:originalShareGPT>=350tokens/s and matching nativebest on each
 original long-context protocol. CPU,functional,longrefill,performance separate.
+
+Development integration (2026-12-01)
+A fresh development bundle launched with --kv-reservation-policy domain_refill
+uses Draft Extension and Prefill KV headroom. The tested runtime is
+a4065149cbf7b3249fffd8ee1aac2bc7baf6a6d5. Its Qwen CodeElo open 128 test,
+GPU2 seed 42, measured 196.49 tokens/s against the archived 192.35 tokens/s.
+Two-model functional checks verified 3,132 extensions in existing Draft
+Forwards and 1,408 accepted extra candidates. This extends the development
+line. Release qualification still requires the original workload gates.

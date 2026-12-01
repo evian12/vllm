@@ -89,6 +89,27 @@ class LaunchPlanTests(unittest.TestCase):
         (folder/'cdb_av_kv_progress.py').write_text('# progress implementation')
         value=self.call(inherited={},kv_policy='domain_refill')
         self.assertEqual(value['environment']['CDB_AV_KV_RESERVATION_POLICY'],'domain_refill')
+        self.assertNotIn('CDB_AV_DRAFT_EXTENSION', value['environment'])
+
+    def test_adopted_options_apply_only_to_domain_refill(self):
+        from deployment_bundle import admission_profiles
+
+        folder = self.root / 'source/vllm/v1/spec_decode'
+        folder.mkdir(parents=True)
+        for name in ('cdb_av_kv_domains.py', 'cdb_av_kv_domain_safety.py',
+                     'cdb_av_kv_progress.py'):
+            (folder / name).write_text('# implemented')
+        profiles = admission_profiles({'test': self.profile})
+        (self.root / 'PROFILES.json').write_text(json.dumps(profiles))
+
+        adopted = self.call(inherited={'CDB_AV_DRAFT_EXTENSION': '0'},
+                            kv_policy='domain_refill')['environment']
+        self.assertEqual(adopted['CDB_AV_DRAFT_EXTENSION'], '1')
+        self.assertEqual(adopted['CDB_AV_PRESERVE_PREFILL_KV_HEADROOM'], '1')
+        self.assertEqual(adopted['CDB_AV_RECLAIM_READY_ROWS'], '0')
+        stable = self.call(inherited={})['environment']
+        for key in profiles['test']['domain_refill_environment']:
+            self.assertNotIn(key, stable)
 
     def test_default_policy_does_not_inherit_experimental_override(self):
         for policy in ['safe_sequence','model_domains','domain_sequence','domain_refill']:
