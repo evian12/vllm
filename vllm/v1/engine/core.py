@@ -449,7 +449,6 @@ class EngineCore:
                     emit('p2_ar_target_bypass',
                          window=self._cdb_persistent.window,
                          step=self._cdb_persistent._p3_steps)
-                self._cdb_target_bypassed = True
                 return {}, False
 
         scheduler_output = self.scheduler.schedule()
@@ -1291,23 +1290,21 @@ class EngineCoreProc(EngineCore):
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
 
-        # A bypass marker applies to just this iteration.
-        self._cdb_target_bypassed = False
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
-        # The Draft queue can make progress even when Target was skipped.
+        # An empty Target schedule can still advance the Draft queue.
         draft = None
         if (
-            self._cdb_target_bypassed
+            not model_executed
             and os.getenv("CDB_AV_DRAFT_PROGRESS_YIELD", "0") == "1"
             and type(self) is EngineCoreProc
             and not self.async_scheduling
             and self.scheduler.connector is None
             and self.scheduler.ec_connector is None
         ):
-            draft = self._cdb_persistent
+            draft = getattr(self, "_cdb_persistent", None)
         draft_before = (draft.window, draft._p3_steps) if draft is not None else None
         self.post_step(model_executed)
 
