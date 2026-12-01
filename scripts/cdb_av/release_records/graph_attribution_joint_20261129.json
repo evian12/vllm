@@ -1,0 +1,174 @@
+{
+  "created_at": 1795914605.9898272,
+  "status": "scoped_attribution_and_joint_long_prefix_passed_comprehensive_open",
+  "execution_source_commit": "f80842f85e73683a7fa15dfcbb200d4da1c3ded1",
+  "runtime_source_commit": "501e434a5f09302cabc00c5845097fb378371db8",
+  "four_states": {
+    "new_runtime_implementation": false,
+    "production_code_byte_identity_verified": true,
+    "CPU_full_rerun_this_iteration": false,
+    "last_CPU_full_source": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+    "last_CPU_full": {
+      "passed": 860,
+      "skipped": 16,
+      "subtests_passed": 27
+    },
+    "GPU_functional_scoped_passed": true,
+    "GPU_performance_qualified": false
+  },
+  "memory_attribution": {
+    "paired_comparison": {
+      "llama_sharegpt": {
+        "graph_gap_delta_bytes_by_order": {
+          "EG": 67108864,
+          "GE": 67108864
+        },
+        "static_eager_gap_delta_bytes_by_order": {
+          "EG": 0,
+          "GE": 0
+        },
+        "all_full_domain_release_counters_stable": true,
+        "normal_output_tokens": 24304,
+        "same_plan_in_both_orders": true
+      },
+      "qwen_codeelo": {
+        "graph_gap_delta_bytes_by_order": {
+          "EG": 247463936,
+          "GE": 247463936
+        },
+        "static_eager_gap_delta_bytes_by_order": {
+          "EG": 0,
+          "GE": 0
+        },
+        "all_full_domain_release_counters_stable": true,
+        "normal_output_tokens": 32768,
+        "same_plan_in_both_orders": true
+      }
+    },
+    "key_visits": 9168,
+    "Graph_captures": 4584,
+    "numerical_checks": 3056,
+    "private_dispatch_calls": 71028,
+    "ordinary_output_tokens": 57072,
+    "AR_tokens": 0,
+    "design": "每模型EG/GE两种顺序，各用新进程；每臂完整键域3轮，相同主要前向次数和静态上界；首轮两臂增加相同数值参考。臂边界清空Torch缓存，轮间不清空。",
+    "interpretation": "本实验将保留的设备used减Torch reserved差额关联到Graph路径：Llama64MiB、Qwen236MiB，两种顺序相同；eager差额为0。全部完整键域轮次释放后计数稳定。不能唯一指定CUDA内部allocator，也不是任意长时生产无泄漏证明。",
+    "old_observation": "旧126/212MiB物理free差额同时混有Torch reserved变化；旧值及诊断版本保留，不能把新配对结果逐字节强行回填旧实验。"
+  },
+  "joint_long_prefix": {
+    "created_at": 1795914494.776853,
+    "execution_source_commit": "f80842f85e73683a7fa15dfcbb200d4da1c3ded1",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "completed": true,
+    "profile": "llama_1024",
+    "real_prefix_tokens": 1015,
+    "leased_blocks": 512,
+    "KV_pages_per_model_per_request": 64,
+    "Draft_resident_entries": 52,
+    "Target_unique_keys": 84,
+    "Target_full_domain_rounds": 3,
+    "Target_captures": 252,
+    "max_combined_resident_entries": 76,
+    "numerical_checks": 181,
+    "all_logit_top1_KV_checks_passed": true,
+    "max_abs": 0.0,
+    "peak_process_torch_allocated": 22619719680,
+    "peak_process_torch_reserved": 23385341952,
+    "minimum_sampled_physical_free": 1103036416,
+    "after_long_prefix_fill": {
+      "allocated": 22611115008,
+      "reserved": 22951231488,
+      "free": 1642004480,
+      "total": 25252724736,
+      "device_used_minus_torch_reserved": 659488768
+    },
+    "release_with_Draft52_by_round": [
+      {
+        "allocated": 22611115008,
+        "reserved": 22837985280,
+        "free": 1650393088,
+        "total": 25252724736,
+        "device_used_minus_torch_reserved": 764346368
+      },
+      {
+        "allocated": 22611115008,
+        "reserved": 22837985280,
+        "free": 1650393088,
+        "total": 25252724736,
+        "device_used_minus_torch_reserved": 764346368
+      },
+      {
+        "allocated": 22611115008,
+        "reserved": 22837985280,
+        "free": 1650393088,
+        "total": 25252724736,
+        "device_used_minus_torch_reserved": 764346368
+      }
+    ],
+    "release_counters_stable": {
+      "allocated": true,
+      "reserved": true,
+      "free": true,
+      "device_used_minus_torch_reserved": true
+    },
+    "after_all_private_release": {
+      "allocated": 22608415744,
+      "reserved": 22837985280,
+      "free": 1650393088,
+      "total": 25252724736,
+      "device_used_minus_torch_reserved": 764346368
+    },
+    "after_empty_cache": {
+      "allocated": 22608415744,
+      "reserved": 22695378944,
+      "free": 1792999424,
+      "total": 25252724736,
+      "device_used_minus_torch_reserved": 764346368
+    },
+    "normal_output_tokens": 12152,
+    "AR_tokens": 0,
+    "free_KV_blocks_restored": 1518,
+    "private_forward_calls": {
+      "draft": 281,
+      "target_direct": 157,
+      "target_graph_dispatch": 2169
+    },
+    "raw_result_sha256": "69c1d3a6f2e50573f22be96f9cb695d5175e1ceff80727df756f4d616f63ecb9",
+    "limitation": "真实长前缀的内核/资源边界；固定合成token、静态配置、经验24个Draft键，不是数学最坏组合、自然调度压力或长期生产认证。",
+    "performance_qualification": false,
+    "comprehensive_infrastructure_accepted": false
+  },
+  "totals": {
+    "ordinary_output_tokens": 69224,
+    "AR_tokens": 0,
+    "failed_requests": 0,
+    "numerical_comparisons": 3237,
+    "Graph_captures": 4888
+  },
+  "observation_update": {
+    "id": "OBS-GRAPH-PHYSICAL-RETENTION-001",
+    "status": "Graph_path_associated_and_bounded_in_tested_domains",
+    "product_leak_proven": false,
+    "exact_native_allocator_identified": false,
+    "long_running_soak_certified": false,
+    "next": "把实测差额纳入资源预算；若出现增长或余量回退再细分CUDA内部资源。当前优先真实RPC/SSE故障、自然KV压力与部署/性能验收，避免无变化地重跑已完成组件。"
+  },
+  "invariants": "H/K/HF、接受/验证、队列优先级/让行及冻结输入/到达/seed/输出预算/数值门槛不变；Target仅现有Llama1024开启，Qwen4096 Target仍关闭；额度24/min_hits8不变。无新TPS收益声明。",
+  "limits": [
+    "长前缀为真实模型逐块计算的1015-token固定合成序列；不是自然调度压力或性能协议。",
+    "24个Draft键来自既有实测边际占用，非数学最大组合；Target84键只对应已核实width64/splits0/floor1024/query9域。",
+    "private操作仅在CPU/Worker空闲时独占租借KV；计数与正常生成token分开。",
+    "多小时自然场景、真实RPC/SSE异常、异步前端、当前源码同GPU native/完整矩阵与独立部署仍开放。",
+    "CPU860/16skip/27subtests按同代码/测试身份继承，未声称本轮重跑；当前仅审计JSON进入源码提交。"
+  ],
+  "evidence": {
+    "memory_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/graph_memory_attribution_20261129",
+    "joint_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/target_draft_joint_20261129",
+    "memory_audit_sha256": "d1e6fc21e07f76a7cb0136414b3112e86a2486b857f39f8c635734db2a62a995",
+    "joint_audit_sha256": "28a1221420dae57d5346f33e4b5ec02ea1fd854c961a524dae91b7321665845f",
+    "memory_plan_sha256": "7afb632f10e123878c5264c7d2e4bce6f633180a2df45dfd2aaef215b3aee9e6",
+    "joint_plan_sha256": "cd96f37749dc9ecaf6f012e7c519fe8e04b59835f870c58536cc6a8b393786be"
+  },
+  "comprehensive_infrastructure_accepted": false,
+  "ready_for_comprehensive_freeze": false
+}

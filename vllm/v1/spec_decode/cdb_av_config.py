@@ -75,16 +75,19 @@ def get_request_k_cap(extra_args, max_k: int) -> int:
         raise ValueError("SamplingParams.extra_args must be a mapping")
 
     policy = os.getenv("CDB_AV_K_POLICY", "manual").strip().lower()
-    if policy not in ("manual", "hf_confidence"):
+    if policy not in ("manual", "hf_confidence", "replay_acceptance",
+                      "request_avg_acceptance"):
         raise ValueError(
-            "CDB_AV_K_POLICY must be 'manual' or 'hf_confidence', "
+            "CDB_AV_K_POLICY must be 'manual', 'hf_confidence', or "
+            "'replay_acceptance', or 'request_avg_acceptance', "
             f"got {policy!r}"
         )
 
     # HF-confidence mode owns the request-level stopping decision. A client
     # may still send stale cdb_draft_k values (e.g. the old 1/2/3/4 cycle);
     # ignore them and let confidence choose actual K up to the server limit.
-    if policy == "hf_confidence":
+    if policy in ("hf_confidence", "replay_acceptance",
+                  "request_avg_acceptance"):
         return max_k
 
     cap = extra_args.get("cdb_draft_k", max_k)
@@ -93,6 +96,20 @@ def get_request_k_cap(extra_args, max_k: int) -> int:
             f"cdb_draft_k must be an integer in [1, {max_k}], got {cap!r}"
         )
     return cap
+
+
+def bound_output_budget_cap(cap: int, max_tokens: int, output_tokens: int) -> int:
+    """Reserve one Target bonus/correction; zero means CPU-side AR-only.
+
+    Only new admissions call this. A Carry's formal context and budget are
+    frozen. Zero must never be forwarded as a Worker Draft plan.
+    """
+    if type(cap) is not int or cap < 1:
+        raise ValueError(f"Invalid Draft cap: {cap!r}")
+    if (type(max_tokens) is not int or max_tokens < 1
+            or type(output_tokens) is not int or not 0 <= output_tokens <= max_tokens):
+        raise ValueError(f"Invalid output budget: {output_tokens!r}/{max_tokens!r}")
+    return min(cap, max(0, max_tokens - output_tokens - 1))
 
 
 def confidence_stop_flags(confidences, threshold: float) -> list[bool]:
@@ -323,6 +340,37 @@ def get_token_only_input_unsupported_reason(
     return None
 
 
+def get_persistent_request_unsupported_reason(
+    sampling_params,
+    prompt_token_ids,
+    *,
+    prompt_embeds=None,
+    mm_features=None,
+    has_encoder_inputs=False,
+    lora_request=None,
+    structured_output_request=None,
+) -> str | None:
+    """Share the persistent runtime's request domain across ingress and queue."""
+    if sampling_params is None:
+        return "missing_sampling_params"
+    if sampling_params.temperature != 0:
+        return "non_greedy_sampling"
+    reason = get_token_only_input_unsupported_reason(
+        prompt_token_ids, prompt_embeds, mm_features
+    )
+    if reason is not None:
+        return reason
+    if has_encoder_inputs:
+        return "encoder_inputs"
+    if lora_request is not None:
+        return "lora"
+    if structured_output_request:
+        return "structured_output"
+    if sampling_params.prompt_logprobs is not None:
+        return "prompt_logprobs"
+    return None
+
+
 def validate_verification_commit(
     record, request_finished: bool, drafts, generated
 ) -> int | None:
@@ -425,3 +473,56 @@ def validate_server_k_cap(cap, max_k: int) -> int:
             f"Draft K cap must be an integer in [1, {max_k}], got {cap!r}"
         )
     return cap
+
+
+def can_bypass_ar_target(*, window_open, steps, horizon, leased_ids,
+                         ready_ids, inflight_ids, waiting_count,
+                         running_rows):
+    """Conservative stage bypass; rows are (request ID, AR-ready boolean).
+
+    Never bypass a possible Prefill or published verification. H continues
+    advancing through the ordinary Draft post_step hook, including idle ticks.
+    """
+    if (not window_open or not 0 < steps < horizon or not leased_ids
+            or ready_ids or inflight_ids or not running_rows):
+        return False
+    ids = [rid for rid, _ in running_rows]
+    if len(set(ids)) != len(ids) or not set(leased_ids).issubset(ids):
+        return False
+    if waiting_count:
+        return False
+    return all(ar_ready for _, ar_ready in running_rows)
+
+
+def get_ragged_graph_query_bound() -> int:
+    raw = os.getenv('CDB_AV_DRAFT_RAGGED_MAX_QUERY', '2')
+    try:
+        bound = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Draft Graph query bound must be 2, 4 or 8') from exc
+    if bound not in (2, 4, 8):
+        raise ValueError('Draft Graph query bound must be 2, 4 or 8')
+    return bound
+
+
+def validate_ragged_graph_backend(bound, builder):
+    if bound not in (4, 8):
+        return
+    cls = type(builder)
+    if (cls.__module__ != 'vllm.v1.attention.backends.flash_attn'
+            or cls.__name__ != 'FlashAttentionMetadataBuilder'
+            or getattr(builder, 'aot_schedule', None) is not False):
+        raise ValueError(f'Query{bound} Graph requires FlashAttention FA2 without AOT scheduling')
+
+
+def get_ragged_sequence_floor(max_model_len, env=None):
+    """Optional launch-bound floor; live lengths, token rows and slots stay exact."""
+    raw = (os.environ if env is None else env).get('CDB_AV_RAGGED_GRAPH_SEQ_FLOOR', '0')
+    try:
+        floor = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Invalid ragged Graph sequence floor') from exc
+    if (type(raw) is not str or type(max_model_len) is not int or max_model_len < 1
+            or floor < 0 or floor > max_model_len or (floor and floor & (floor - 1))):
+        raise ValueError('Invalid ragged Graph sequence floor')
+    return floor

@@ -1,0 +1,357 @@
+{
+  "title": "Actual completed-GPU host fault and untrusted ACK ownership audit",
+  "review": {
+    "completed": true,
+    "at": 1795919518.8438787,
+    "execution_source_commit": "2accabaabab20174533d5e881969a898a114db8d",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "fault_cases_passed": 8,
+    "partial_chunked_prefill_fault_cases": 4,
+    "post_prefill_draft_token_fault_cases": 4,
+    "actual_post_GPU_host_fault_cases": 6,
+    "actual_post_GPU_Drop_ACK_fault_cases": 2,
+    "persistent_reset_rejection_services": 4,
+    "independent_teardown_after_Draft_error_services": 4,
+    "complete_normal_output_tokens": 22932,
+    "fresh_process_recovery_tokens": 14268,
+    "normal_failed_requests": 0,
+    "AR_tokens": 0,
+    "fault_cases": [
+      {
+        "case": "llama_step_after",
+        "mode": "step_after",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-llama-0-a0e07a97": {
+            "tokens": 1,
+            "kv_inputs": 56,
+            "next_position": 56
+          }
+        },
+        "owned_blocks_after_GPU": 4,
+        "GPU_phase": "prefill_with_draft_token",
+        "drafted_tokens_after_forward": 1,
+        "health_after": 503,
+        "normal_output_tokens": 118,
+        "expected_fail_closed": true,
+        "validated_reset_released_blocks": 4,
+        "ACK_precedes_CPU_release": true,
+        "CPU_Worker_owners_empty_after_valid_reset": true,
+        "release_boundary": "Validated Worker Reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "llama_reset_false",
+        "mode": "reset_false",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-llama-0-83c59063": {
+            "tokens": 1,
+            "kv_inputs": 56,
+            "next_position": 56
+          }
+        },
+        "owned_blocks_after_GPU": 4,
+        "GPU_phase": "prefill_with_draft_token",
+        "drafted_tokens_after_forward": 1,
+        "health_after": 503,
+        "normal_output_tokens": 118,
+        "expected_fail_closed": true,
+        "invalid_reset_responses": 2,
+        "rejected_reset_attempts": 2,
+        "CPU_blocks_retained_through_shutdown_error": 4,
+        "CPU_owner_maps_and_refs_unchanged": true,
+        "free_count_unchanged_on_rejected_reset": true,
+        "Worker_state_cleared_by_actual_reset": false,
+        "independent_teardown_after_Draft_error": true,
+        "release_boundary": "Ownedprocess exit;no successful reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "llama_reset_membership",
+        "mode": "reset_membership",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-llama-0-83718c5d": {
+            "tokens": 1,
+            "kv_inputs": 56,
+            "next_position": 56
+          }
+        },
+        "owned_blocks_after_GPU": 4,
+        "GPU_phase": "prefill_with_draft_token",
+        "drafted_tokens_after_forward": 1,
+        "health_after": 503,
+        "normal_output_tokens": 118,
+        "expected_fail_closed": true,
+        "invalid_reset_responses": 2,
+        "rejected_reset_attempts": 2,
+        "CPU_blocks_retained_through_shutdown_error": 4,
+        "CPU_owner_maps_and_refs_unchanged": true,
+        "free_count_unchanged_on_rejected_reset": true,
+        "Worker_state_cleared_by_actual_reset": true,
+        "independent_teardown_after_Draft_error": true,
+        "release_boundary": "Ownedprocess exit;no successful reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "llama_drop_incomplete",
+        "mode": "drop_incomplete",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-postgpu-drop-llama-0-a732c2ab": {
+            "tokens": 1,
+            "kv_inputs": 56,
+            "next_position": 56
+          }
+        },
+        "owned_blocks_after_GPU": 4,
+        "GPU_phase": "prefill_with_draft_token",
+        "drafted_tokens_after_forward": 1,
+        "health_after": 503,
+        "normal_output_tokens": 118,
+        "expected_fail_closed": true,
+        "invalid_Drop_responses": 1,
+        "CPU_Worker_ownership_preserved_on_bad_Drop": true,
+        "partial_delivered_tokens": 9,
+        "validated_reset_released_blocks": 5,
+        "ACK_precedes_CPU_release": true,
+        "CPU_Worker_owners_empty_after_valid_reset": true,
+        "release_boundary": "Validated Worker Reset ACK"
+      },
+      {
+        "case": "qwen_step_after",
+        "mode": "step_after",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-qwen-0-87e53a83": {
+            "tokens": 0,
+            "kv_inputs": 1024,
+            "next_position": 1087
+          }
+        },
+        "owned_blocks_after_GPU": 69,
+        "GPU_phase": "chunked_prefill_partial",
+        "drafted_tokens_after_forward": 0,
+        "health_after": 503,
+        "normal_output_tokens": 2048,
+        "expected_fail_closed": true,
+        "validated_reset_released_blocks": 69,
+        "ACK_precedes_CPU_release": true,
+        "CPU_Worker_owners_empty_after_valid_reset": true,
+        "release_boundary": "Validated Worker Reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "qwen_reset_false",
+        "mode": "reset_false",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-qwen-0-b959b4a8": {
+            "tokens": 0,
+            "kv_inputs": 1024,
+            "next_position": 1087
+          }
+        },
+        "owned_blocks_after_GPU": 69,
+        "GPU_phase": "chunked_prefill_partial",
+        "drafted_tokens_after_forward": 0,
+        "health_after": 503,
+        "normal_output_tokens": 2048,
+        "expected_fail_closed": true,
+        "invalid_reset_responses": 2,
+        "rejected_reset_attempts": 2,
+        "CPU_blocks_retained_through_shutdown_error": 69,
+        "CPU_owner_maps_and_refs_unchanged": true,
+        "free_count_unchanged_on_rejected_reset": true,
+        "Worker_state_cleared_by_actual_reset": false,
+        "independent_teardown_after_Draft_error": true,
+        "release_boundary": "Ownedprocess exit;no successful reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "qwen_reset_membership",
+        "mode": "reset_membership",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-probe-fault-qwen-0-b61a904e": {
+            "tokens": 0,
+            "kv_inputs": 1024,
+            "next_position": 1087
+          }
+        },
+        "owned_blocks_after_GPU": 69,
+        "GPU_phase": "chunked_prefill_partial",
+        "drafted_tokens_after_forward": 0,
+        "health_after": 503,
+        "normal_output_tokens": 2048,
+        "expected_fail_closed": true,
+        "invalid_reset_responses": 2,
+        "rejected_reset_attempts": 2,
+        "CPU_blocks_retained_through_shutdown_error": 69,
+        "CPU_owner_maps_and_refs_unchanged": true,
+        "free_count_unchanged_on_rejected_reset": true,
+        "Worker_state_cleared_by_actual_reset": true,
+        "independent_teardown_after_Draft_error": true,
+        "release_boundary": "Ownedprocess exit;no successful reset ACK",
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "partial_delivered_tokens": 1
+      },
+      {
+        "case": "qwen_drop_incomplete",
+        "mode": "drop_incomplete",
+        "dispatches": {
+          "model_forwards": 1,
+          "Graph_replays": 0
+        },
+        "CUDA_synchronize_returned": true,
+        "Worker_reported_step_counter": 1,
+        "Worker_member_state": {
+          "cmpl-postgpu-drop-qwen-0-82327274": {
+            "tokens": 0,
+            "kv_inputs": 1024,
+            "next_position": 1087
+          }
+        },
+        "owned_blocks_after_GPU": 69,
+        "GPU_phase": "chunked_prefill_partial",
+        "drafted_tokens_after_forward": 0,
+        "health_after": 503,
+        "normal_output_tokens": 2048,
+        "expected_fail_closed": true,
+        "invalid_Drop_responses": 1,
+        "CPU_Worker_ownership_preserved_on_bad_Drop": true,
+        "partial_delivered_tokens": 9,
+        "validated_reset_released_blocks": 69,
+        "ACK_precedes_CPU_release": true,
+        "CPU_Worker_owners_empty_after_valid_reset": true,
+        "release_boundary": "Validated Worker Reset ACK"
+      }
+    ],
+    "recovery_cases": [
+      {
+        "case": "llama_recovery",
+        "normal_output_tokens": 6076,
+        "KV_free_restored": 1518,
+        "CPU_Worker_owners_empty": true,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0
+      },
+      {
+        "case": "qwen_recovery",
+        "normal_output_tokens": 8192,
+        "KV_free_restored": 651,
+        "CPU_Worker_owners_empty": true,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0
+      }
+    ],
+    "production_code_changes": false,
+    "new_product_defect_reproduced": false,
+    "performance_qualification": false,
+    "owned_group_kills": 0,
+    "limits": [
+      "Qweninjection follows1024-token partialchunked prefill withzero drafttokens;Workerstepcounter isnotdrafted-token count. Llamainjection hasone drafttoken",
+      "Privatehostexception afteractualDraft forward/replay+CUDA sync;notactualCUDAkernel exception,poisonedcontext orhardwarefault certification",
+      "Actualfrontend\u2013EngineCore IPC;UniExecutorWorker methods share EngineCore process,notnetwork/distributedWorker RPC certification",
+      "RejectedReset preservesCPUleases throughfailedDraft cleanup;ownedprocess exit isresource release boundary,notinprocess automatic recovery",
+      "ValidReset freesDraftleases;formalTarget KV canremain untilfailedprocess exits,exceptcancelledTarget alreadyfreed",
+      "Finite originalfrozenbudget probes,notallnaturalraces orlongsoak/globalresource qualification",
+      "Injectedfailure streams areexpectedfailures andpartialdelivery;normalfullbudget outputs auditedseparately;noTPSclaim"
+    ],
+    "next": [
+      "NaturalKVpressure/progress withunchangedqueuepolicy",
+      "Low-intrusion frontend/textCPU attribution anddeclareddeployment/APIresource contracts",
+      "Current sameGPU native/fullfrozenprotocolperformance qualification"
+    ]
+  },
+  "private_diagnostic_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/postgpu_ack_20261129",
+  "private_script_sha256": {
+    "cleanup_trace_probe.py": "1511ed9b0d6bbeea98e384297cc78a2af1b39ff866a0bd3b5669b52d9e73ea9c",
+    "build_review.py": "7200078f49101ce5f717b8a788bfffdbc83cd15f7e16d1ddb2b803ffd9793e86",
+    "rpc_sse_probe.py": "8fa70de35094aa811a68694356c7090c1622028fecc2cebc764fbe021b869a62",
+    "run_gate.py": "a095b387a6e434bf662af03257720e6019c39b32952ab5d3944fd70ab225e768",
+    "final_checkpoint.py": "c40c9a592ecf56297ccb3656c1223f2847daa5affda60ecfc554d4c25c5a966a",
+    "shared_gate.py": "f78cf461614ec0f7d2c459ad2e6b4fb531692585325ebe99720a3a6d46c0385c",
+    "postgpu_probe.py": "7f38ee6a59397964c8cd401fcf4806456aea0a41b917ac6d8aaf0bd1840e82db"
+  },
+  "source_implementation_status": "Existing transactional Reset/Drop ownership and independent shutdown paths; no production code changes",
+  "CPU_validation": {
+    "execution_source_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+    "passed": 860,
+    "skipped": 16,
+    "subtests_passed": 27,
+    "full_rerun_this_iteration": false,
+    "inherited_by_code_and_test_byte_identity": true,
+    "wrapper_precheck": "CUDAGraph replay attachment/restoration without CUDA initialization; not a CDB functional test count"
+  },
+  "GPU_functional_status": "Eight real model post-GPU host/ACK fault services and two fresh-process original-budget recoveries passed",
+  "GPU_performance_status": "Not run; no throughput gain claim",
+  "profiles": [
+    "llama_1024",
+    "qwen_4096"
+  ],
+  "execution": "Real Llama 8B/1B and Qwen 8B/1.7B, BF16/FA2, synchronous UniExecutor, TP/PP/DP=1",
+  "dispatch_scope": "All eight injection points observe one actual Draft model forward and successful CUDA sync; Graph replay count zero at injection. Llama has one draft token; Qwen has 1024-token partial chunked prefill and zero draft tokens. Worker step counter is not drafted-token count. Normal Graph configuration unchanged; not replay-specific fault certification",
+  "immutable_rules": "H=8, K cap=8, HF, acceptance, verification, queue policy and frozen prompts/output budgets/seed/numeric gates unchanged",
+  "reproduction": [
+    "Use clean execution source 2accabaabab20174533d5e881969a898a114db8d with frozen payload referenced by case manifests; runtime byte identity501e434",
+    "Copy run_gate.py, shared_gate.py, postgpu_probe.py, rpc_sse_probe.py, cleanup_trace_probe.py and PLAN.json to a new empty result directory; verify script SHA256",
+    "Verify GPU3 idle; run /home/yypan/CDB-AV/.venv/bin/python run_gate.py; driver holds both GPU3 locks, records formal manifests before each service and only terminates owned process groups",
+    "Do not weaken persistent reset_false/reset_membership responses during shutdown: CPU ownership must remain through failed Draft cleanup, while independent resources still receive teardown",
+    "After STATUS=completed and RESULT.json exists, copy and execute build_review.py; preserve per-case EVENTS.jsonl block IDs/refcounts/free counts, actual dispatch/sync proof and cleanup traces",
+    "Early independent review before final RESULT existed is recorded in EARLY_REVIEW_NOT_READY.json as not-ready, not a service/GPU failure",
+    "Retain raw request/server/events remotely with hashes; use a new directory for independent runs"
+  ],
+  "acceptance": {
+    "comprehensive_infrastructure_accepted": false,
+    "ready_for_comprehensive_freeze": false,
+    "current_source_performance_qualified": false
+  }
+}

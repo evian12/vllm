@@ -17,7 +17,11 @@ import msgspec
 import zmq
 
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.distributed import stateless_destroy_torch_distributed_process_group
+from vllm.distributed import (
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    stateless_destroy_torch_distributed_process_group,
+)
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -426,6 +430,27 @@ class EngineCore:
                 probe["worker_received"],
             )
 
+        if (os.getenv('CDB_AV_AR_TARGET_BYPASS', '0') == '1'
+                and os.getenv('CDB_AV_PERSISTENT', '0') == '1'):
+            coalesce = self._cdb_persistent.can_defer_ready_target()
+            if coalesce or self._cdb_persistent.can_bypass_ar_target():
+                # No Scheduler output has been built/mutated. The normal
+                # post_step advances Draft and publishes only at fixed H.
+                self._process_aborts_queue()
+                from vllm.v1.spec_decode.cdb_av_refill import emit
+                if coalesce:
+                    emit('p2_target_coalesce',
+                         window=self._cdb_persistent.window,
+                         step=self._cdb_persistent._p3_steps,
+                         H=self._cdb_persistent.horizon,
+                         published=list(self._cdb_persistent.ready),
+                         worker_ready=list(self._cdb_persistent._worker_step_ready_ids))
+                else:
+                    emit('p2_ar_target_bypass',
+                         window=self._cdb_persistent.window,
+                         step=self._cdb_persistent._p3_steps)
+                return {}, False
+
         scheduler_output = self.scheduler.schedule()
         if os.getenv("CDB_AV_PERSISTENT", "0") == "1":
             self._cdb_persistent.before_target(scheduler_output)
@@ -773,12 +798,19 @@ class EngineCore:
             if p2 is not None and hasattr(p2, "close"):
                 p2.close()
         finally:
-            # Even a failed GPU drain must not skip executor teardown.
-            self.structured_output_manager.clear_backend()
-            if self.model_executor:
-                self.model_executor.shutdown()
-            if self.scheduler:
-                self.scheduler.shutdown()
+            # Each independent resource gets a teardown attempt, including after
+            # partial initialization or an earlier cleanup failure. Nested
+            # finally blocks preserve failures in the exception context chain.
+            try:
+                if manager := getattr(self, "structured_output_manager", None):
+                    manager.clear_backend()
+            finally:
+                try:
+                    if executor := getattr(self, "model_executor", None):
+                        executor.shutdown()
+                finally:
+                    if scheduler := getattr(self, "scheduler", None):
+                        scheduler.shutdown()
 
     def profile(self, is_start: bool = True):
         self.model_executor.profile(is_start)
@@ -1140,10 +1172,24 @@ class EngineCoreProc(EngineCore):
         signal.signal(signal.SIGINT, signal_handler)
 
         engine_core: EngineCoreProc | None = None
+        owns_process_groups = False
         try:
             vllm_config: VllmConfig = kwargs["vllm_config"]
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
+            # This entry point owns a dedicated EngineCore process. Only clean
+            # global groups created here by the singleton UniProc executor;
+            # external launchers and preexisting distributed owners keep theirs.
+            import torch.distributed as dist
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+            owns_process_groups = (
+                kwargs.get("executor_class") is UniProcExecutor
+                and not data_parallel
+                and parallel_config.world_size == 1
+                and not vllm_config.scheduler_config.async_scheduling
+                and not dist.is_initialized()
+            )
             if data_parallel:
                 parallel_config.data_parallel_rank_local = local_dp_rank
                 set_process_title("EngineCore", f"DP{dp_rank}")
@@ -1189,8 +1235,17 @@ class EngineCoreProc(EngineCore):
                 engine_core._send_engine_dead()
             raise e
         finally:
-            if engine_core is not None:
-                engine_core.shutdown()
+            try:
+                if engine_core is not None:
+                    engine_core.shutdown()
+            finally:
+                # Also cover constructor and Worker shutdown failures. The world
+                # group gets its own attempt even when a subgroup cleanup fails.
+                if owns_process_groups:
+                    try:
+                        destroy_model_parallel()
+                    finally:
+                        destroy_distributed_environment()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
@@ -1235,12 +1290,22 @@ class EngineCoreProc(EngineCore):
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
 
-        # Step the engine core.
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
-        # Post-step hook.
+        # An empty Target schedule can still advance the Draft queue.
+        draft = None
+        if (
+            not model_executed
+            and os.getenv("CDB_AV_DRAFT_PROGRESS_YIELD", "0") == "1"
+            and type(self) is EngineCoreProc
+            and not self.async_scheduling
+            and self.scheduler.connector is None
+            and self.scheduler.ec_connector is None
+        ):
+            draft = getattr(self, "_cdb_persistent", None)
+        draft_before = (draft.window, draft._p3_steps) if draft is not None else None
         self.post_step(model_executed)
 
         # If no model execution happened but there are waiting requests
@@ -1248,7 +1313,12 @@ class EngineCoreProc(EngineCore):
         # background threads (like NIXL handshake) to make progress.
         # Without this, the tight polling loop can starve background threads.
         if not model_executed and self.scheduler.has_unfinished_requests():
-            time.sleep(0.001)
+            draft_progressed = (
+                draft is not None
+                and (draft.window, draft._p3_steps) != draft_before
+            )
+            # Keep releasing the GIL. The 1 ms backoff is for idle polling.
+            time.sleep(0 if draft_progressed else 0.001)
 
         return model_executed
 
@@ -1540,9 +1610,11 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_group = vllm_config.parallel_config.stateless_init_dp_group()
 
     def shutdown(self):
-        super().shutdown()
-        if dp_group := getattr(self, "dp_group", None):
-            stateless_destroy_torch_distributed_process_group(dp_group)
+        try:
+            super().shutdown()
+        finally:
+            if dp_group := getattr(self, "dp_group", None):
+                stateless_destroy_torch_distributed_process_group(dp_group)
 
     def add_request(self, request: Request, request_wave: int = 0):
         if self.has_coordinator and request_wave != self.current_wave:

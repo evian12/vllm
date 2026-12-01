@@ -370,7 +370,11 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        while (
+            req_index < len(self.running)
+            and token_budget > 0
+            and (p2 is None or len(num_scheduled_tokens) < self.max_num_running_reqs)
+        ):
             request = self.running[req_index]
             p2 = getattr(self, "_cdb_p2", None)
             if p2 is not None and request.request_id in p2.frozen:
@@ -406,6 +410,13 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             is_p2_ready = p2 is not None and request.request_id in p2.ready
+            if (p2 is not None and request.num_output_tokens
+                    and request.num_computed_tokens < request.num_tokens - 1):
+                recompute_limit = p2.target_recompute_limit(
+                    request, request.num_computed_tokens
+                )
+                if recompute_limit is not None:
+                    num_new_tokens = min(num_new_tokens, recompute_limit)
             if (
                 not is_p2_ready
                 and 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens
@@ -466,6 +477,11 @@ class Scheduler(SchedulerInterface):
             if p2 is not None and not p2.can_schedule_verify(
                 request, num_new_tokens
             ):
+                req_index += 1
+                continue
+
+            if (getattr(p2, 'safe_kv_enabled', False) is True
+                    and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 req_index += 1
                 continue
 
@@ -604,7 +620,11 @@ class Scheduler(SchedulerInterface):
                 target_running_count = sum(
                     req.request_id not in frozen_ids for req in self.running
                 )
-                if target_running_count >= self.max_num_running_reqs:
+                if (
+                    target_running_count >= self.max_num_running_reqs
+                    or (p2 is not None
+                        and len(num_scheduled_tokens) >= self.max_num_running_reqs)
+                ):
                     break
 
                 request = self.waiting.peek_request()
@@ -715,6 +735,13 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+                    if (p2 is not None and request.num_output_tokens
+                            and num_computed_tokens < request.num_tokens - 1):
+                        recompute_limit = p2.target_recompute_limit(
+                            request, num_computed_tokens
+                        )
+                        if recompute_limit is not None:
+                            num_new_tokens = min(num_new_tokens, recompute_limit)
                     refill_queue = getattr(self, "_cdb_refill_queue", None)
                     if refill_queue is not None and request.request_id in refill_queue.ready:
                         # Full Target prompt prefill and candidate verification occur
@@ -781,6 +808,27 @@ class Scheduler(SchedulerInterface):
                     if self.is_encoder_decoder and request.has_encoder_inputs
                     else 0
                 )
+
+                if getattr(p2, 'safe_kv_enabled', False) is True:
+                    # Older sequence policies bound logical residency because
+                    # their proof is not connected to Ready/Carry opportunities.
+                    # The progress policy protects those opportunities directly;
+                    # its residency is governed by safe growth, execution by the
+                    # existing per-tick row cap.
+                    progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
+                    fits = ((progress_policy
+                             or len(self.running) < self.max_num_running_reqs)
+                            and (not progress_policy or p2.target_refill_demand_allows())
+                            and p2.target_allocation_fits_kv(
+                                request, num_new_tokens,
+                                computed=num_computed_tokens,
+                                lookahead=effective_lookahead_tokens))
+                else:
+                    fits = (not getattr(p2, 'reserved_kv_enabled', False)
+                            or p2.target_admission_fits_kv(request))
+                if not fits:
+                    self.encoder_cache_manager.free(request)
+                    break
 
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
@@ -881,12 +929,13 @@ class Scheduler(SchedulerInterface):
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
 
         assert token_budget >= 0
-        p2 = getattr(self, "_cdb_p2", None)
-        frozen_ids = p2.frozen if p2 is not None else set()
-        target_running_count = sum(
-            req.request_id not in frozen_ids for req in self.running
-        )
-        assert target_running_count <= self.max_num_running_reqs
+        if p2 is None:
+            assert len(self.running) <= self.max_num_running_reqs
+        else:
+            # CDB can hold additional logical RUNNING requests in frozen
+            # state. Several may return to native scheduling in one tick.
+            # Capacity applies to the requests sent to the Target this tick.
+            assert len(num_scheduled_tokens) <= self.max_num_running_reqs
         # Since some requests in the RUNNING queue may not be scheduled in
         # this step, the total number of scheduled requests can be smaller than
         # len(self.running).

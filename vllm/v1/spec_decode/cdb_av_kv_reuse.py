@@ -6,35 +6,73 @@ Ready caches remain owned but are not scheduler-frozen. A commit certificate is
 required before they can become active again. Rejection invalidates actual slots.
 """
 import os
+import json
+from vllm.logger import init_logger
 from collections import Counter
 import torch
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
 from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
 from vllm.v1.spec_decode.cdb_av_refill import emit
-from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint, BATCH_ENABLED
 from vllm.v1.spec_decode.cdb_av_kv_metrics import kv_segment_errors
+
+logger = init_logger(__name__)
+
+
+def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate):
+    """Return reusable input count, stable fallback reason, and diagnostic detail."""
+    if (
+        certificate is None
+        or certificate.get('source_fp') != token_fingerprint(old_prefix)
+        or certificate.get('drafts') != drafts
+    ):
+        return 0, 'provenance', 'source_fingerprint_or_draft_list_mismatch'
+
+    generated = certificate.get('generated')
+    if not isinstance(generated, list) or not generated:
+        return 0, 'commit_prefix', 'generated_missing_or_empty'
+
+    accepted = len(generated) - 1
+    if not 0 <= accepted <= len(drafts):
+        return 0, 'commit_prefix', 'accepted_count_out_of_range'
+    if generated[:accepted] != drafts[:accepted]:
+        return 0, 'commit_prefix', 'accepted_tokens_differ_from_drafts'
+
+    certified_prefix = old_prefix + generated
+    if len(prefix) < len(certified_prefix):
+        return 0, 'commit_prefix', 'target_prefix_shorter_than_certificate'
+    if prefix[:len(certified_prefix)] != certified_prefix:
+        mismatch = next(
+            (i for i, (actual, expected) in enumerate(
+                zip(prefix, certified_prefix)
+            ) if actual != expected),
+            min(len(prefix), len(certified_prefix)),
+        )
+        return 0, 'commit_prefix', f'target_prefix_diverged_at_{mismatch}'
+
+    # The final predicted candidate has no KV unless separately forwarded.
+    # Only inputs actually forwarded by Draft can be reused.
+    if cached_inputs != old_prefix + drafts[:-1]:
+        return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
+
+    common = 0
+    for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
+        if cached_token != current_token:
+            break
+        common += 1
+
+    # The final candidate and Target bonus token are not cached Draft inputs.
+    bound = len(old_prefix) + accepted
+    return min(common, bound), None, None
 
 
 def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
-    """Return safe input prefix length; invalid provenance means full fallback."""
-    if (certificate is None or certificate['source_fp'] != token_fingerprint(old_prefix)
-            or certificate['drafts'] != drafts):
-        return 0, 'provenance'
-    generated = certificate['generated']
-    accepted = len(generated)-1
-    if (not 0 <= accepted <= len(drafts) or generated[:accepted] != drafts[:accepted]
-            or prefix != old_prefix+generated):
-        return 0, 'commit_prefix'
-    # The final predicted candidate has no KV unless separately forwarded.
-    if cached_inputs != old_prefix+drafts[:-1]:
-        return 0, 'cached_input_lineage'
-    common = 0
-    for a,b in zip(cached_inputs,prefix[:-1]):
-        if a != b:break
-        common += 1
-    bound = len(old_prefix)+accepted
-    return min(common,bound), None
+    """Backward-compatible two-field interface for KV reuse callers."""
+    reusable, reason, _detail = reuse_span_diagnostic(
+        cached_inputs, prefix, old_prefix, drafts, certificate
+    )
+    return reusable, reason
 
 
 class ReuseDraftSession(PersistentDraftSession):
@@ -43,6 +81,11 @@ class ReuseDraftSession(PersistentDraftSession):
         self.cached = {}
         self.counters = Counter()
         self.history = []
+        self._draft_extension_enabled = (
+            self.policy == 'hf_confidence'
+            and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
+        )
+        self._fresh_extension_offers = ()
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
         result = super()._forward(ids, positions, cad, last_indices, req_ids, phase)
@@ -348,6 +391,7 @@ class ReuseDraftSession(PersistentDraftSession):
                 context_tokens=len(prefix),
                 fingerprint=plan["fingerprint"],
                 cap=plan["cap"],
+                k_source=plan.get("k_source", "configured"),
                 progress=0,
                 tokens=[],
                 blocks=blocks,
@@ -572,7 +616,8 @@ class ReuseDraftSession(PersistentDraftSession):
             member = dict(
                 req_id=rid, source='target_first',
                 context_tokens=len(prefix), fingerprint=plan['fingerprint'],
-                cap=plan['cap'], progress=0, tokens=[], blocks=blocks,
+                cap=plan['cap'], k_source=plan.get('k_source', 'configured'),
+                progress=0, tokens=[], blocks=blocks,
                 next_position=end - 1, next_token=prefix[-1],
                 ready=False, ready_at=None, origin_window=self.window,
                 prefix=prefix, kv_inputs=list(prefix[:start]),
@@ -596,7 +641,66 @@ class ReuseDraftSession(PersistentDraftSession):
             return self._prepare_legacy(plans, requests)
         return self._prepare_mixed(plans, requests)
 
-    def step(self):
+    def _continue_long_prefill(self):
+        """Advance one KV-only chunk without consuming a proposal token."""
+        if os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') != '1' or not self.pending_prefill:
+            return None
+        budget = self.p.vllm_config.scheduler_config.max_num_batched_tokens
+        materialized = sum(end - start for _, start, end, _, _, _ in self.pending_prefill)
+        if materialized + len(self.active) <= budget:
+            return None
+        if (len(self.pending_prefill) != 1 or budget <= len(self.active)
+                or self.steps_completed >= self.horizon):
+            raise RuntimeError('Invalid chunked Draft prefill budget')
+        prefix, start, end, blocks, rid, phase = self.pending_prefill[0]
+        member = self.members[rid]
+        stop = min(start + budget, end - 1)
+        if not (len(member['kv_inputs']) == start < stop < end):
+            raise RuntimeError('Invalid chunked Draft KV lineage')
+        positions = list(range(start, stop))
+        slots = [blocks[pos // self.block_size] * self.block_size + pos % self.block_size
+                 for pos in positions]
+        metadata = self._metadata([blocks], [stop], [stop - start], slots)
+        self._forward(torch.tensor(prefix[start:stop], dtype=torch.int32, device=self.p.device),
+                      torch.tensor(positions, dtype=torch.int64, device=self.p.device),
+                      metadata, None, [rid], 'chunked_draft_prefill')
+        member['kv_inputs'].extend(prefix[start:stop])
+        member['prefill_cursor'] = stop
+        self.pending_prefill[0] = (prefix, stop, end, blocks, rid, phase)
+        self.steps_completed += 1
+        active = self.active_member_ids()
+        return dict(pending=True, done=False, window=self.window,
+                    steps_completed=self.steps_completed, active_req_ids=active,
+                    newly_completed_req_ids=[],
+                    ready_req_ids=[rid for rid, m in self.members.items() if m['ready']],
+                    progress={rid: m['progress'] for rid, m in self.members.items()},
+                    slots=self.capacity - len(active), remaining_steps=self.horizon - self.steps_completed,
+                    prefill_pending=True)
+
+    def _extend_fresh_stop(self, ticket):
+        rid, window, step, progress = ticket
+        member = self.members.get(rid)
+        if (not self._draft_extension_enabled or ticket not in self._fresh_extension_offers
+                or window != self.window or step != self.steps_completed
+                or self.steps_completed >= self.horizon or self.pending_prefill
+                or not 0 < len(self.active) < self.capacity or member is None
+                or not member['ready'] or rid in self.active
+                or not 0 < progress == member['progress'] < member['cap']
+                or member['next_position'] >= len(member['blocks']) * self.block_size):
+            raise RuntimeError('CDB Draft Extension must extend a fresh stop in an existing batch')
+        member['extension_ready_at'] = member['ready_at']
+        member['ready'] = False
+        self.active.append(rid)
+
+    def step(self, draft_extension=None):
+        if draft_extension is not None:
+            draft_extension = tuple(draft_extension)
+            self._extend_fresh_stop(draft_extension)
+        if getattr(self, '_draft_extension_enabled', False):
+            self._fresh_extension_offers = ()
+        partial = self._continue_long_prefill()
+        if partial is not None:
+            return partial
         decode_inputs = {
             rid: (self.members[rid]['next_position'],
                   self.members[rid]['next_token'])
@@ -637,7 +741,26 @@ class ReuseDraftSession(PersistentDraftSession):
             if old_valid > end:
                 self.invalidate(blocks, end, old_valid)
             member['kv_inputs'] = list(prefix[:end])
+            member.pop('prefill_cursor', None)
 
+        if getattr(self, '_draft_extension_enabled', False):
+            extended_id = draft_extension[0] if draft_extension is not None else None
+            if draft_extension is not None:
+                if (extended_id not in status['newly_completed_req_ids']
+                        or status['progress'][extended_id] != draft_extension[3] + 1):
+                    raise RuntimeError('CDB Draft Extension did not generate exactly one token')
+                normal_rows = [rid for rid in decode_inputs if rid != extended_id]
+                if not normal_rows:
+                    raise RuntimeError('CDB Draft Extension launched without a normal row')
+                status['draft_extension'] = dict(request=extended_id,
+                    normal_rows=normal_rows, before=draft_extension[3],
+                    after=status['progress'][extended_id])
+            self._fresh_extension_offers = tuple(
+                (rid, self.window, self.steps_completed, status['progress'][rid])
+                for rid in status['newly_completed_req_ids']
+                if rid != extended_id
+                and 0 < status['progress'][rid] < self.members[rid]['cap'])
+            status['draft_extension_offers'] = self._fresh_extension_offers
         return status
 
     def boundary(self):
@@ -669,12 +792,404 @@ class ReuseDraftSession(PersistentDraftSession):
         return result
 
 class ReuseDraftQueue(PersistentDraftQueue):
+    @property
+    def model_domains_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('model_domains', 'domain_sequence', 'domain_refill')
+
+    @property
+    def safe_kv_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') in ('safe_sequence', 'domain_sequence', 'domain_refill')
+
+    @property
+    def progress_kv_enabled(self):
+        return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
+
+    @property
+    def preempt_protected(self):
+        protected = super().preempt_protected
+        progress = getattr(self, '_kv_progress_request_id', None)
+        if self.progress_kv_enabled and progress is not None:
+            protected = protected | {progress}
+        return protected
+
+    def _live_progress_id(self, claims):
+        progress = getattr(self, '_kv_progress_request_id', None)
+        return progress if any(c.request_id == progress for c in claims) else None
+
+    def _draft_extension_snapshot(self):
+        claims = self._safe_kv_claims()
+        return (tuple(claims), self._live_progress_id(claims),
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(),
+                tuple((r.request_id, r.num_tokens, r.num_computed_tokens)
+                      for r in self.s.running),
+                tuple(self.draft_wait), tuple(self.ready), tuple(self.inflight))
+
+    def offer_draft_extension(self, status):
+        # The normal in-window planner has already returned no plans.
+        if (self.s.waiting or not status['active_req_ids'] or status['slots'] < 1
+                or len(status['active_req_ids']) >= self.s.max_num_scheduled_tokens
+                or not status['remaining_steps']):
+            return
+        for ticket in status.get('draft_extension_offers', ()):
+            rid, _, _, progress = ticket
+            request = self.s.requests[rid]
+            if (request.max_tokens - request.num_output_tokens < progress + 2
+                    or request.num_tokens + progress + 2 > self.s.max_model_len
+                    or not self.draft_allocation_fits_kv(request, 0)):
+                continue
+            self._draft_extension_pending = (tuple(ticket), self._draft_extension_snapshot())
+            return
+
+    def take_draft_extension(self):
+        pending = self.__dict__.pop('_draft_extension_pending', None)
+        if pending is None or self.s.waiting:
+            return None
+        ticket, snapshot = pending
+        rid, window, step, _ = ticket
+        if (window != self.window or step != self._p3_steps or rid not in self.leases
+                or self._draft_extension_snapshot() != snapshot):
+            return None
+        return ticket
+
+    def _complete_domain_reservations_fit(self):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
+        return complete_reservations_fit(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+            margin=2*self.s.max_num_running_reqs)
+
+    def target_refill_demand_allows(self):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
+        ready_in_worker = set(getattr(self, '_worker_step_ready_ids', ()))
+        active = set(self.leases) - ready_in_worker
+        owned = set(self.leases) | set(self.ready) | set(self.inflight)
+        staged = {r.request_id for r in self.s.running} - owned
+        return has_refill_demand(
+            self.s.max_num_running_reqs, active, staged,
+            progress=getattr(self, '_kv_progress_request_id', None),
+            fully_reserved=self._complete_domain_reservations_fit())
+
+    def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
+        if not self.progress_kv_enabled:
+            return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
+        from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
+
+        capacity = self.s.max_num_running_reqs
+        progress = getattr(self, '_kv_progress_request_id', None)
+        if (getattr(self, '_reclaim_ready_rows', False)
+                and len(ready_ids) > 1
+                and len(set(running_ids).difference(occupied)) > capacity
+                and not self._complete_domain_reservations_fit()):
+            # Offer every published Ready candidate to the running pass. The
+            # Scheduler checks real token/KV costs and freezes what it did not
+            # schedule before considering new prefills. Keep the completion
+            # witness first even when it is currently prefilling.
+            ready_rank = {rid: rank for rank, rid in enumerate(ready_ids)}
+            self.s.running.sort(key=lambda req: (
+                -1 if req.request_id == progress
+                else ready_rank.get(req.request_id, len(ready_rank))))
+            return tuple(ready_ids)
+
+        return select_progress_ready(
+            running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
+            costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
+            token_budget=token_budget, progress=progress)
+
+    def _validate_safe_kv_profile(self):
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        scheduler = self.s
+        manager = scheduler.kv_cache_manager
+        groups = manager.kv_cache_config.kv_cache_groups
+        if (not self.reserved_kv_enabled or not self.draft_wait_enabled
+                or manager.enable_caching or scheduler.connector is not None
+                or len(groups) != 1
+                or not isinstance(groups[0].kv_cache_spec, FullAttentionSpec)
+                or groups[0].kv_cache_spec.block_size != self.block_size
+                or os.getenv('CDB_AV_REUSE_VALIDATE') == '1'
+                or getattr(self.engine, 'async_scheduling', False)
+                or scheduler.max_num_scheduled_tokens <
+                   scheduler.max_num_running_reqs * (self.max_k + 1)):
+            raise RuntimeError('Safe KV sequence requires synchronous single-pool '
+                               'full-attention, progress reservation, Draft wait, '
+                               'no prefix cache/connector/audit, and full Ready token capacity')
+
+    def _safe_kv_claims(self, candidate=None):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+        manager = self.s.kv_cache_manager
+        requests = list(self.s.running)
+        if candidate is not None and all(r is not candidate for r in requests):
+            if any(r.request_id == candidate.request_id for r in requests):
+                raise RuntimeError('KV candidate request identity mismatch')
+            requests.append(candidate)
+        claims = []
+        for request in requests:
+            rid = request.request_id
+            end = request.num_prompt_tokens + request.max_tokens
+            def pages(tokens):
+                return (min(tokens, self.s.max_model_len) + self.block_size - 1) // self.block_size
+            target_blocks, = manager.get_blocks(rid).blocks
+            draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+            claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
+                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
+                                  pages(end+self.max_k)))
+        return claims
+
+    def _safe_kv_order(self):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+            claims = self._safe_kv_claims()
+            order = progress_sequence(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims,
+                margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims))
+            if order is not None:
+                self._kv_progress_request_id = order[0] if order else None
+        elif self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
+            order = domain_safe_sequence(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+                margin=2*self.s.max_num_running_reqs)
+        else:
+            order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                                  self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
+        if order is None:
+            raise RuntimeError('Safe KV sequence invariant lost')
+        return {rid: i for i, rid in enumerate(order)}
+
+    def _prefill_cohort_fits(self, candidate, claims, target_free, draft_free):
+        """Leave each resident room for equal progress to the next completion.
+
+        This admission check counts the candidate's Draft prefix before its
+        Target prefill starts. Actual growth still uses the full completion
+        proof and the allocator in both domains.
+        """
+        from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
+
+        margin = 2 * self.s.max_num_running_reqs
+        if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+            return True
+
+        members = (*self.s.running, candidate)
+        remaining = [max(0, req.max_tokens - req.num_output_tokens)
+                     for req in members]
+        horizon = min((tokens for tokens in remaining if tokens), default=0)
+        target_room = target_free - margin
+        draft_room = draft_free - margin
+        for req, claim, tokens in zip(members, claims, remaining, strict=True):
+            assert req.request_id == claim.request_id
+            length = (req.num_prompt_tokens + req.num_output_tokens
+                      + min(tokens, horizon) + self.max_k)
+            target_length = min(length + self.s.num_lookahead_tokens, self.s.max_model_len)
+            draft_length = min(length, self.s.max_model_len)
+            target_pages = (target_length + self.block_size - 1) // self.block_size
+            draft_pages = (draft_length + self.block_size - 1) // self.block_size
+            target_room -= max(0, target_pages - claim.target)
+            draft_room -= max(0, draft_pages - claim.draft)
+            if min(target_room, draft_room) < 0:
+                return False
+        return True
+
+    def target_allocation_fits_kv(self, request, num_new_tokens, *,
+                                 computed=None, lookahead=None):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        waiting_admission = computed is not None
+        if computed is None:
+            computed = request.num_computed_tokens
+        if lookahead is None:
+            lookahead = self.s.num_lookahead_tokens
+        tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
+        pages = (tokens+self.block_size-1)//self.block_size
+        claims = self._safe_kv_claims(request)
+        claim = next(c for c in claims if c.request_id == request.request_id)
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+            draft_free = self.draft_pool.get_num_free_blocks()
+            if (waiting_admission and self.s.running
+                    and getattr(self, '_preserve_prefill_kv_headroom', False)
+                    and not request.num_output_tokens
+                    and all(req is not request for req in self.s.running)
+                    and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
+                return False
+            order = progress_after_growth(
+                target_free, draft_free, claims, request.request_id,
+                target=max(0, pages-claim.target), margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims))
+        elif self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
+            order = domain_sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                target=max(0, pages-claim.target),
+                margin=2*self.s.max_num_running_reqs)
+        else:
+            order = sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
+                request.request_id, target=max(0, pages-claim.target),
+                margin=2*self.s.max_num_running_reqs)
+        if order is None and not self.s.running:
+            raise RuntimeError('Safe KV reservation cannot fit one request')
+        return order is not None
+
+    def draft_allocation_fits_kv(self, request, extra):
+        from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
+        if self.progress_kv_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            claims = self._safe_kv_claims()
+            return progress_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
+                draft=extra, margin=2*self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims)) is not None
+        if self.model_domains_enabled:
+            from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
+            return domain_sequence_after_growth(
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+                request.request_id, draft=extra,
+                margin=2*self.s.max_num_running_reqs) is not None
+        return sequence_after_growth(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self._safe_kv_claims(), request.request_id, draft=extra,
+            margin=2*self.s.max_num_running_reqs) is not None
+
+    def begin_target_schedule(self, token_budget=None):
+        if self.safe_kv_enabled:
+            # The resource proof must have a scheduling opportunity. Preserve
+            # original request order among feasible finishers; blocked requests
+            # cannot occupy every Ready slot ahead of the progress request.
+            order = self._safe_kv_order()
+            self.s.running.sort(key=lambda request: order[request.request_id])
+        return super().begin_target_schedule(token_budget)
+
+    def draft_plan_requests(self):
+        requests = super().draft_plan_requests()
+        if self.safe_kv_enabled:
+            order = self._safe_kv_order()
+            requests.sort(key=lambda request: order[request.request_id])
+        return requests
+
+    def draft_wait_reason(self, request):
+        reason = super().draft_wait_reason(request)
+        if self.safe_kv_enabled and reason == 'kv_resource':
+            # Resource contention is waiting, never permission for AR fallback.
+            return None
+        return reason
+
+    @property
+    def reserved_kv_enabled(self):
+        return os.getenv('CDB_AV_RESERVE_KV_FOR_PROGRESS') == '1'
+
+    def target_admission_fits_kv(self, candidate):
+        """Keep capacity for complete Target progress and a private Draft lease."""
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        scheduler = self.s
+        manager = scheduler.kv_cache_manager
+        groups = manager.kv_cache_config.kv_cache_groups
+        if (manager.enable_caching or scheduler.connector is not None
+                or len(groups) != 1
+                or not isinstance(groups[0].kv_cache_spec, FullAttentionSpec)
+                or groups[0].kv_cache_spec.block_size != self.block_size
+                or os.getenv('CDB_AV_REUSE_VALIDATE') == '1'):
+            raise RuntimeError('CDB KV reservation requires one shared full-attention KV pool')
+
+        def pages(tokens):
+            return (min(tokens, scheduler.max_model_len) + self.block_size - 1) // self.block_size
+
+        # The progress guard also preserves the existing free-block margin
+        # used by Draft lease allocation.
+        required = 2 * scheduler.max_num_running_reqs
+        for request in (*scheduler.running, candidate):
+            rid = request.request_id
+            end = request.num_prompt_tokens + request.max_tokens
+            target = pages(end + self.max_k + scheduler.num_lookahead_tokens)
+            draft = pages(end + self.max_k)
+            target_blocks, = manager.get_blocks(rid).blocks
+            draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+            if len(target_blocks) > target or len(draft_blocks) > draft:
+                raise RuntimeError('CDB KV allocation exceeded the request reserve')
+            required += target - len(target_blocks) + draft - len(draft_blocks)
+
+        if self.model_domains_enabled:
+            target_required = draft_required = 2 * scheduler.max_num_running_reqs
+            for request in (*scheduler.running, candidate):
+                rid = request.request_id
+                end = request.num_prompt_tokens + request.max_tokens
+                target_blocks, = manager.get_blocks(rid).blocks
+                draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+                target_required += pages(end + self.max_k + scheduler.num_lookahead_tokens) - len(target_blocks)
+                draft_required += pages(end + self.max_k) - len(draft_blocks)
+            fits = (manager.block_pool.get_num_free_blocks() >= target_required
+                    and self.draft_pool.get_num_free_blocks() >= draft_required)
+            if not fits and not scheduler.running:
+                raise RuntimeError('CDB model domains cannot reserve one request')
+            return fits
+
+        free = manager.block_pool.get_num_free_blocks()
+        if free >= required:
+            return True
+        if not scheduler.running:
+            raise RuntimeError(f'CDB KV reservation cannot fit one request: {required} > {free}')
+        return False
+
     def __init__(self,engine):
+        from vllm.v1.spec_decode.cdb_av_config import is_enabled
+        self._reuse_parent_ownership_check = is_enabled(
+            "CDB_AV_KV_CHECK_REUSE", default=False)
         super().__init__(engine)
+        logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
+            source=__file__, fingerprint_batch=BATCH_ENABLED,
+            ownership_parent_only=self._reuse_parent_ownership_check)))
         self.cached_leases={};self.commits={};self.audit_leases={}
         self.history_pages=set();self.replayed=set();self.replay_blocks=[]
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
+        self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
+        self._preserve_prefill_kv_headroom = is_enabled(
+            'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._draft_extension_enabled = is_enabled(
+            'CDB_AV_DRAFT_EXTENSION', default=False)
+        if self._draft_extension_enabled and (
+                not self.progress_kv_enabled
+                or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
+                or self.horizon != 8 or not self._uses_mixed_prefill):
+            raise ValueError('Draft Extension requires split KV and fixed-H HF refill')
+        if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
+            raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
+        if self.safe_kv_enabled:
+            self._validate_safe_kv_profile()
+        # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
+        self._audit_cleanup_safe = True
+        self._audit_staged = False
+        if self.model_domains_enabled:
+            self._validate_safe_kv_profile()
+            if os.getenv('CDB_AV_REUSE_REPLAY') == '1':
+                raise RuntimeError('Model domains do not support audit replay')
+            from vllm.v1.spec_decode.cdb_av_kv_domains import (
+                DraftDomainBlockPool, validate_layout_ack,
+            )
+            target_pool = self.s.kv_cache_manager.block_pool
+            ack = self.rpc('kv_domains')
+            validate_layout_ack(ack, target_pool.num_gpu_blocks, self.block_size)
+            self._domain_layout_proof = ack
+            self._model_domain_pool = DraftDomainBlockPool(
+                target_pool.num_gpu_blocks, False, self.block_size)
+            logger.info('[CDB_KV_MODEL_DOMAINS] %s', json.dumps(ack))
+
+    def _release_audit_leases(self):
+        """Release each audit owner after Worker quiescence; retain failed owners."""
+        pool = self.draft_pool
+        for rid, blocks in list(self.audit_leases.items()):
+            if any(block.is_null or block.ref_cnt != 1 for block in blocks):
+                raise RuntimeError(f"Cleanup lost audit KV ownership: owner={rid}")
+            pool.free_blocks(blocks)
+            self.audit_leases.pop(rid)
 
     def release(self,rid,reason):
         if reason!='ready_acknowledged':return super().release(rid,reason)
@@ -699,7 +1214,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             bs=self.cached_leases[rid]
             if any(b.ref_cnt!=1 or b.is_null for b in bs):
                 raise RuntimeError('Cached lease ownership lost')
-            self.s.kv_cache_manager.block_pool.free_blocks(bs)
+            self.draft_pool.free_blocks(bs)
             self.cached_leases.pop(rid)
             self.commits.pop(rid,None)
             emit('reuse_lease_release',req_id=rid,reason=reason,blocks=[b.block_id for b in bs])
@@ -712,6 +1227,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        # The parent just validated a STRICT superset of these same pages,
+        # including audit/replay/pending owners, refcounts and null blocks.
+        # This is same-call reuse only: the parent still runs on EVERY call.
+        if (getattr(self, "_reuse_parent_ownership_check", False)
+                or self.model_domains_enabled):
+            return
         owned=[b for rows in [*self.leases.values(),*self.cached_leases.values()] for b in rows]
         ids=[b.block_id for b in owned]
         formal={b for req in self.s.running for group in self.s.kv_cache_manager.get_block_ids(req.request_id) for b in group}
@@ -742,7 +1263,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _rollback_allocations(self, allocations):
         """Free temporary allocations, retaining ownership records on failure."""
-        pool=self.s.kv_cache_manager.block_pool
+        pool=self.draft_pool
         for blocks in allocations:
             if not blocks:
                 continue
@@ -755,8 +1276,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.pending_allocations.append(list(blocks))
 
     def plans(self):
-        plans=[];planned_prefill_tokens=0;pool=self.s.kv_cache_manager.block_pool
-        for req in self.s.running:
+        plans=[];planned_prefill_tokens=0;pool=self.draft_pool
+        requests = self.draft_plan_requests()
+        refill_progress = getattr(self, '_kv_progress_request_id', None)
+        if self.progress_kv_enabled and self._complete_domain_reservations_fit():
+            # For a fixed resident set, actual growth decreases free and total
+            # remaining need by the same amount. This mode remains fully
+            # reserved throughout this planning call; no pin slot is needed.
+            refill_progress = None
+        for req in requests:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
                 break
@@ -764,6 +1292,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (rid in self.leases or rid in self.ready or rid in self.inflight or req.status!=RequestStatus.RUNNING
                     or req.is_finished() or not req.num_output_tokens or req.spec_token_ids
                     or req.num_computed_tokens!=req.num_tokens-1):continue
+            if self.progress_kv_enabled:
+                from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
+                active = getattr(self, '_draft_admission_active_ids', self.carry)
+                if not can_refill_with_progress(
+                        self.s.max_num_running_reqs, active,
+                        [plan['req_id'] for plan in plans], rid,
+                        progress=refill_progress):
+                    continue
             reason = self.unsupported_reason(req)
             if reason is not None:
                 emit(
@@ -773,9 +1309,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     reason=reason,
                 )
                 continue
-            params=req.sampling_params
-            from vllm.v1.spec_decode.cdb_av_config import get_request_k_cap
-            cap = get_request_k_cap(params.extra_args, self.max_k)
+            ctx = RefillQueue.context(req) if self.acceptance_replay else None
+            cap, k_source = self.resolve_k_cap(req, ctx)
+            if cap == 0:
+                continue  # Cached leases follow existing finish/preempt cleanup.
             cached=self.cached_leases.get(rid,[])
             from vllm.v1.spec_decode.cdb_av_config import (
                 can_verify_ready_tokens,
@@ -798,7 +1335,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if req.num_tokens+cap>=self.s.max_model_len:
                 self.discard_cached([rid] if cached else [],'length_limit');continue
 
-            ctx=RefillQueue.context(req)
+            if ctx is None:
+                ctx=RefillQueue.context(req)
             prefix=list(req.prompt_token_ids)+list(req.output_token_ids)
             commit=self.commits.get(rid) if cached else None
             reuse_start=0
@@ -807,13 +1345,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 expected_cached_inputs = (
                     list(commit["old_prefix"]) + list(commit["drafts"][:-1])
                 )
-                reuse_start, reuse_reason = reuse_span(
+                reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
                     expected_cached_inputs,
                     prefix,
                     list(commit["old_prefix"]),
                     list(commit["drafts"]),
                     commit,
                 )
+            else:
+                reuse_detail = "no_prior_commit"
             prefill_cost=len(prefix)-reuse_start
             emit(
                 "p2_reuse_plan",
@@ -822,8 +1362,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 reused_tokens=reuse_start,
                 prefill_tokens=prefill_cost,
                 reason=reuse_reason,
+                detail=reuse_detail,
             )
-            if prefill_cost > self.s.max_num_scheduled_tokens:
+            token_limit = self._cdb_admit_token_limit
+            budget = self.s.max_num_scheduled_tokens
+            charge = prefill_cost
+            if (os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') == '1'
+                    and token_limit and prefill_cost > token_limit):
+                if plans:
+                    continue
+                charge = token_limit
+            if charge > budget:
                 self.discard_cached([rid] if cached else [], "prefill_token_limit")
                 emit(
                     "p2_skip_prefill_too_large",
@@ -837,10 +1386,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             from vllm.v1.spec_decode.cdb_av_config import (
                 can_admit_prefill_tokens,
             )
-            token_limit=self._cdb_admit_token_limit
             if not can_admit_prefill_tokens(
                 planned_prefill_tokens,
-                prefill_cost,
+                charge,
                 token_limit,
                 self.s.max_num_scheduled_tokens,
             ):
@@ -860,6 +1408,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
             if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
                 self.discard_cached([rid] if cached else [],'capacity_fallback');continue
+
+            if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
+                continue
 
             # Stage all fallible work before transferring cached lease ownership,
             # publishing an active lease, or consuming the commit certificate.
@@ -881,7 +1432,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         raise RuntimeError('P2 allocator returned an incomplete audit lease')
                     if any(b.ref_cnt!=1 or b.is_null for b in audit_blocks):
                         raise RuntimeError('P2 audit lease not exclusive')
-                plan=dict(req_id=rid,prefix=prefix,cap=cap,
+                plan=dict(req_id=rid,prefix=prefix,cap=cap,k_source=k_source,
                     blocks=[b.block_id for b in blocks],
                     audit_blocks=[b.block_id for b in audit_blocks],
                     reuse=bool(cached),commit=commit,**ctx)
@@ -897,10 +1448,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     raise RuntimeError('P2 cached lease changed during plan staging')
                 self.cached_leases.pop(rid)
             self.leases[rid]=blocks
+            self.admit_draft_wait(rid)
             self.history_pages.update(b.block_id for b in blocks)
             self.contexts[rid]={'context':ctx,'computed':req.num_computed_tokens}
             if audit_blocks:
                 self.audit_leases[rid]=audit_blocks
+                self._audit_staged = True
             if commit is not None:
                 self.commits.pop(rid,None)
             plans.append(plan)
@@ -908,29 +1461,64 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return plans
 
     def rpc(self,operation,payload=None):
+        staged = getattr(self, '_audit_staged', False)
+        if operation == 'open' and staged:
+            # Plans allocate audit pages before the new Worker window opens.
+            # They are not yet visible to the Worker and must remain staged.
+            pass
+        elif operation not in ('prepare', 'drop', 'reset') and self.audit_leases:
+            if staged or not self._audit_cleanup_safe:
+                raise RuntimeError(
+                    'Cannot advance Worker while audit leases await Prepare/Drop/Reset'
+                )
+            self._release_audit_leases()
+        if operation == 'drop' and self.audit_leases and (
+            staged or not self._audit_cleanup_safe
+        ):
+            dropping = set((payload or {}).get('ids', ()))
+            if not set(self.audit_leases).issubset(dropping):
+                raise RuntimeError('Failed Prepare audit leases require a complete Worker Drop')
+
+        if operation == 'prepare' and self.audit_leases:
+            self._audit_staged = False
+            self._audit_cleanup_safe = False
         result=super().rpc(operation,payload)
+        if operation == 'prepare':
+            expected = [plan['req_id'] for plan in (payload or {}).get('plans', ())]
+            if result.get('prepared') != expected:
+                raise RuntimeError(
+                    f'Incomplete Worker Prepare acknowledgement: expected={expected}, '
+                    f'prepared={result.get("prepared")}'
+                )
+            self._audit_cleanup_safe = True
+            self._audit_staged = False
+        elif operation == 'drop' and (staged or not self._audit_cleanup_safe):
+            expected = set((payload or {}).get('ids', ()))
+            dropped = set(result.get('dropped', ()))
+            if dropped != expected:
+                raise RuntimeError(
+                    f'Incomplete Worker Drop acknowledgement for failed Prepare '
+                    f'audit leases: expected={sorted(expected)}, dropped={sorted(dropped)}'
+                )
+            self._audit_cleanup_safe = True
+            self._audit_staged = False
+        elif operation == 'reset':
+            if not result.get('reset'):
+                raise RuntimeError('Worker Reset did not acknowledge completion; audit KV leases remain owned')
+            self._audit_cleanup_safe = True
+            self._audit_staged = False
+
         if operation=='prepare' and os.getenv('CDB_AV_REUSE_REPLAY','0')=='1':
             keys={(p['commit']['k'],p['commit']['accepted']) for p in payload['plans'] if p.get('commit')}
             if keys-self.replayed:
-                self.replay_blocks=self.s.kv_cache_manager.block_pool.get_new_blocks(len(self.history_pages))
+                self.replay_blocks=self.draft_pool.get_new_blocks(len(self.history_pages))
                 mapping={k:b.block_id for k,b in zip(sorted(self.history_pages),self.replay_blocks)}
                 super().rpc('replay',{'mapping':mapping})
-                self.s.kv_cache_manager.block_pool.free_blocks(self.replay_blocks)
+                self.draft_pool.free_blocks(self.replay_blocks)
                 self.replay_blocks=[];self.replayed.update(keys)
-        if operation == "prepare":
-            # Validation RPC copied comparisons to CPU and synchronized before ACK.
-            # Remove each ownership record only after its allocation is freed, so
-            # a later failure leaves the remaining leases accurately tracked.
-            pool = self.s.kv_cache_manager.block_pool
-            for rid, blocks in list(self.audit_leases.items()):
-                if any(
-                    block.is_null or block.ref_cnt != 1 for block in blocks
-                ):
-                    raise RuntimeError(
-                        f"P2 audit lease ownership lost for {rid}"
-                    )
-                pool.free_blocks(blocks)
-                self.audit_leases.pop(rid)
+        if operation in ('prepare', 'drop') and self.audit_leases:
+            # Reset owns its allocation snapshot; it releases pages after ACK.
+            self._release_audit_leases()
         return result
 
     def close(self):

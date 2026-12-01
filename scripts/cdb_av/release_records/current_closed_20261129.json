@@ -1,0 +1,216 @@
+{
+  "execution_source_commit": "bd33f2fbac090de6ed00eb9fdd852b6ddddd4af9",
+  "runtime_source_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+  "source_clean": true,
+  "scope": "Current CDB LlamaShareGPT closedC16,three original seeds,warmup128x128+measurement512originalbudgets;native reused",
+  "runs": [
+    {
+      "seed": 42,
+      "throughput_tok_s": 350.36222499431864,
+      "latency_s": {
+        "ttft": {
+          "p50": 0.05244460981339216,
+          "p95": 0.1032764682546258
+        },
+        "e2e": {
+          "p50": 8.94148027524352,
+          "p95": 15.612910146592183
+        },
+        "tpot": {
+          "p50": 0.04678807649036017,
+          "p95": 0.0625608312787753
+        },
+        "scheduled_ttft": {
+          "p50": null,
+          "p95": null
+        },
+        "scheduled_e2e": {
+          "p50": null,
+          "p95": null
+        }
+      },
+      "full_measurement_requests": 512,
+      "measurement_tokens": 101003,
+      "total_audited_tokens": 117387,
+      "AR_tokens": 0,
+      "failed_requests": 0,
+      "measurement_preemptions": 0,
+      "plan_sha256": "526f1227efb2385aa23f8e276cb373d30b2a72d45ba34620d6cfc4ca058c5a3b",
+      "historical_native_TPS": 220.35061958625062,
+      "ratio_to_historical_native": 1.5900215105008058,
+      "historical_d6_TPS": 349.1101025956328,
+      "delta_vs_historical_d6_pct": 0.3586611757655511,
+      "historical_350_TPS": 351.3144474109423,
+      "delta_vs_historical_350_pct": -0.27104561843135366,
+      "KV_cache_tokens": 24304,
+      "fair_checks_before_measurement": 12,
+      "last_partial_graph_milestone": {
+        "fallback_layout": 591,
+        "calls": 10368,
+        "fallback_warmup": 269,
+        "capture": 24,
+        "fair_direct_replay": 9263,
+        "replay": 9263,
+        "fair_live_checks": 12,
+        "fallback_budget": 221
+      },
+      "Draft_replay_log_events": 5,
+      "NCCL_warning_count": 0
+    },
+    {
+      "seed": 43,
+      "throughput_tok_s": 351.9665434965472,
+      "latency_s": {
+        "ttft": {
+          "p50": 0.051342959981411695,
+          "p95": 0.09763586893677711
+        },
+        "e2e": {
+          "p50": 9.061221283394843,
+          "p95": 15.854638669034465
+        },
+        "tpot": {
+          "p50": 0.04641614546637594,
+          "p95": 0.06253220950486138
+        },
+        "scheduled_ttft": {
+          "p50": null,
+          "p95": null
+        },
+        "scheduled_e2e": {
+          "p50": null,
+          "p95": null
+        }
+      },
+      "full_measurement_requests": 512,
+      "measurement_tokens": 101003,
+      "total_audited_tokens": 117387,
+      "AR_tokens": 0,
+      "failed_requests": 0,
+      "measurement_preemptions": 0,
+      "plan_sha256": "fe51cb83d405cfe920747b61321812e205de66cc804b4886777c3a7577aefad3",
+      "historical_native_TPS": 220.91615591765125,
+      "ratio_to_historical_native": 1.5932132352861794,
+      "historical_d6_TPS": 350.1228972024952,
+      "delta_vs_historical_d6_pct": 0.5265711865127587,
+      "historical_350_TPS": 351.417623031014,
+      "delta_vs_historical_350_pct": 0.1562017467418686,
+      "KV_cache_tokens": 24304,
+      "fair_checks_before_measurement": 12,
+      "last_partial_graph_milestone": {
+        "fallback_layout": 598,
+        "calls": 10368,
+        "fallback_warmup": 258,
+        "capture": 24,
+        "fair_direct_replay": 9228,
+        "replay": 9228,
+        "fair_live_checks": 12,
+        "fallback_budget": 260
+      },
+      "Draft_replay_log_events": 8,
+      "NCCL_warning_count": 0
+    },
+    {
+      "seed": 44,
+      "throughput_tok_s": 350.65341730835473,
+      "latency_s": {
+        "ttft": {
+          "p50": 0.051414979621768,
+          "p95": 0.1038604212924838
+        },
+        "e2e": {
+          "p50": 9.10445540258661,
+          "p95": 15.589233510755001
+        },
+        "tpot": {
+          "p50": 0.04650826901451159,
+          "p95": 0.06189124426034209
+        },
+        "scheduled_ttft": {
+          "p50": null,
+          "p95": null
+        },
+        "scheduled_e2e": {
+          "p50": null,
+          "p95": null
+        }
+      },
+      "full_measurement_requests": 512,
+      "measurement_tokens": 101003,
+      "total_audited_tokens": 117387,
+      "AR_tokens": 0,
+      "failed_requests": 0,
+      "measurement_preemptions": 0,
+      "plan_sha256": "0f161c82e588d92fed873cfca8c19eebcb4ebb29ac7b79ea7b7f10ff0b156b44",
+      "historical_native_TPS": 220.17835774582636,
+      "ratio_to_historical_native": 1.5925880313502412,
+      "historical_d6_TPS": 349.95181611987215,
+      "delta_vs_historical_d6_pct": 0.2004850828498883,
+      "historical_350_TPS": 349.87362253454774,
+      "delta_vs_historical_350_pct": 0.22287898360500158,
+      "KV_cache_tokens": 24304,
+      "fair_checks_before_measurement": 12,
+      "last_partial_graph_milestone": {
+        "fallback_layout": 595,
+        "calls": 10368,
+        "fallback_warmup": 245,
+        "capture": 24,
+        "fair_direct_replay": 9263,
+        "replay": 9263,
+        "fair_live_checks": 12,
+        "fallback_budget": 241
+      },
+      "Draft_replay_log_events": 8,
+      "NCCL_warning_count": 0
+    }
+  ],
+  "mean_CDB_TPS": 350.9940619330735,
+  "sample_stdev_CDB_TPS": 0.8546862198553312,
+  "min_CDB_TPS": 350.36222499431864,
+  "max_CDB_TPS": 351.9665434965472,
+  "historical_native_mean_TPS": 220.48171108324274,
+  "mean_per_seed_ratio_to_historical_native": 1.5919409257124089,
+  "historical_d6_mean_TPS": 349.72827197266673,
+  "delta_of_means_vs_historical_d6_pct": 0.3619352685634958,
+  "historical_original350_mean_TPS": 350.8685643255013,
+  "delta_of_means_vs_historical_original350_pct": 0.035767697745581195,
+  "measurement_requests": 1536,
+  "warmup_requests": 384,
+  "total_requests": 1920,
+  "measurement_output_tokens": 303009,
+  "warmup_output_tokens": 49152,
+  "total_output_tokens": 352161,
+  "AR_tokens": 0,
+  "failed_requests": 0,
+  "measurement_preemptions": 0,
+  "native_services_launched": 0,
+  "production_code_changes": false,
+  "CPU_full_inherited": {
+    "execution_source_commit": "1d37c97c92ba282eb5e5ecebb2610877b35f8e4e",
+    "passed": 887,
+    "skipped": 16,
+    "subtests_passed": 29
+  },
+  "CPU_full_rerun_this_iteration": false,
+  "remaining_owned_processes": [],
+  "GPU3_compute_processes": [],
+  "GPU2_health_http": 200,
+  "generated_artifacts_unchanged": 10,
+  "frozen_manifest_hashes": {
+    "RELEASE.json": "63ba9de2c6bc706baf33dabef6db88d17cf63bada5b6544e03fbe01c64d6106f",
+    "payload/PACKAGE.json": "502052e58738a0e5476c4d9366aeaea0c2092cb31a9036b00f3a7dd6175aa37a"
+  },
+  "package": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/current_closed_20261129/candidate_B",
+  "package_manifest_sha256": "5e4da5753957f28be57fbc2a1f2cb337e98871e64ec422267b71fcafa50f3d7b",
+  "current_closed3seed_scope_qualified": true,
+  "current_full_open_matrix_qualified": false,
+  "comprehensive_infrastructure_accepted": false,
+  "interpretation": "Existing native and CDB references reused with original dates/source/conditions;reference ratios descriptive. Not contemporaneous pairing,isolated NCCL-fix gain,universal speedup or fullinfra freeze.",
+  "limits": [
+    "Three seeds on one LlamaShareGPT C16 setting;other settings remain their historical evidence or unqualified currentscope",
+    "No native/nativeSD/HF rerun;user table/previous raw comparison preserved",
+    "Same physical GPU for these native closedrefs and this CDB;differentdates/source/conditions remain potentialconfounders",
+    "Samehost pinnedexternal dependencies;no fresh-venv/crosshost or fullCUDA rebuild"
+  ],
+  "evidence_remote": "/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/current_closed_20261129"
+}

@@ -1,0 +1,209 @@
+{
+  "id": "INFRA-007",
+  "priority": "P2",
+  "status": "fixed_and_verified",
+  "at": 1795881131.226799,
+  "runtime_source_commit": "ce7d435af9226b38c88b4dee6cb5048bd493f7ee",
+  "base_commit": "86487571dff8129f1bee238f29c2d86592af9a51",
+  "evidence_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/graph_lifecycle",
+  "finding": "Draft Graph cache outlives its model owner when input andKV allocations are retained;old ragged cache budget/hit history also survive model replacement",
+  "controlled_reproduction": {
+    "real_CUDA_Graph": true,
+    "model": "TinyModel,deliberate bias10to30 replacement,input2",
+    "old_result": 12,
+    "expected_new_result": 32,
+    "baseline_cases_failed": 3,
+    "baseline_cases_passed": 3,
+    "old_model_storage_held_alive": true,
+    "scope": "Component boundary of actual Refillsession cache/dispatch functions;not a claim thatimmutablefrozenLM workloads encountered this or thatproduction live-model reload is supported"
+  },
+  "fix": "Track model byweak reference;clear captured graphs,storage signature andragged warmup history before key-budget decision andbefore direct capture/replay when owner changes;same owner retains captures",
+  "related_CPU_tests_passed": 133,
+  "workflow_tests_passed": 33,
+  "component_gate": {
+    "cases_passed": 6,
+    "CPU_cases": 5,
+    "real_CUDA_cases": 1,
+    "capture_failure_not_published": true,
+    "replay_failure_propagates_without_eager_retry": true
+  },
+  "full_CPU": {
+    "passed": 836,
+    "skipped": 15,
+    "subtests_passed": 27,
+    "source_commit": "ce7d435af9226b38c88b4dee6cb5048bd493f7ee",
+    "skip_classification": {
+      "CUDA_gated": 14,
+      "nonapplicable_optional_handler": 1
+    }
+  },
+  "normal_models": {
+    "llama_sharegpt": {
+      "tokens": 12152,
+      "AR_tokens": 0,
+      "Target_Graph": "1",
+      "Draft_decode_Graph": "1",
+      "Draft_ragged_Graph": "1",
+      "owner": {
+        "at": 1795880744.788167,
+        "workers": [
+          {
+            "session_present": true,
+            "owner_present": true,
+            "owner_is_weak_reference": true,
+            "owner_matches_model": true,
+            "model_class": "LlamaForCausalLM",
+            "cache_size": 25,
+            "decode_keys": 17,
+            "ragged_keys": 8,
+            "model_context_limit": 1024,
+            "guard_code_file": "/disk14T/yypan/CDB-AV-runtime/projects/cdb-av-base-audit-20261128/vllm/v1/spec_decode/cdb_av_refill.py",
+            "keys": [
+              "(4, 256)",
+              "(3, 128)",
+              "(3, 256)",
+              "(4, 128)",
+              "(5, 1024, 4, 'dynamic8')",
+              "(4, 512)",
+              "(2, 128)",
+              "(1, 128)",
+              "(6, 1024, 4, 'dynamic8')",
+              "(3, 512)",
+              "(2, 512)",
+              "(4, 1024, 3, 'dynamic8')",
+              "(1, 512)",
+              "(2, 256)",
+              "(7, 1024, 4, 'dynamic8')",
+              "(5, 1024, 3, 'dynamic8')",
+              "(4, 1024)",
+              "(1, 256)",
+              "(3, 1024)",
+              "(2, 1024)",
+              "(1, 1024)",
+              "(3, 1024, 2, 'dynamic8')",
+              "(6, 1024, 3, 'dynamic8')",
+              "(2, 1024, 1, 'dynamic8')",
+              "(1, 64)"
+            ]
+          }
+        ]
+      }
+    },
+    "qwen_codeelo": {
+      "tokens": 16384,
+      "AR_tokens": 0,
+      "Target_Graph": "0",
+      "Draft_decode_Graph": "1",
+      "Draft_ragged_Graph": "1",
+      "owner": {
+        "at": 1795880990.344159,
+        "workers": [
+          {
+            "session_present": true,
+            "owner_present": true,
+            "owner_is_weak_reference": true,
+            "owner_matches_model": true,
+            "model_class": "Qwen3ForCausalLM",
+            "cache_size": 4,
+            "decode_keys": 2,
+            "ragged_keys": 2,
+            "model_context_limit": 4096,
+            "guard_code_file": "/disk14T/yypan/CDB-AV-runtime/projects/cdb-av-base-audit-20261128/vllm/v1/spec_decode/cdb_av_refill.py",
+            "keys": [
+              "(1, 2048)",
+              "(2, 2048, 1, 'dynamic8')",
+              "(1, 4096)",
+              "(2, 4096, 1, 'dynamic8')"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "normal_output_tokens": 28536,
+  "AR_tokens": 0,
+  "normal_models_scope": "Original frozen rows andbudgets,completewarmup plusnormalfunctionalrepeat;no real model hot-swap andnot performance qualification",
+  "Draft_key_budget_review": {
+    "source_commit": "ce7d435af9226b38c88b4dee6cb5048bd493f7ee",
+    "Draft_key_domain": {
+      "1024": {
+        "sequence_buckets": [
+          16,
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "decode_key_count": 28,
+        "dynamic_ragged_key_counts": {
+          "2": 70,
+          "4": 210,
+          "8": 490
+        },
+        "exact_ragged_key_count": 182,
+        "declared_ragged_capture_limit": 24,
+        "declared_total_capture_entry_bound": 52
+      },
+      "4096": {
+        "sequence_buckets": [
+          16,
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048,
+          4096
+        ],
+        "decode_key_count": 36,
+        "dynamic_ragged_key_counts": {
+          "2": 90,
+          "4": 270,
+          "8": 630
+        },
+        "exact_ragged_key_count": 234,
+        "declared_ragged_capture_limit": 24,
+        "declared_total_capture_entry_bound": 60
+      }
+    },
+    "actual_CPU_dispatch_checks": {
+      "same_owner_full_budget_falls_back_before_capture": true,
+      "warmup_min_hits_8_respected": true
+    },
+    "assumptions": "capacity4,block16,valid positiveCPU metadata,context1024or4096;floor0envelopesallvalidlargerfloors;capturelimit24is declaredprofile,not a new hardcodedlimit",
+    "limits": [
+      "Counts bound cache entries andwarmup key cardinality,not bytes or CUDAallocator fragmentation",
+      "Real worst-shape full-budget GPU memory soak notrun",
+      "Target key/capture failure andsame-model weight/storage mutation remain separate audit gaps"
+    ]
+  },
+  "unchanged_invariants": [
+    "H8,K/HFpolicy andconfidence/acceptance/verification",
+    "Frozen request rows,arrival/seed/outputbudgets andnumeric gates",
+    "Active1024Target/DraftGraph and4096Targeteager/DraftGraph configuration"
+  ],
+  "limitations": [
+    "Same-model parameter storage replacement andmetadata mutation requireseparate contract review",
+    "Callers remain responsible forsemantic model/KV reset;thisfix doesnotcertifylive-request model swapping",
+    "Worst-key GPU allocator/fragmentation memory soak notrun;entry counts are not a byte budget",
+    "Target capture/failure/resource boundaries remainpartlyopen",
+    "No newTPS gain orfullrelease performance qualification"
+  ],
+  "reproduction": {
+    "component": "COMPONENT_GATE.json pins both baseline override andcurrent source/test hashes andcommands",
+    "normal_models": "model_gate/run_graph_model_gate.py andper-case experiment_manifest.json/RUNTIME_HASHES.json",
+    "CPU": "CPU_FULL_COMMAND.json",
+    "key_domain": "Forcontext1024/4096 enumerate power-of-two16..context sequencebuckets,nr1..4,allqlen vectors1..qbound forqbound2/4/8;invokeactual _mixed_graph_key and_decode_graph_key withblock16,capacity4;exactmode usesqlen1/2"
+  },
+  "support_sha256": {
+    "COMPONENT_GATE.json": "58fc6a2a9b66ba0fbda1e8c8d6e6fb3351b4e9cb523df5cec3dfcab785dca8f1",
+    "CPU_FULL_JUNIT.xml": "e006474638f8ab1a3c9bfc83a100a6e311e3aa716943e327f07bc65a8e270510",
+    "KEY_BUDGET_REVIEW.json": "2eab43f717ff179c61d45cb98fbb7c2bee38e9448451aad186d01ccf36044a8b",
+    "model_gate/RESULT.json": "24fd2a8bb276091f56c291c2e563caaa9d0c4a53d6ddbe57bfa0adf534b4b4fa"
+  },
+  "comprehensive_infrastructure_accepted": false,
+  "ready_for_comprehensive_freeze": false
+}

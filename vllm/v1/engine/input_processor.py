@@ -618,6 +618,31 @@ class InputProcessor:
                     )
                 )
 
+        if (os.getenv("CDB_AV_PERSISTENT", "0") == "1"
+                and os.getenv("CDB_AV_AR_OUTPUT_AUDIT") == "strict"):
+            from vllm.v1.spec_decode.cdb_av_config import (
+                get_persistent_request_unsupported_reason,
+            )
+
+            reason = get_persistent_request_unsupported_reason(
+                sampling_params,
+                prompt_token_ids,
+                prompt_embeds=prompt_embeds,
+                mm_features=mm_features,
+                has_encoder_inputs=encoder_inputs is not None,
+                lora_request=lora_request,
+                structured_output_request=(
+                    sampling_params.structured_outputs if sampling_params else None
+                ),
+            )
+            if reason is not None:
+                raise VLLMValidationError(
+                    "CDB-AV strict persistent mode does not support this request: "
+                    f"{reason}",
+                    parameter="request",
+                    value=reason,
+                )
+
         return EngineCoreRequest(
             request_id=request_id,
             prompt_token_ids=prompt_token_ids,
@@ -670,23 +695,27 @@ class InputProcessor:
             else:
                 raise ValueError(f"The {prompt_type} prompt cannot be empty")
 
+        # Validate the lower bound even when tokenizer initialization is skipped.
+        # A negative ID can otherwise reach GPU embedding lookup and poison the
+        # device context for every request served by this engine.
+        min_input_id = min(prompt_ids or (), default=0)
+        if min_input_id < 0:
+            raise ValueError(
+                f"Token id {min_input_id} is negative; token ids must be non-negative"
+            )
+
         tokenizer = self.tokenizer
-        if tokenizer is not None:
-            max_input_id = max(prompt_ids or (), default=0)
+        if prompt_ids:
+            max_input_id = max(prompt_ids)
+            max_allowed_id = self.model_config.get_vocab_size() - 1
 
-            # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
-            # self.model_config.get_vocab_size() is the model’s vocab size.
-            # For Qwen3 models, the language model has extra tokens that do
-            # not exist in the tokenizer, and vice versa for multimodal
-            # placeholder tokens in some multimodal models.
-            # See https://github.com/QwenLM/Qwen3/issues/29#issuecomment-1933720399 # noqa: E501
-            # and https://github.com/vllm-project/vllm/pull/22471#discussion_r2312251421 # noqa: E501
-
-            # Here we take the max of the two to determine if a token id is
-            # truly out-of-vocabulary.
-            if max_input_id > max(
-                tokenizer.max_token_id, self.model_config.get_vocab_size() - 1
-            ):
+            # A tokenizer is optional for token-ID requests. Without one, the
+            # model vocabulary still bounds GPU embedding lookup indices.
+            # With one, retain the existing union: some Qwen and multimodal
+            # tokenizers have tokens beyond the model vocabulary, or vice versa.
+            if tokenizer is not None:
+                max_allowed_id = max(max_allowed_id, tokenizer.max_token_id)
+            if max_input_id > max_allowed_id:
                 raise ValueError(f"Token id {max_input_id} is out of vocabulary")
 
         max_prompt_len = self.model_config.max_model_len

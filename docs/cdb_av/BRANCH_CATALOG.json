@@ -1,0 +1,929 @@
+{
+  "at": 1795937203.8507998,
+  "repository": "evian12/vllm",
+  "default_branch": "main",
+  "active_HEAD": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+  "branches": [
+    {
+      "branch": "assistant/cdb-draft-graph-runtime-20261109",
+      "sha": "6701fd25ac4a0fe921bfc6a00ccc41add028b2c9",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794209625,
+      "subject": "test: isolate cap-128 Draft Graph audit log",
+      "URL": "https://github.com/evian12/vllm/tree/assistant/cdb-draft-graph-runtime-20261109",
+      "delete_authorized": false
+    },
+    {
+      "branch": "assistant/cdb-e7-ready-yield-20261110",
+      "sha": "4cdfafcb45fe7b273b719b1777fce029666dc688",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794312512,
+      "subject": "perf(cdb-av): cache Ready yield estimates by K",
+      "URL": "https://github.com/evian12/vllm/tree/assistant/cdb-e7-ready-yield-20261110",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av-core-hardening",
+      "sha": "9ec450e58c91c8caec860eb182b52181b4a170a6",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793778529,
+      "subject": "CDB-AV: add test_cdb_av_kv_reuse.py regression tests",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av-core-hardening",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av-full-flow-implementation",
+      "sha": "30ac3f0383a9487d958029be1efc87d66929cc79",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793527132,
+      "subject": "CDB-AV: guard mixed admission against audit-only Prefill path",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av-full-flow-implementation",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av-h8-integration-work-20261103",
+      "sha": "0de66a26e6b6c94139245745aeae09e18afbd440",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793685645,
+      "subject": "CDB-AV: test selected Ready Target handoff contracts",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av-h8-integration-work-20261103",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av-h8-runtime-20261103",
+      "sha": "7693d743725336f43aaa209dfe333cbc1900ecd6",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793685773,
+      "subject": "CDB-AV: suppress empty Ready admission traces",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av-h8-runtime-20261103",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/dev",
+      "sha": "dd1e048ac89e2106b5f182ef2e0eab1201f7c86f",
+      "category": "older_integration_line",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794385751,
+      "subject": "ci(cdb-av): bootstrap prefill chunk sweep on dev",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/dev",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/e7-marginal-yield-scheduler-20261111",
+      "sha": "5a5eed9410b0b81112443bd666ec6843922a9875",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794357494,
+      "subject": "style(cdb-av-sim): remove unused E7.1 policy imports",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/e7-marginal-yield-scheduler-20261111",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/event-driven-scheduler-sim-20261109",
+      "sha": "500ca4609fdb9fd7d5eb9fe8950b1033cf7b06c7",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794213727,
+      "subject": "fix(cdb-av): use marginal accepted-prefix probability for Draft value",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/event-driven-scheduler-sim-20261109",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/fix-kv-reuse-diagnostics-20261104",
+      "sha": "846bcd14e4128b582dafb90da11a52b1e52e918e",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793768114,
+      "subject": "test: import pytest for KV reuse diagnostic cases",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/fix-kv-reuse-diagnostics-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/fix-scheduler-running-overflow-20261104",
+      "sha": "4874312d012b7e3ce488b077372fd96aef31ac2b",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793768499,
+      "subject": "diagnostics: capture Target running overflow state before assertion",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/fix-scheduler-running-overflow-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/offline-scheduler-tests-20261104",
+      "sha": "ebdf97cd874a5db3d571f04336aeaecdebd77c18",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793769962,
+      "subject": "tests: apply offline model override to priority scheduler helper",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/offline-scheduler-tests-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/optimize-kv-reuse-20261104",
+      "sha": "934e83eb54cc3967a3053a5457e4e4293e370855",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793767231,
+      "subject": "[CDB-AV] Explain materialized KV bound in short Draft regression",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/optimize-kv-reuse-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/phase-aware-target-scheduler-20261110",
+      "sha": "e6b5defc8a4b15bace432c9f7b8b8b52c0a17a8f",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794385924,
+      "subject": "ci(cdb-av): verify GitHub Actions push trigger",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/phase-aware-target-scheduler-20261110",
+      "delete_authorized": false
+    },
+    {
+      "branch": "cdb-av/scheduler-capacity-diagnostics-20261104",
+      "sha": "5ee3559679e70be722736caab1e0c2f61a3ba61d",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793768482,
+      "subject": "diagnostics: capture CDB-AV Target running capacity invariant state",
+      "URL": "https://github.com/evian12/vllm/tree/cdb-av/scheduler-capacity-diagnostics-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-acceptance-coverage-20261105",
+      "sha": "651569a45868eb9cf123ab5566882dcb92a78b30",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793847526,
+      "subject": "feat: derive exact accepted-prefix replay contexts",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-acceptance-coverage-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-acceptance-replay-20261105",
+      "sha": "3f2ee932531e9c4484f2543eeed7e536fe7f913a",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793843083,
+      "subject": "feat: add exact-context prior-acceptance K replay for CDB diagnostics",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-acceptance-replay-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ar-bypass-20261106",
+      "sha": "87c55fe9399924d701852cc8339007ff94fb20ff",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793929095,
+      "subject": "docs: record joint graph-budget and Target bypass results",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ar-bypass-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ar-profile-20261106",
+      "sha": "3ed14152d6882ecf65dbdaa5733c32e083d14145",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793931115,
+      "subject": "docs: record remaining joint-profile bottlenecks",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ar-profile-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-av-350-dev-20261127",
+      "sha": "b07bd6394f1b4090af993996643868f6df701f4b",
+      "category": "historical_frozen_reference",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795855400,
+      "subject": "docs: record scoped d6 CDB-AV base acceptance and reproduction",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-av-350-dev-20261127",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-av-base-audit-20261128",
+      "sha": "9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb",
+      "category": "active_infrastructure_work",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795936764,
+      "subject": "feat: bound per-worker HTTP admission and request bodies",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-av-base-audit-20261128",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-avg-k-20261105",
+      "sha": "8beb5c70c184ec8277fa74a57b94a8fdfdb6292d",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793848600,
+      "subject": "Add per-request historical acceptance mean K experiment",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-avg-k-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-context-fp-cache-20261120",
+      "sha": "f2ab684c06ba4f41fb9ac4f6afa2393695ed8444",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795131164,
+      "subject": "perf: gate exact-prefix digest memoization without skipping frozen checks",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-context-fp-cache-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-context-native-types-20261120",
+      "sha": "fdad8bc258064c6c308554a43e57e26c5746955d",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795135860,
+      "subject": "perf: gate native exact-int prefix type checks with unchanged digest and frozen guards",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-context-native-types-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-cpu-hotpath-20261113",
+      "sha": "673c0c422e743aa39689ce6c65ec391047e28292",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794552907,
+      "subject": "perf: reuse same-call parent KV ownership validation without cross-step caching",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-cpu-hotpath-20261113",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-chain-20261120",
+      "sha": "253d603af54b50eda4bddd4adaf2b5e4f1b212bd",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795165342,
+      "subject": "perf: capture Draft backbone head and HF packet in one graph",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-chain-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-decode-graph-20261105",
+      "sha": "799b4a460a0b63be119b94e3f0019945274f0185",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793846363,
+      "subject": "perf: capture pure Draft decode in reusable CUDA graphs",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-decode-graph-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-meta-copy-20261120",
+      "sha": "a22f968f684d79f5d79b974236bb63d53a20953d",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795112982,
+      "subject": "perf: gate integer-only fused Draft Graph metadata copy",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-meta-copy-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-post-graph-20261113",
+      "sha": "38497726a423bde29c1c20445a0f42161ae8977a",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794551586,
+      "subject": "docs: record Draft post Graph paired results and keep default off",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-post-graph-20261113",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-progress-yield-20261123",
+      "sha": "af53e181a0ce81b8283ff54a122328b6fa97f183",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795418344,
+      "subject": "perf: yield after CDB Draft progress without idle delay",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-progress-yield-20261123",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-q4-20261106",
+      "sha": "32a62bf34a1d3ac023f7896e6f79405a2dd109d7",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793943114,
+      "subject": "docs: record paired query-four Graph performance and lifecycle gates",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-q4-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-q8-20261112",
+      "sha": "783e0e8d557e763c66feabd493568dbdcd0c68e8",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794452236,
+      "subject": "perf: extend bounded Draft Graph coverage to query eight",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-q8-20261112",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-seq-bound-20261119",
+      "sha": "008c04f89f319b51b26187e81f93406b2322b9c9",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795090067,
+      "subject": "perf: add opt-in FA2 ragged Draft sequence-bound floor",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-seq-bound-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-draft-wait-20261120",
+      "sha": "73d37c98fb3ad44709a5a4d343c78d6944aa8490",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795154082,
+      "subject": "fix: share Draft wait transfers with KV reuse admission",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-draft-wait-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-exact-qknorm-rope-20261113",
+      "sha": "f3e148bab53e96f2f9cf3bcf20f318669889eb86",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794528296,
+      "subject": "docs: attach actual model GPU and release evidence for exact QK delivery",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-exact-qknorm-rope-20261113",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-horizon-audit-20261120",
+      "sha": "5b2d641bf7824ca7030a3a47a8e5e8d0e38a51e9",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795172507,
+      "subject": "docs: preregister isolated HF0.7 algorithm screen after evidence audit",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-horizon-audit-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-host-critical-audit-20261120",
+      "sha": "d49031c7763f876bef952a882e9e60bdbf26efc6",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795172098,
+      "subject": "docs: record bounded host audit and CPU replay evidence",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-host-critical-audit-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-llama-linear-20261119",
+      "sha": "d17d4ec22d4df0b2a48c019b50e8f9810989bfbd",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795088896,
+      "subject": "perf: add guarded FP32-accumulation Draft down GEMM experiment",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-llama-linear-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-llama-sharegpt-20261119",
+      "sha": "ccfd19da75969e79c242e860f18403eadad0e589",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795074519,
+      "subject": "feat: add opt-in FA2 Target Graph scope for Llama",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-llama-sharegpt-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-logprob-preserve-20261120",
+      "sha": "4baa0d1378b27cc1caaa64bac4909a72ab8394b8",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795163884,
+      "subject": "perf: avoid unused raw and bonus logits preservation",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-logprob-preserve-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-long-prefill-wait-20261124",
+      "sha": "e2228d47def4adddf04691d71cc65d1ca4b16636",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795480994,
+      "subject": "fix: let oversized uncached Draft prefills resume on Target",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-long-prefill-wait-20261124",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-native-prefix-pack-20261123",
+      "sha": "5cac7a89b0141150569ae6f7ad5c7df80bedc61a",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795478595,
+      "subject": "perf: add exact native CDB prefix packing",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-native-prefix-pack-20261123",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-optional-native-tests-20261120",
+      "sha": "1db9a3a3d3846f5211f300657237f85b3aa5e93d",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795143271,
+      "subject": "test: collect CPU suite without the optional prefix predicate build",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-optional-native-tests-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-output-budget-20261106",
+      "sha": "61963d0428f6301456baa616235d7c2a782ba38f",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793990449,
+      "subject": "docs: record output budget GPU correctness and paired throughput",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-output-budget-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-packed-metadata-20261112",
+      "sha": "41483eebf0deda8dfcfbbe7dfa06b7314492b1f3",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794472729,
+      "subject": "docs: audit Target cache limits and correct model-derived kernel probes",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-packed-metadata-20261112",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-pinned-inputs-20261113",
+      "sha": "2c12933da942751cb4bc347d2b1b7a8da187489c",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794547993,
+      "subject": "docs: record paired pinned-input results and synchronous paper protocol",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-pinned-inputs-20261113",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-portability-b4-20261124",
+      "sha": "18b164c581b57e25f86a77e27343064195148274",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795478574,
+      "subject": "fix: cap CDB Target scheduling after frozen requests resume",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-portability-b4-20261124",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-prefill-graph-20261105",
+      "sha": "9bd1c75ec34653ba7272db7fcbbb57a653044861",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793865112,
+      "subject": "CDB: capture one-token mixed Draft batches in CUDA Graph",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-prefill-graph-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-q4-profile-20261106",
+      "sha": "e6ac2915b0208bc6227b76b422f16589a8c192e6",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793943205,
+      "subject": "test: classify bounded Draft Graph fallbacks and invalidation cost",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-q4-profile-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ragged-dynamic-20261105",
+      "sha": "8284d8edb3a73f2522041ac0baabc6f2d5370209",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793901695,
+      "subject": "test: audit formal prefix growth before Draft re-entry",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ragged-dynamic-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ragged-graph-20261105",
+      "sha": "913d1561199ef4b7c0a5e6efa6d4eae8c4ee7748",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793867058,
+      "subject": "CDB experiment: bounded exact-shape ragged Draft CUDA Graph",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ragged-graph-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ragged-input-stage-20261120",
+      "sha": "9ff11a9dd813eba126cab091c23ee58e752eb698",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795188023,
+      "subject": "docs: reject ragged input staging after single ON screen",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ragged-input-stage-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-ready-coalesce-20261120",
+      "sha": "ccf96aac0064aebebc2077fb47e36929d65aa06a",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795166952,
+      "subject": "perf: coalesce underfull Ready batches at the existing H boundary",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-ready-coalesce-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-request-avg-sharegpt-20261119",
+      "sha": "8c94d2ac950c2b4a46ff308a827cb0874a814d37",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795060186,
+      "subject": "feat: add explicit fixed fallback for historical K policies",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-request-avg-sharegpt-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-runtime-log-cap-20261112",
+      "sha": "41483eebf0deda8dfcfbbe7dfa06b7314492b1f3",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1794472729,
+      "subject": "docs: audit Target cache limits and correct model-derived kernel probes",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-runtime-log-cap-20261112",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-sharegpt-delivery-20261119",
+      "sha": "a9995bd468e94bd0cfa89a3425da133e0367e327",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795168673,
+      "subject": "docs: record Ready coalescing ON confirmation and post-change audit",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-sharegpt-delivery-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-spec-metadata-20261119",
+      "sha": "de5f6c2f4b4795f595e65befd7ad01a011db64f9",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795109532,
+      "subject": "perf: pack Target speculative metadata transfers with safe source lifetimes",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-spec-metadata-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-spec-metadata-joint-20261120",
+      "sha": "a27d8b157b5dd6955c8899119606bbb1897d6dfd",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795109774,
+      "subject": "perf: integrate packed Spec metadata over validated ragged Graph baseline",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-spec-metadata-joint-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-static-input-stage-20261120",
+      "sha": "a492e18b8d5f0d7166d9dbccd7246bb5408d3c2e",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795171407,
+      "subject": "docs: reject Graph input staging after single ON throughput screen",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-static-input-stage-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-bound-reuse-20261119",
+      "sha": "8ed540f6bcf3204bd298dd12765d4c673f781efa",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795077954,
+      "subject": "perf: add opt-in compatible Target Graph sequence-bound reuse",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-bound-reuse-20261119",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-dynamic-20261106",
+      "sha": "2169190259212722f04a0fbf977c18ee38047964",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793963166,
+      "subject": "docs: record three paired Target graph 512-request experiments",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-dynamic-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-full-20261106",
+      "sha": "0e4bdbbacd64c4bf011aeea67be5f870439d3bf1",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793959656,
+      "subject": "docs: record exact Target graph key fragmentation and paired result",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-full-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-graph-experiment-20261105",
+      "sha": "dc7b61ae2c2796b8212ae0a08bfc097346b8bfab",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793833035,
+      "subject": "perf: gate experimental CDB Target graph path",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-graph-experiment-20261105",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-modes-20261106",
+      "sha": "d4ebb650653ddec3359a3db1843bbb894b3577c8",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793929353,
+      "subject": "test: audit native Target graph dispatch with scoped probe",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-modes-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-q4-20261106",
+      "sha": "e7c5451bd514e0327eea55f5b5284ea484ca6ffa",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793946627,
+      "subject": "docs: reject unproven joint PIECEWISE throughput gain",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-q4-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-replay-host-20261120",
+      "sha": "ec0becf70c1fb9060ead21579e786f29a0ba8234",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795142608,
+      "subject": "perf: avoid repeated host setup in Target Graph replay",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-replay-host-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-seq-floor-20261120",
+      "sha": "23eaa57d50af9c740088d0f375acc59c3cf2474d",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1795118410,
+      "subject": "test: cover fixed Target sequence bound metadata invariants",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-seq-floor-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-target-seqfloor-20261106",
+      "sha": "abb7256db6837a680b7e6f37152b5906f7654f00",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793970056,
+      "subject": "docs: record sequence floor GPU gates and inconclusive throughput",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-target-seqfloor-20261106",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-verify-graph-20261120",
+      "sha": "b2668720aa50b1e4e045c1db7d2ae6868b8f8df1",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795207631,
+      "subject": "docs: audit Verify Graph call chain, historical coverage and copy-cost limits",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-verify-graph-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/cdb-wait-prefix-20261120",
+      "sha": "9d311561554e9d203037b23314e8de3526a79918",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795160146,
+      "subject": "perf: compare full typed waiting prefixes without repeated digest lookup",
+      "URL": "https://github.com/evian12/vllm/tree/codex/cdb-wait-prefix-20261120",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/draft-metadata-experiment-20261104",
+      "sha": "92c5d61d8656a9aa06fce6790d1a6cd634feaff0",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793793421,
+      "subject": "perf: batch ragged draft metadata transfer behind experiment gate",
+      "URL": "https://github.com/evian12/vllm/tree/codex/draft-metadata-experiment-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/full-system-audit-20261104",
+      "sha": "b8015e152f1381fa4836fad6e24dbf11d1d53aae",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793839186,
+      "subject": "docs: record CDB performance bottleneck review",
+      "URL": "https://github.com/evian12/vllm/tree/codex/full-system-audit-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/log-overhead-experiment-20261104",
+      "sha": "1946127e3391e06ed0d468f7b97b63e74b7dc29f",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1793793430,
+      "subject": "perf: aggregate CDB event logs behind experiment gate",
+      "URL": "https://github.com/evian12/vllm/tree/codex/log-overhead-experiment-20261104",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/slo-aware-stage-selection",
+      "sha": "6543ef67028bfd8653c321d1030228838dc4a1b2",
+      "category": "independent_or_not_incorporated_requires_review",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1795526009,
+      "subject": "Fix AV stage policy for target queue backlog and enable regression",
+      "URL": "https://github.com/evian12/vllm/tree/codex/slo-aware-stage-selection",
+      "delete_authorized": false
+    },
+    {
+      "branch": "codex/version-management",
+      "sha": "3be272fef67646ef46b6ff18c0be53297894f882",
+      "category": "historical_commit_is_ancestor_of_active",
+      "ancestor_of_active": true,
+      "commit_timestamp": 1793702312,
+      "subject": "test: cover unsafe repository path traversal",
+      "URL": "https://github.com/evian12/vllm/tree/codex/version-management",
+      "delete_authorized": false
+    },
+    {
+      "branch": "main",
+      "sha": "c2ab415ae60430197131604a4c1c810ece8842b8",
+      "category": "repository_default_upstream_entry",
+      "ancestor_of_active": false,
+      "commit_timestamp": 1794295910,
+      "subject": "revert accidental placement of CDB-AV sweep analyzer on default branch",
+      "URL": "https://github.com/evian12/vllm/tree/main",
+      "delete_authorized": false
+    }
+  ],
+  "branch_count": 76,
+  "branch_categories": {
+    "independent_or_not_incorporated_requires_review": 39,
+    "older_integration_line": 1,
+    "historical_commit_is_ancestor_of_active": 33,
+    "historical_frozen_reference": 1,
+    "active_infrastructure_work": 1,
+    "repository_default_upstream_entry": 1
+  },
+  "open_PRs": [
+    {
+      "number": 1,
+      "head": "cdb-av-h8-runtime-20261103",
+      "title": "CDB-AV: fixed-H Draft windows and queued Target verification",
+      "draft": false,
+      "URL": "https://github.com/evian12/vllm/pull/1",
+      "head_sha": "7693d743725336f43aaa209dfe333cbc1900ecd6",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 2,
+      "head": "cdb-av-h8-integration-work-20261103",
+      "title": "CDB-AV: enforce fixed-H windows and bounded Ready verification",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/2",
+      "head_sha": "0de66a26e6b6c94139245745aeae09e18afbd440",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 5,
+      "head": "cdb-av/scheduler-capacity-diagnostics-20261104",
+      "title": "Diagnose Target running-capacity invariant failures",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/5",
+      "head_sha": "5ee3559679e70be722736caab1e0c2f61a3ba61d",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 6,
+      "head": "cdb-av/fix-scheduler-running-overflow-20261104",
+      "title": "Capture Scheduler running overflow state",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/6",
+      "head_sha": "4874312d012b7e3ce488b077372fd96aef31ac2b",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 7,
+      "head": "cdb-av/offline-scheduler-tests-20261104",
+      "title": "Support offline Scheduler test model configuration",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/7",
+      "head_sha": "ebdf97cd874a5db3d571f04336aeaecdebd77c18",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 8,
+      "head": "cdb-av-core-hardening",
+      "title": "Make KV lease cleanup retry-safe",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/8",
+      "head_sha": "9ec450e58c91c8caec860eb182b52181b4a170a6",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 9,
+      "head": "cdb-av/event-driven-scheduler-sim-20261109",
+      "title": "Event-driven Draft/Verify scheduler simulator",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/9",
+      "head_sha": "500ca4609fdb9fd7d5eb9fe8950b1033cf7b06c7",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 10,
+      "head": "cdb-av/phase-aware-target-scheduler-20261110",
+      "title": "Phase-aware Target scheduling simulator",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/10",
+      "head_sha": "e6b5defc8a4b15bace432c9f7b8b8b52c0a17a8f",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    },
+    {
+      "number": 11,
+      "head": "assistant/cdb-e7-ready-yield-20261110",
+      "title": "E7 acceptance-aware Ready selection",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/11",
+      "head_sha": "4cdfafcb45fe7b273b719b1777fce029666dc688",
+      "head_commit_is_ancestor_of_active": false,
+      "disposition": "retain_independent_research_or_review",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "closure_authorized": false
+    }
+  ],
+  "open_PR_count": 9,
+  "remote_mutations": "6fullyancestor/unreferenced branchrefs archived andremoved;PR3/4closed;no force/historyrewrite/defaultbranch change",
+  "pre_cleanup_branch_count": 82,
+  "pre_cleanup_open_PR_count": 11,
+  "closed_historical_PRs": [
+    {
+      "number": 3,
+      "head": "cdb-av/optimize-kv-reuse-20261104",
+      "title": "Optimize accepted-prefix KV reuse and Draft-step overhead",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/3",
+      "head_sha": "934e83eb54cc3967a3053a5457e4e4293e370855",
+      "head_commit_is_ancestor_of_active": true,
+      "disposition": "superseded_historical_closed",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "state": "closed"
+    },
+    {
+      "number": 4,
+      "head": "cdb-av/fix-kv-reuse-diagnostics-20261104",
+      "title": "Expose precise KV reuse fallback diagnostics",
+      "draft": true,
+      "URL": "https://github.com/evian12/vllm/pull/4",
+      "head_sha": "846bcd14e4128b582dafb90da11a52b1e52e918e",
+      "head_commit_is_ancestor_of_active": true,
+      "disposition": "superseded_historical_closed",
+      "note": "Ancestry proves commit reachability,not that its feature remainsenabled or all PR behavior is accepted",
+      "state": "closed"
+    }
+  ],
+  "cleanup": {
+    "removed_remote_branch_refs": 6,
+    "closed_historical_PRs": [
+      3,
+      4
+    ],
+    "archive_tag": "archive/cdb-base-before-cleanup-20261129",
+    "force_push": false,
+    "history_rewrite": false,
+    "other_worktrees_preserved": true
+  },
+  "updated_after_cleanup_at": 1795938803.563979
+}

@@ -1,0 +1,107 @@
+{
+  "experiment": "KV physical domains and first-divergence Target diagnostic",
+  "source_runtime_commit": "2eea24cbb8507e0d670e27a26a1a72f2ebee1c31",
+  "source_tooling_HEAD_at_execution": "687cf6766007e264ad3229f9670743f80d5f2f9c",
+  "evidence_root": "rtx4090:/home/yypan/CDB-AV/results/cdb_kv_layout_numeric_20261129_retry1",
+  "layout": {
+    "qwen": {
+      "Target_layers": 36,
+      "Draft_layers": 28,
+      "num_blocks": 652,
+      "usable_nonnull_blocks": 651,
+      "Target_physical_bytes": 1538260992,
+      "Draft_physical_bytes": 1196425216,
+      "cross_model_byte_intervals_disjoint": true,
+      "shapes_by_domain": {
+        "Target": [
+          [
+            2,
+            652,
+            16,
+            8,
+            128
+          ]
+        ],
+        "Draft": [
+          [
+            2,
+            652,
+            16,
+            8,
+            128
+          ]
+        ]
+      }
+    },
+    "llama": {
+      "Target_layers": 32,
+      "Draft_layers": 16,
+      "num_blocks": 1519,
+      "usable_nonnull_blocks": 1518,
+      "Target_physical_bytes": 3185573888,
+      "Draft_physical_bytes": 796393472,
+      "cross_model_byte_intervals_disjoint": true,
+      "shapes_by_domain": {
+        "Target": [
+          [
+            2,
+            1519,
+            16,
+            8,
+            128
+          ]
+        ],
+        "Draft": [
+          [
+            2,
+            1519,
+            16,
+            8,
+            64
+          ]
+        ]
+      }
+    }
+  },
+  "diagnostic": {
+    "live_original_requests": 16,
+    "live_original_tokens": 32768,
+    "captures": 16,
+    "reference_requests": 48,
+    "all_mapping_checks_passed": true,
+    "all_isolated_repeats_exact": true,
+    "concurrent_reference_argmax_flips": 7,
+    "live_vs_isolated_argmax_equal": 8,
+    "live_vs_isolated_max_abs": {
+      "n": 16,
+      "min": 0.125,
+      "max": 0.3125,
+      "mean": 0.20526123046875
+    },
+    "live_vs_isolated_mean_abs": {
+      "n": 16,
+      "min": 0.018565236804999014,
+      "max": 0.07106370274558124,
+      "mean": 0.02826930435099082
+    },
+    "live_margins": {
+      "n": 16,
+      "min": 0.0,
+      "max": 0.25,
+      "mean": 0.1015625
+    },
+    "API_tokens_and_contexts_verified": 48
+  },
+  "numerical_classification": "Batch/prefill-shape numerical sensitivity demonstrated by fresh-prefix reference flips;no observed input/position/slot mismatch;not universal tokenwise equivalence",
+  "scope": "Finite diagnostic;not throughput or universal numerical equivalence",
+  "audit_passed": true,
+  "default_promoted": false,
+  "K_HF_H_unchanged": true,
+  "native_runs": 0,
+  "algorithm_changes": 0,
+  "probe_CPU_tests": 9,
+  "normal_generated_tokens": 36994,
+  "raw_vectors": "Full vocabulary logits retained remotely with SHA256;not stored in Git",
+  "failed_probe_attempt": "Original probe inspected discarded partial-prefill rows;failure retained,filter corrected in retry1",
+  "next": "Model-domain block allocators with unchanged physical KV budget and full progress reservation;not yet implemented"
+}

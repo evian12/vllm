@@ -1,0 +1,203 @@
+{
+  "title": "Finite real-service prepare rollback and SSE disconnect audit",
+  "review": {
+    "completed": true,
+    "at": 1795916478.3256223,
+    "execution_source_commit": "a7c4c6bf9ca0549bee02da616ba3f9a113a87583",
+    "runtime_byte_identity": "501e434a5f09302cabc00c5845097fb378371db8",
+    "fault_cases_passed": 4,
+    "SSE_cases_passed": 2,
+    "cancelled_requests": 8,
+    "complete_normal_output_tokens": 18600,
+    "recovery_output_tokens": 14268,
+    "normal_failed_requests": 0,
+    "AR_tokens": 0,
+    "product_defect_reproduced": false,
+    "production_code_changes": false,
+    "performance_qualification": false,
+    "fault_cases": [
+      {
+        "case": "llama_prepare_before",
+        "mode": "prepare_before",
+        "Worker_prepare_executed": false,
+        "staged_request_ids": [
+          "cmpl-probe-fault-llama-0-84ca2382"
+        ],
+        "Worker_drop_ACK": {
+          "dropped": [
+            "cmpl-probe-fault-llama-0-84ca2382"
+          ]
+        },
+        "rollback_free_blocks_before": 1510,
+        "rollback_free_blocks_after": 1514,
+        "staged_CPU_Worker_owners_cleared": true,
+        "drop_ACK_precedes_CPU_lease_release": true,
+        "formal_request_KV_retained_until_failed_engine_shutdown": true,
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "SSE_done": true,
+        "health_after": 503,
+        "baseline_output_tokens": 118,
+        "fault_partial_delivered_tokens": 1
+      },
+      {
+        "case": "llama_prepare_ack",
+        "mode": "prepare_ack",
+        "Worker_prepare_executed": true,
+        "staged_request_ids": [
+          "cmpl-probe-fault-llama-0-b1e37c8f"
+        ],
+        "Worker_drop_ACK": {
+          "dropped": [
+            "cmpl-probe-fault-llama-0-b1e37c8f"
+          ]
+        },
+        "rollback_free_blocks_before": 1510,
+        "rollback_free_blocks_after": 1514,
+        "staged_CPU_Worker_owners_cleared": true,
+        "drop_ACK_precedes_CPU_lease_release": true,
+        "formal_request_KV_retained_until_failed_engine_shutdown": true,
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "SSE_done": true,
+        "health_after": 503,
+        "baseline_output_tokens": 118,
+        "fault_partial_delivered_tokens": 1
+      },
+      {
+        "case": "qwen_prepare_before",
+        "mode": "prepare_before",
+        "Worker_prepare_executed": false,
+        "staged_request_ids": [
+          "cmpl-probe-fault-qwen-0-96e5fea7"
+        ],
+        "Worker_drop_ACK": {
+          "dropped": [
+            "cmpl-probe-fault-qwen-0-96e5fea7"
+          ]
+        },
+        "rollback_free_blocks_before": 513,
+        "rollback_free_blocks_after": 582,
+        "staged_CPU_Worker_owners_cleared": true,
+        "drop_ACK_precedes_CPU_lease_release": true,
+        "formal_request_KV_retained_until_failed_engine_shutdown": true,
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "SSE_done": true,
+        "health_after": 503,
+        "baseline_output_tokens": 2048,
+        "fault_partial_delivered_tokens": 1
+      },
+      {
+        "case": "qwen_prepare_ack",
+        "mode": "prepare_ack",
+        "Worker_prepare_executed": true,
+        "staged_request_ids": [
+          "cmpl-probe-fault-qwen-0-a7900141"
+        ],
+        "Worker_drop_ACK": {
+          "dropped": [
+            "cmpl-probe-fault-qwen-0-a7900141"
+          ]
+        },
+        "rollback_free_blocks_before": 513,
+        "rollback_free_blocks_after": 582,
+        "staged_CPU_Worker_owners_cleared": true,
+        "drop_ACK_precedes_CPU_lease_release": true,
+        "formal_request_KV_retained_until_failed_engine_shutdown": true,
+        "HTTP_status": 200,
+        "SSE_error_code": 500,
+        "SSE_done": true,
+        "health_after": 503,
+        "baseline_output_tokens": 2048,
+        "fault_partial_delivered_tokens": 1
+      }
+    ],
+    "SSE_cases": [
+      {
+        "case": "llama_sse",
+        "cancelled_requests": 4,
+        "all_owners_empty": true,
+        "KV_free_restored": 1518,
+        "real_CDB_owned_aborts": [
+          "cmpl-probe-sse-llama-0-0-807ad86d",
+          "cmpl-probe-sse-llama-1-0-a046ead6",
+          "cmpl-probe-sse-llama-2-0-b299f724"
+        ],
+        "client_delivered_tokens": 27,
+        "normal_output_tokens": 6076,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0
+      },
+      {
+        "case": "qwen_sse",
+        "cancelled_requests": 4,
+        "all_owners_empty": true,
+        "KV_free_restored": 651,
+        "real_CDB_owned_aborts": [
+          "cmpl-probe-sse-qwen-0-0-b3ae3fc6",
+          "cmpl-probe-sse-qwen-1-0-b710dd17",
+          "cmpl-probe-sse-qwen-2-0-bcaff8dd"
+        ],
+        "client_delivered_tokens": 27,
+        "normal_output_tokens": 8192,
+        "normal_failed_requests": 0,
+        "AR_tokens": 0
+      }
+    ],
+    "all_six_teardowns_returned": true,
+    "owned_group_kills": 0,
+    "limits": [
+      "Actual frontend\u2013EngineCore process IPC;UniExecutor Worker and EngineCore share one process,not distributed/network Worker fault certification",
+      "Chunked prepare creates actual Worker members/pending-prefill;this does not claim that Draft GPU forward completed before injected ACK failure",
+      "Injected faults deliberately fail the engine closed;normal operation recovery is proven in a fresh process,not automatic in-process retry",
+      "Formal Target requests can retain KV until the failed EngineCore exits;only staged Draft leases are proven reclaimed at rollback boundary",
+      "Four cancellations per family with before-read/after-delivery closes;not sustained TCP backpressure,all API endpoints,natural-race or long-soak proof",
+      "Instrumented functional runs retain original budgets;no measured TPS gain or current full performance acceptance",
+      "NCCL destruction warnings are recorded;empty owned compute processes are a separate observed fact"
+    ],
+    "next": [
+      "Sustained SSE backpressure and asynchronous frontend CPU attribution",
+      "Natural KV pressure/progress with current queue policy",
+      "Deployment/reproduction and current same-GPU full performance qualification"
+    ]
+  },
+  "private_diagnostic_root": "/home/yypan/CDB-AV/results/cdb_infrastructure_audit_20261128/rpc_sse_20261129",
+  "private_script_sha256": {
+    "cleanup_trace_probe.py": "1511ed9b0d6bbeea98e384297cc78a2af1b39ff866a0bd3b5669b52d9e73ea9c",
+    "build_review.py": "6fe8698758ce433a7047029dca97c1c6022936d5afc692d259dd01f79669ac3a",
+    "rpc_sse_probe.py": "8fa70de35094aa811a68694356c7090c1622028fecc2cebc764fbe021b869a62",
+    "run_gate.py": "f78cf461614ec0f7d2c459ad2e6b4fb531692585325ebe99720a3a6d46c0385c",
+    "final_checkpoint.py": "0a1530782ccfbfef8c3ccbc4dc17aec9fd1d1f63d146cc602220a3d51675a9be"
+  },
+  "production_code_changed": false,
+  "source_implementation_status": "Existing transactional rollback, strict output audit and independent shutdown paths; no new runtime implementation",
+  "CPU_validation": {
+    "execution_source_commit": "a3bd9783f631aedddc2f372d3457662a48186a9f",
+    "passed": 860,
+    "skipped": 16,
+    "subtests_passed": 27,
+    "full_rerun_this_iteration": false,
+    "inherited_by_code_and_test_byte_identity": true
+  },
+  "GPU_functional_status": "Four private prepare fault services and two healthy SSE/recovery services passed; does not certify all domains",
+  "GPU_performance_status": "Not run; no throughput gain claim",
+  "profiles": [
+    "llama_1024",
+    "qwen_4096"
+  ],
+  "model_dtype_backend": "Real Llama 8B/1B and Qwen 8B/1.7B; BF16/FA2; TP/PP/DP=1; UniExecutor; synchronous scheduling",
+  "immutable_rules": "H=8, K cap=8, HF, acceptance, verification and queue policy unchanged; original frozen prompts, output budgets, seed and numeric/arrival gates unchanged",
+  "reproduction": [
+    "Use execution source a7c4c6bf9ca0549bee02da616ba3f9a113a87583 and frozen payload recorded in MANIFEST; runtime 501e434 byte identity",
+    "Copy only run_gate.py, rpc_sse_probe.py, cleanup_trace_probe.py and PLAN.json into a fresh empty result directory; verify supplied script SHA256",
+    "Verify GPU3 is idle; run /home/yypan/CDB-AV/.venv/bin/python run_gate.py; driver takes both GPU3 locks, uses port 18136 and terminates only its process groups",
+    "Copy build_review.py and run after RESULT.json exists; check per-case manifests, private runtime hashes, EVENTS.jsonl, CLEANUP_TRACE.json, strict observer and independent normal client audits",
+    "Raw server/request/stream ledgers remain remote with hashes; new independent run must not overwrite existing evidence"
+  ],
+  "acceptance": {
+    "comprehensive_infrastructure_accepted": false,
+    "ready_for_comprehensive_freeze": false,
+    "current_source_performance_qualified": false
+  }
+}

@@ -17,8 +17,11 @@ from vllm.v1.request import RequestStatus
 
 
 def snapshot(m):
-    return {k: m[k] for k in ('req_id', 'context_tokens', 'fingerprint', 'cap',
+    state = {k: m[k] for k in ('req_id', 'context_tokens', 'fingerprint', 'cap',
         'progress', 'next_token', 'next_position', 'blocks', 'tokens', 'origin_window')}
+    if 'prefill_cursor' in m:
+        state['prefill_cursor'] = m['prefill_cursor']
+    return state
 
 
 class PersistentDraftSession(RefillSession):
@@ -31,6 +34,9 @@ class PersistentDraftSession(RefillSession):
         self.suspended = {}
         self.target_epoch = 0
         self.kv_snapshots = {}
+
+    def active_member_ids(self):
+        return list(self.active) + [entry[4] for entry in getattr(self, 'pending_prefill', ())]
 
     def open_window(self, payload, requests):
         if self.window is not None and payload['window'] <= self.window:
@@ -52,7 +58,7 @@ class PersistentDraftSession(RefillSession):
             )
         if (
             set(self.members) != set(self.suspended)
-            or set(self.active) != set(self.suspended)
+            or set(self.active_member_ids()) != set(self.suspended)
         ):
             raise RuntimeError("P2 Worker Carry/Active membership mismatch")
         self.window, self.horizon = payload['window'], payload['H']
@@ -130,6 +136,7 @@ class PersistentDraftSession(RefillSession):
             self.members[rid] = dict(req_id=rid, source='target_first',
                 context_tokens=len(prefix), fingerprint=plan['fingerprint'],
                 cap=plan['cap'], progress=0, tokens=[], blocks=blocks,
+                k_source=plan.get('k_source', 'configured'),
                 next_position=count, next_token=prefix[-1], ready=False, ready_at=None,
                 origin_window=self.window)
             self.active.append(rid)
@@ -244,7 +251,7 @@ class PersistentDraftSession(RefillSession):
             rid: snapshot(m)
             for rid, m in next_members.items()
         }
-        if set(self.active) != set(next_members):
+        if set(self.active_member_ids()) != set(next_members):
             raise RuntimeError("P2 Worker Active/Carry boundary mismatch")
 
         next_kv_snapshots = self.kv_snapshots
@@ -272,7 +279,7 @@ class PersistentDraftSession(RefillSession):
             window=self.window,
             steps=self.steps_completed,
             ready=[r['req_id'] for r in records],
-            carry=list(self.active),
+            carry=self.active_member_ids(),
         )
 
         return {'records': records, 'carry': self.suspended}
@@ -335,6 +342,9 @@ class PersistentDraftSession(RefillSession):
 
 
 def worker_rpc(runner, operation, payload):
+    if operation == 'p2_kv_domains':
+        from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
+        return worker_domain_layout(runner)
     session = getattr(runner, '_cdb_persistent_session', None)
     if session is None:
         cls = PersistentDraftSession
@@ -347,6 +357,8 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_prepare':
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
+        if (extension := payload.get('draft_extension')) is not None:
+            return session.step(draft_extension=extension)
         return session.step()
     if operation == 'p2_boundary':
         return session.boundary()
@@ -368,6 +380,13 @@ class PersistentDraftQueue:
         self.block_size = checked.block_size
         self.leases, self.contexts, self.carry = {}, {}, {}
         self.ready, self.inflight = {}, {}
+        from vllm.v1.spec_decode.cdb_av_config import is_enabled
+        self.draft_wait_enabled = is_enabled("CDB_AV_DRAFT_WAIT")
+        self.ready_coalesce_enabled = is_enabled("CDB_AV_READY_COALESCE")
+        if self.ready_coalesce_enabled and not self.draft_wait_enabled:
+            raise ValueError("Ready coalescing requires explicit Draft wait")
+        self.draft_wait = {}  # FIFO; formal context only, no Draft KV allocation.
+        self._draft_wait_fallbacks = {}
         self.window = self.target_epoch = 0
         from vllm.v1.spec_decode.cdb_av_config import get_window_h
         self.horizon = get_window_h()
@@ -376,6 +395,23 @@ class PersistentDraftQueue:
             raise ValueError(
                 "CDB-AV persistent mode requires num_speculative_tokens >= 1"
             )
+        self.acceptance_replay = None
+        self.request_average = None
+        k_policy = os.getenv("CDB_AV_K_POLICY", "manual").strip().lower()
+        if k_policy == "request_avg_acceptance":
+            from vllm.v1.spec_decode.cdb_av_request_average import RequestAverageK
+            path = os.getenv("CDB_AV_REQUEST_AVG_FILE")
+            if not path:
+                raise ValueError("CDB_AV_REQUEST_AVG_FILE is required")
+            self.request_average = RequestAverageK.from_jsonl(path, self.max_k)
+        if k_policy == "replay_acceptance":
+            from vllm.v1.spec_decode.cdb_av_acceptance import AcceptanceReplay
+            path = os.getenv("CDB_AV_ACCEPT_REPLAY_FILE")
+            if not path:
+                raise ValueError(
+                    "CDB_AV_ACCEPT_REPLAY_FILE is required for replay_acceptance"
+                )
+            self.acceptance_replay = AcceptanceReplay.from_jsonl(path, self.max_k)
         emit(
             "p2_runtime_config",
             H=self.horizon,
@@ -396,7 +432,124 @@ class PersistentDraftQueue:
         self._p3_steps = 0
         self._p3_done = True
         self._p3_ready_seen = False
+        self._worker_step_ready_ids = frozenset()
         self.s._cdb_p2 = self
+
+    def refresh_draft_wait(self, *, enroll=True):
+        """Enroll confirmed contexts before Target selection, without leasing KV.
+
+        Waiting requests cannot advance via AR. They may be cancelled/preempted;
+        only allocated leases/Ready/inflight retain preemption protection.
+        """
+        if not getattr(self, "draft_wait_enabled", False):
+            return
+        owned = set(self.leases) | set(self.ready) | set(self.inflight)
+        if owned.intersection(self.draft_wait):
+            raise RuntimeError("Draft-wait overlaps an owned candidate")
+        for rid, entry in list(self.draft_wait.items()):
+            req = self.s.requests.get(rid)
+            if (req is not entry["request"] or req.is_finished()
+                    or req.status != RequestStatus.RUNNING):
+                del self.draft_wait[rid]
+                emit('draft_wait_removed', req_id=rid, reason='invalidated')
+                continue
+            if (RefillQueue.context(req) != entry["context"]
+                    or req.num_computed_tokens != entry["computed"]):
+                raise RuntimeError("Target advanced a Draft-wait context")
+        if not enroll:
+            return
+        live = set()
+        for req in self.s.running:
+            rid = req.request_id
+            live.add(rid)
+            if rid in owned:
+                continue
+            reason = self.draft_wait_reason(req)
+            if reason is not None:
+                if rid in self.draft_wait:
+                    del self.draft_wait[rid]
+                    emit('draft_wait_removed', req_id=rid, reason=reason)
+                if req.num_output_tokens:
+                    signature = (reason, req.num_tokens, req.num_computed_tokens)
+                    if self._draft_wait_fallbacks.get(rid) != signature:
+                        emit('draft_wait_fallback', req_id=rid, reason=reason)
+                    self._draft_wait_fallbacks[rid] = signature
+                continue
+            self._draft_wait_fallbacks.pop(rid, None)
+            if rid not in self.draft_wait:
+                self.draft_wait[rid] = dict(request=req,
+                    context=RefillQueue.context(req), computed=req.num_computed_tokens)
+                emit('draft_wait_enqueued', req_id=rid, queued=len(self.draft_wait),
+                     official_output_tokens=req.num_output_tokens)
+        for rid in set(self._draft_wait_fallbacks) - live:
+            del self._draft_wait_fallbacks[rid]
+
+    def target_recompute_limit(self, req, computed):
+        """Restore KV without generating an unverified post-prefill token.
+
+        Leave the last confirmed token for the ordinary Draft/Verify handoff.
+        The model runner discards sampling while computed < num_tokens, and
+        draft-wait enrolls the request once computed == num_tokens - 1.
+        Initial prefill and unsupported native-only requests keep their path.
+        """
+        if (not getattr(self, "draft_wait_enabled", False)
+                or not req.num_output_tokens or req.spec_token_ids
+                or computed >= req.num_tokens - 1
+                or self.unsupported_reason(req) is not None):
+            return None
+        return req.num_tokens - 1 - computed
+
+    def draft_wait_reason(self, req):
+        """Explicit native-only reasons; lack of a Draft slot is not a fallback."""
+        if req.status != RequestStatus.RUNNING or req.is_finished():
+            return 'not_running'
+        if not req.num_output_tokens:
+            return 'target_prefill'
+        if req.spec_token_ids or req.num_computed_tokens != req.num_tokens - 1:
+            return 'context_not_confirmed'
+        reason = self.unsupported_reason(req)
+        if reason is not None:
+            return reason
+        context = RefillQueue.context(req) if self.acceptance_replay else None
+        cap, _ = self.resolve_k_cap(req, context)
+        if cap == 0:
+            return 'output_budget_tail'
+        from vllm.v1.spec_decode.cdb_av_config import can_verify_ready_tokens
+        if not can_verify_ready_tokens(cap, self.s.max_num_scheduled_tokens):
+            return 'target_verify_budget'
+        if req.num_tokens + cap >= self.s.max_model_len:
+            return 'model_length'
+        nblocks = (req.num_tokens + cap + self.block_size - 1) // self.block_size
+        pool = self.draft_pool
+        cached = getattr(self, "cached_leases", {}).get(req.request_id, ())
+        # A first mixed Draft prefill must fit its entire confirmed prefix.
+        # With no reusable lease, this limit cannot improve by waiting.
+        if (
+            self._uses_mixed_prefill
+            and os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') != '1'
+            and not cached
+            and req.num_tokens > self.s.max_num_scheduled_tokens
+        ):
+            return 'draft_prefill_token_budget'
+        extra = max(0, nblocks - len(cached))
+        audit = (hasattr(self, "cached_leases")
+                 and os.getenv("CDB_AV_REUSE_VALIDATE", "0") == "1")
+        required = extra + (nblocks if audit else 0)
+        if pool.get_num_free_blocks() < required + self.s.max_num_running_reqs * 2:
+            return 'kv_resource'
+        return None
+
+    def draft_plan_requests(self):
+        """Shared FIFO admission source for ordinary and KV-reuse planners."""
+        self.refresh_draft_wait()
+        if getattr(self, "draft_wait_enabled", False):
+            return [entry["request"] for entry in self.draft_wait.values()]
+        return self.s.running
+
+    def admit_draft_wait(self, rid):
+        if getattr(self, "draft_wait_enabled", False):
+            self.draft_wait.pop(rid)
+            emit("draft_wait_admitted", req_id=rid, queued=len(self.draft_wait))
 
     @property
     def frozen(self):
@@ -409,7 +562,7 @@ class PersistentDraftQueue:
         """
         from vllm.v1.spec_decode.cdb_av_config import get_frozen_request_ids
 
-        return get_frozen_request_ids(
+        return set(getattr(self, "draft_wait", ())) | get_frozen_request_ids(
             self.leases,
             self.ready,
             getattr(self, "_target_selected_ready", set()),
@@ -420,6 +573,43 @@ class PersistentDraftQueue:
         """All P2-owned/in-flight requests whose state must survive preemption."""
         return set(self.leases) | set(self.ready) | set(self.inflight)
 
+    def can_defer_ready_target(self):
+        if not getattr(self, "ready_coalesce_enabled", False):
+            return False
+        from vllm.v1.spec_decode.cdb_av_coalesce import can_defer_ready
+        rows = []
+        for req in self.s.running:
+            record = self.ready.get(req.request_id)
+            expected = record["tokens"] if record is not None else []
+            healthy = (req.status == RequestStatus.RUNNING
+                       and not req.is_finished() and bool(req.num_output_tokens)
+                       and req.num_computed_tokens == req.num_tokens - 1
+                       and list(req.spec_token_ids) == list(expected))
+            rows.append((req.request_id, healthy))
+        return can_defer_ready(
+            window_open=getattr(self, '_p3_window_open', False),
+            steps=getattr(self, '_p3_steps', 0), horizon=self.horizon,
+            capacity=self.s.max_num_running_reqs, ready_ids=self.ready,
+            worker_ready_ids=getattr(self, '_worker_step_ready_ids', ()),
+            leased_ids=self.leases, draft_wait_ids=self.draft_wait,
+            inflight_ids=self.inflight, waiting_count=len(self.s.waiting),
+            running_rows=rows)
+
+    def can_bypass_ar_target(self):
+        from vllm.v1.spec_decode.cdb_av_config import can_bypass_ar_target
+        rows = [(req.request_id,
+                 req.status == RequestStatus.RUNNING
+                 and not req.is_finished() and bool(req.num_output_tokens)
+                 and not req.spec_token_ids
+                 and req.num_computed_tokens == req.num_tokens - 1)
+                for req in self.s.running]
+        return can_bypass_ar_target(
+            window_open=getattr(self, '_p3_window_open', False),
+            steps=getattr(self, '_p3_steps', 0), horizon=self.horizon,
+            leased_ids=self.leases, ready_ids=self.ready,
+            inflight_ids=self.inflight, waiting_count=len(self.s.waiting),
+            running_rows=rows)
+
     def begin_target_schedule(self, token_budget=None):
         """Select published Ready work within Target request/token capacity.
 
@@ -429,26 +619,14 @@ class PersistentDraftQueue:
         """
         if self.inflight:
             raise RuntimeError("P2 Target scheduling began with in-flight verification")
-
-        from vllm.v1.spec_decode.cdb_av_config import (
-            select_ready_request_ids,
-        )
+        self.refresh_draft_wait()
 
         running_ids = [req.request_id for req in self.s.running]
         ready_ids = list(self.ready)
-        occupied = set(self.leases) | set(self.inflight)
+        occupied = (set(self.leases) | set(self.inflight)
+                    | set(getattr(self, "draft_wait", ())))
         non_ready_running = set(running_ids) - set(ready_ids) - occupied
-        selected = select_ready_request_ids(
-            running_ids,
-            ready_ids,
-            occupied,
-            self.s.max_num_running_reqs,
-            ready_token_costs={
-                rid: len(record["tokens"]) + 1
-                for rid, record in self.ready.items()
-            },
-            token_budget=token_budget,
-        )
+        selected = self.select_target_ready(running_ids, ready_ids, occupied, token_budget)
         eligible_ready_ids = {
             req.request_id
             for req in self.s.running
@@ -467,6 +645,13 @@ class PersistentDraftQueue:
             deferred=[rid for rid in ready_ids if rid not in set(selected)],
             token_budget=token_budget,
         )
+
+    def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
+        from vllm.v1.spec_decode.cdb_av_config import select_ready_request_ids
+        return select_ready_request_ids(
+            running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
+            ready_token_costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
+            token_budget=token_budget)
 
     def can_schedule_verify(self, request, num_new_tokens):
         """Require the complete candidate sequence in one Target forward."""
@@ -508,6 +693,11 @@ class PersistentDraftQueue:
             )
         self._target_selected_ready = scheduled
 
+    @property
+    def draft_pool(self):
+        domain = self.__dict__.get('_model_domain_pool')
+        return domain if domain is not None else self.s.kv_cache_manager.block_pool
+
     def rpc(self, operation, payload=None):
         return self.engine.model_executor.collective_rpc('cdb_refill_rpc',
             args=('p2_'+operation, payload or {}), single_value=True)
@@ -519,7 +709,7 @@ class PersistentDraftQueue:
         blocks = self.leases[rid]
         if any(b.ref_cnt != 1 or b.is_null for b in blocks):
             raise RuntimeError('P2 lease ownership lost')
-        self.s.kv_cache_manager.block_pool.free_blocks(blocks)
+        self.draft_pool.free_blocks(blocks)
         self.leases.pop(rid)
         self.contexts.pop(rid, None)
         self.carry.pop(rid, None)
@@ -529,30 +719,19 @@ class PersistentDraftQueue:
     @staticmethod
     def unsupported_reason(req):
         """Return why a request must stay on native Target-only generation."""
-        params = req.sampling_params
-        if params is None:
-            return "missing_sampling_params"
-        if params.temperature != 0:
-            return "non_greedy_sampling"
         from vllm.v1.spec_decode.cdb_av_config import (
-            get_token_only_input_unsupported_reason,
+            get_persistent_request_unsupported_reason,
         )
-        token_input_reason = get_token_only_input_unsupported_reason(
+
+        return get_persistent_request_unsupported_reason(
+            req.sampling_params,
             getattr(req, "prompt_token_ids", None),
-            getattr(req, "prompt_embeds", None),
-            getattr(req, "mm_features", None),
+            prompt_embeds=getattr(req, "prompt_embeds", None),
+            mm_features=getattr(req, "mm_features", None),
+            has_encoder_inputs=getattr(req, "has_encoder_inputs", False),
+            lora_request=getattr(req, "lora_request", None),
+            structured_output_request=getattr(req, "structured_output_request", None),
         )
-        if token_input_reason is not None:
-            return token_input_reason
-        if req.has_encoder_inputs:
-            return "encoder_inputs"
-        if req.lora_request is not None:
-            return "lora"
-        if req.structured_output_request:
-            return "structured_output"
-        if params.prompt_logprobs is not None:
-            return "prompt_logprobs"
-        return None
 
     def rollback_plans(self, req_ids, reason):
         """Drop Worker state before releasing leases staged for a failed window."""
@@ -563,7 +742,7 @@ class PersistentDraftQueue:
         if ack.get("dropped") != ids:
             raise RuntimeError("P2 plan rollback acknowledgement mismatch")
 
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
         for rid in ids:
             self.release(rid, reason)
             commits = getattr(self, "commits", None)
@@ -580,7 +759,7 @@ class PersistentDraftQueue:
     def reset(self):
         """Reset persistent Draft state with ownership-safe cleanup."""
 
-        pool = self.s.kv_cache_manager.block_pool
+        pool = self.draft_pool
 
         # Phase 1: Preflight every CPU-owned allocation.
         # No Worker or CPU ownership state is modified in this phase.
@@ -691,6 +870,9 @@ class PersistentDraftQueue:
         self.carry.clear()
         self.ready.clear()
         self.inflight.clear()
+        if hasattr(self, "draft_wait"):
+            self.draft_wait.clear()
+            self._draft_wait_fallbacks.clear()
 
         if hasattr(self, "replay_blocks"):
             self.replay_blocks.clear()
@@ -713,6 +895,7 @@ class PersistentDraftQueue:
         self._p3_steps = 0
         self._p3_done = True
         self._p3_ready_seen = False
+        self._worker_step_ready_ids = frozenset()
         self._target_selected_ready.clear()
         self._worker_boundary_ready_ids.clear()
 
@@ -724,6 +907,7 @@ class PersistentDraftQueue:
             live_leases=len(self.leases),
             ready=len(self.ready),
             inflight=len(self.inflight),
+            draft_wait=len(getattr(self, "draft_wait", ())),
         )
 
         return {
@@ -735,6 +919,7 @@ class PersistentDraftQueue:
         """Release persistent Worker state and CPU-owned leases at shutdown."""
         if (
             self.leases
+            or getattr(self, "draft_wait", None)
             or self.contexts
             or self.carry
             or self.ready
@@ -745,6 +930,8 @@ class PersistentDraftQueue:
             self.reset()
 
     def reconcile(self):
+        if getattr(self, "draft_wait_enabled", False):
+            self.refresh_draft_wait(enroll=False)
         invalid = []
         for rid, ctx in self.contexts.items():
             req = self.s.requests.get(rid)
@@ -824,7 +1011,20 @@ class PersistentDraftQueue:
             validate_exclusive_kv_ownership,
         )
         try:
-            validate_exclusive_kv_ownership(owned_blocks, formal)
+            domain = self.__dict__.get('_model_domain_pool')
+            if domain is None:
+                validate_exclusive_kv_ownership(owned_blocks, formal)
+            else:
+                from vllm.v1.spec_decode.cdb_av_kv_domains import validate_domain_ownership
+                references = [block for mapping in (
+                    self.leases, getattr(self, 'cached_leases', {}),
+                    getattr(self, 'audit_leases', {}))
+                    for blocks in mapping.values() for block in blocks]
+                references.extend(getattr(self, 'replay_blocks', ()))
+                for blocks in getattr(self, 'pending_allocations', ()):
+                    references.extend(blocks)
+                domain.validate_owned(references)
+                validate_domain_ownership(owned_blocks, formal, domain.num_gpu_blocks)
         except ValueError as exc:
             raise RuntimeError(
                 "P2 CDB-owned KV pages overlap or lost exclusive ownership"
@@ -872,6 +1072,7 @@ class PersistentDraftQueue:
             scheduled=dict(output.num_scheduled_tokens),
             frozen=sorted(self.frozen),
             verify=list(output.scheduled_spec_decode_tokens),
+            draft_wait=len(getattr(self, "draft_wait", ())),
         )
 
     def committed(self, req, drafts, generated):
@@ -896,13 +1097,57 @@ class PersistentDraftQueue:
             return
         emit('p2_verified', target_epoch=self.target_epoch, req_id=req.request_id,
              window=record['window'], drafts=drafts, generated=generated,
-             accepted=accepted, fingerprint=record['fingerprint'])
+             accepted=accepted, fingerprint=record['fingerprint'],
+             context_tokens=record['context_tokens'],
+             trace_key=(req.sampling_params.extra_args or {}).get('cdb_trace_key'))
+
+    def resolve_k_cap(self, req, context):
+        """Resolve diagnostic historical K, with online HF on a missing match."""
+        from vllm.v1.spec_decode.cdb_av_config import (
+            bound_output_budget_cap, get_request_k_cap, is_enabled,
+        )
+
+        def bounded(cap, source):
+            if not is_enabled('CDB_AV_OUTPUT_BUDGET_CAP'):
+                return cap, source
+            limited = bound_output_budget_cap(cap, req.max_tokens, req.num_output_tokens)
+            if limited != cap:
+                emit('p2_output_budget_cap', req_id=req.request_id,
+                     context_tokens=req.num_tokens, max_tokens=req.max_tokens,
+                     output_tokens=req.num_output_tokens, policy_cap=cap,
+                     effective_cap=limited,
+                     role='target_only_tail' if limited == 0 else 'draft')
+            return limited, source
+
+        if self.request_average is not None:
+            extra = req.sampling_params.extra_args or {}
+            fingerprint = token_fingerprint(req.prompt_token_ids)
+            decision = self.request_average.resolve(
+                extra.get('cdb_trace_key'), fingerprint)
+            emit('k_request_average_decision', req_id=req.request_id,
+                 trace_key=extra.get('cdb_trace_key'),
+                 prompt_fingerprint=fingerprint, cap=decision.cap,
+                 source=decision.source, mean_accepted=decision.mean_accepted,
+                 verified_count=decision.verified_count)
+            return bounded(decision.cap, ('request_average' if decision.source ==
+                                  'request_average' else 'hf_fallback'))
+        if self.acceptance_replay is None:
+            return bounded(get_request_k_cap(req.sampling_params.extra_args, self.max_k), 'configured')
+        extra = req.sampling_params.extra_args or {}
+        decision = self.acceptance_replay.resolve(
+            extra.get('cdb_trace_key'), context['fingerprint'],
+            context['context_tokens'], self.max_k)
+        emit('k_replay_decision', req_id=req.request_id,
+             trace_key=extra.get('cdb_trace_key'),
+             fingerprint=context['fingerprint'], cap=decision.cap,
+             source=decision.source, censored=decision.censored)
+        return bounded(decision.cap, ('replay' if decision.source == 'replay' else 'hf_fallback'))
 
     def plans(self):
         plans = []
         planned_prefill_tokens = 0
-        pool = self.s.kv_cache_manager.block_pool
-        for req in self.s.running:
+        pool = self.draft_pool
+        for req in self.draft_plan_requests():
             if self._cdb_admit_limit is not None and len(plans) >= self._cdb_admit_limit:
                 break
             rid = req.request_id
@@ -920,9 +1165,10 @@ class PersistentDraftQueue:
                     reason=reason,
                 )
                 continue
-            params = req.sampling_params
-            from vllm.v1.spec_decode.cdb_av_config import get_request_k_cap
-            cap = get_request_k_cap(params.extra_args, self.max_k)
+            ctx = RefillQueue.context(req) if self.acceptance_replay else None
+            cap, k_source = self.resolve_k_cap(req, ctx)
+            if cap == 0:
+                continue  # Native AR handles the final token; no Draft lease/plan.
             from vllm.v1.spec_decode.cdb_av_config import (
                 can_verify_ready_tokens,
             )
@@ -946,7 +1192,8 @@ class PersistentDraftQueue:
             # native Target-only generation, never a fabricated Draft context.
             if pool.get_num_free_blocks() < nblocks + self.s.max_num_running_reqs*2:
                 continue
-            ctx = RefillQueue.context(req)
+            if ctx is None:
+                ctx = RefillQueue.context(req)
             prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
             prefill_cost = (
                 ctx["context_tokens"]
@@ -984,6 +1231,7 @@ class PersistentDraftQueue:
                 raise RuntimeError("P2 new lease not exclusive")
 
             self.leases[rid] = blocks
+            self.admit_draft_wait(rid)
             self.contexts[rid] = {
                 "context": ctx,
                 "computed": req.num_computed_tokens,
@@ -993,6 +1241,7 @@ class PersistentDraftQueue:
                     req_id=rid,
                     prefix=prefix,
                     cap=cap,
+                    k_source=k_source,
                     blocks=[block.block_id for block in blocks],
                     **ctx,
                 )
@@ -1010,7 +1259,8 @@ class PersistentDraftQueue:
         self.reconcile()
         if self.inflight:
             raise RuntimeError("P2 Target did not return every Ready result")
-        if not model_executed and not self.leases:
+        if (not model_executed and not self.leases
+                and not getattr(self, "draft_wait", None)):
             return False
 
         if model_executed:
@@ -1040,6 +1290,8 @@ class PersistentDraftQueue:
             if self._uses_mixed_prefill
             else None
         )
+        if any('prefill_cursor' in carry for carry in self.carry.values()):
+            self._cdb_admit_limit = 0
         previous_leases = set(self.leases)
         try:
             plans = self.plans()
@@ -1116,6 +1368,7 @@ class PersistentDraftQueue:
         self._p3_steps = 0
         self._p3_done = False
         self._p3_ready_seen = False
+        self._worker_step_ready_ids = frozenset()
         self._target_selected_ready = set()
         return True
 
@@ -1133,7 +1386,11 @@ class PersistentDraftQueue:
         # The Worker returns an idle barrier tick when every current member is
         # Ready. This keeps Ready queued until H without issuing an empty GPU
         # forward, and gives Target a chance to prefill new requests meanwhile.
-        status = self.rpc("step")
+        extension = None
+        if getattr(self, '_draft_extension_enabled', False):
+            extension = self.take_draft_extension()
+        status = (self.rpc("step", {"draft_extension": extension}) if extension
+                  else self.rpc("step"))
         self._p3_steps += 1
         from vllm.v1.spec_decode.cdb_av_config import (
             validate_draft_step_status,
@@ -1156,6 +1413,9 @@ class PersistentDraftQueue:
             status["slots"],
         )
         self._p3_ready_seen = bool(status.get("ready_req_ids"))
+        if (getattr(self, "ready_coalesce_enabled", False)
+                or getattr(self, "progress_kv_enabled", False) is True):
+            self._worker_step_ready_ids = frozenset(status["ready_req_ids"])
 
         for rid, progress in status["progress"].items():
             previous = self.carry.get(rid, {}).get("progress", 0)
@@ -1169,7 +1429,8 @@ class PersistentDraftQueue:
         # Ready members have left Active, but they stay in the Worker/CPU lease
         # set until H. Their freed Active slots may be filled by other requests
         # whose Target first token was produced in an intervening Target step.
-        if intra and self._p3_steps < self.horizon:
+        if (intra and self._p3_steps < self.horizon
+                and not status.get('prefill_pending', False)):
             slots = max(0, int(status.get("slots", 0)))
             if slots:
                 previous_leases = set(self.leases)
@@ -1183,8 +1444,11 @@ class PersistentDraftQueue:
                     if self._uses_mixed_prefill
                     else None
                 )
+                self._draft_admission_active_ids = frozenset(status['active_req_ids'])
                 try:
                     plans = self.plans()
+                    if not plans and getattr(self, '_draft_extension_enabled', False):
+                        self.offer_draft_extension(status)
                     if plans:
                         ack = self.rpc("prepare", {"plans": plans})
                         expected = [p["req_id"] for p in plans]
@@ -1213,6 +1477,7 @@ class PersistentDraftQueue:
                         ) from cleanup_error
                     raise
                 finally:
+                    self.__dict__.pop('_draft_admission_active_ids', None)
                     self._cdb_admit_limit = None
                     self._cdb_admit_token_limit = None
 
@@ -1329,6 +1594,7 @@ class PersistentDraftQueue:
         self._p3_window_open = False
         self._p3_done = True
         self._p3_ready_seen = False
+        self._worker_step_ready_ids = frozenset()
         self._target_selected_ready = set()
         self._worker_boundary_ready_ids.clear()
 

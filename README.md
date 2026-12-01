@@ -1,103 +1,106 @@
-<!-- markdownlint-disable MD001 MD041 -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
-    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-light.png" width=55%>
-  </picture>
-</p>
+# CDB-AV
 
-<h3 align="center">
-Easy, fast, and cheap LLM serving for everyone
-</h3>
+CDB-AV (Continuous Draft Batching – Asynchronous Verification) is a research fork of vLLM. It contains the single-GPU Draft/Target runtime, custom Graph execution, KV ownership and verification plumbing used by the CDB-AV experiments.
 
-<p align="center">
-| <a href="https://docs.vllm.ai"><b>Documentation</b></a> | <a href="https://blog.vllm.ai/"><b>Blog</b></a> | <a href="https://arxiv.org/abs/2309.06180"><b>Paper</b></a> | <a href="https://x.com/vllm_project"><b>Twitter/X</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> |
-</p>
+**Start here:** [project state and scope](docs/cdb_av/PROJECT_STATUS.json) · [development and reproduction](docs/cdb_av/PROJECT_INDEX.txt) · [branch archive](docs/cdb_av/BRANCH_CATALOG.json).
 
-🔥 We have built a vllm website to help you get started with vllm. Please visit [vllm.ai](https://vllm.ai) to learn more.
-For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
+## Current baseline
 
----
+Fixed project checkpoint: `cdb-av-base-20261129`. This tag includes the project entrypoints around the runtime below.
 
-## About
+The validated single-GPU runtime is `9b279bdfa5cc5a358ba0a9c77540c34b9fb4c2bb`: synchronous UniProc, BF16/FA2, the declared Llama and Qwen model pairs, and the existing H/K/HF and acceptance rules. Complete CPU validation at that runtime: **907 passed, 16 skipped, 29 subtests**. HTTP ingress and normal continuation passed on both model families. This is a bounded research baseline, not certification of every API, platform or multi-GPU configuration.
 
-vLLM is a fast and easy-to-use library for LLM inference and serving.
+The last measured Llama/ShareGPT closed C=16 three-seed mean is **350.994 tok/s** (sample standard deviation 0.855), measured before the new HTTP middleware at runtime `1d37c97…`. Existing native results are reused with their recorded conditions; no new middleware TPS gain is claimed.
 
-Originally developed in the [Sky Computing Lab](https://sky.cs.berkeley.edu) at UC Berkeley, vLLM has evolved into a community-driven project with contributions from both academia and industry.
+## Environment and quick start
 
-vLLM is fast with:
+The reproducible environment currently validated is the `rtx4090` host with Python 3.11, PyTorch 2.9.1+cu129 and pinned native artifacts. Model weights, native binaries and raw experiment logs remain outside Git. Fresh-environment installation, full CUDA rebuild and cross-host portability are separate scopes.
 
-- State-of-the-art serving throughput
-- Efficient management of attention key and value memory with [**PagedAttention**](https://blog.vllm.ai/2023/06/20/vllm.html)
-- Continuous batching of incoming requests
-- Fast model execution with CUDA/HIP graph
-- Quantizations: [GPTQ](https://arxiv.org/abs/2210.17323), [AWQ](https://arxiv.org/abs/2306.00978), [AutoRound](https://arxiv.org/abs/2309.05516), INT4, INT8, and FP8
-- Optimized CUDA kernels, including integration with FlashAttention and FlashInfer
-- Speculative decoding
-- Chunked prefill
-
-vLLM is flexible and easy to use with:
-
-- Seamless integration with popular Hugging Face models
-- High-throughput serving with various decoding algorithms, including *parallel sampling*, *beam search*, and more
-- Tensor, pipeline, data and expert parallelism support for distributed inference
-- Streaming outputs
-- OpenAI-compatible API server
-- Support for NVIDIA GPUs, AMD CPUs and GPUs, Intel CPUs and GPUs, PowerPC CPUs, Arm CPUs, and TPU. Additionally, support for diverse hardware plugins such as Intel Gaudi, IBM Spyre and Huawei Ascend.
-- Prefix caching support
-- Multi-LoRA support
-
-vLLM seamlessly supports most popular open-source models on HuggingFace, including:
-
-- Transformer-like LLMs (e.g., Llama)
-- Mixture-of-Expert LLMs (e.g., Mixtral, Deepseek-V2 and V3)
-- Embedding Models (e.g., E5-Mistral)
-- Multi-modal LLMs (e.g., LLaVA)
-
-Find the full list of supported models [here](https://docs.vllm.ai/en/latest/models/supported_models.html).
-
-## Getting Started
-
-Install vLLM with `pip` or [from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/index.html#build-wheel-from-source):
+On the validated host:
 
 ```bash
-pip install vllm
+cd /disk14T/yypan/CDB-AV-runtime/projects/cdb-av-base-audit-20261128
+export PATH=/home/yypan/CDB-AV/.venv/bin:$PATH
+export PACKAGE=/disk14T/yypan/CDB-AV-runtime/results/cdb_infrastructure_audit_20261128/http_admission_20261129/candidate_B
+make check
+make verify PACKAGE="$PACKAGE"
+make plan PACKAGE="$PACKAGE" PROFILE=llama_1024 GPU=3
 ```
 
-Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
+`make plan` prints the exact profile without creating a service or run directory. To serve in the foreground on a free GPU:
 
-- [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
-- [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
-- [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
-
-## Contributing
-
-We welcome and value any contributions and collaborations.
-Please check out [Contributing to vLLM](https://docs.vllm.ai/en/latest/contributing/index.html) for how to get involved.
-
-## Citation
-
-If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs/2309.06180):
-
-```bibtex
-@inproceedings{kwon2023efficient,
-  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
-  author={Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
-  booktitle={Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems Principles},
-  year={2023}
-}
+```bash
+make serve PACKAGE="$PACKAGE" PROFILE=llama_1024 GPU=3 \
+  RUN_DIR="$PWD/runs/llama-example"
 ```
 
-## Contact Us
+Profiles: `llama_1024`, `llama_4096`, `qwen_1024`, `qwen_4096`. The launcher verifies the bundle, uses its isolated interpreter/source, acquires GPU locks and refuses an already busy GPU. Ctrl-C stops only the process group it created. Use a new run directory for each service. These commands do not restart historical benchmark queues or existing services.
 
-<!-- --8<-- [start:contact-us] -->
-- For technical questions and feature requests, please use GitHub [Issues](https://github.com/vllm-project/vllm/issues)
-- For discussing with fellow users, please use the [vLLM Forum](https://discuss.vllm.ai)
-- For coordinating contributions and development, please use [Slack](https://slack.vllm.ai)
-- For security disclosures, please use GitHub's [Security Advisories](https://github.com/vllm-project/vllm/security/advisories) feature
-- For collaborations and partnerships, please contact us at [collaboration@vllm.ai](mailto:collaboration@vllm.ai)
-<!-- --8<-- [end:contact-us] -->
+New candidate profiles explicitly enable 128 in-flight HTTP requests per API worker, a 4 MiB wire-body cap and a 30-second total body receive deadline. This does not assert an aggregate multi-worker, engine-batch, open-socket or whole-process RSS bound.
 
-## Media Kit
+## Tests
 
-- If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)
+```bash
+make check   # Change validation and developer-tool regression suite
+make test    # CDB CPU suite; CUDA-only cases remain explicitly gated
+```
+
+The exact CPU test selection is in `Makefile`. GPU experiments require an available authorized GPU, explicit manifests, original inputs/budgets and independent raw-output checks. Source implementation, CPU results, GPU functionality and GPU performance are recorded separately. Do not rerun existing native/Native SD/HF comparisons merely to recreate a baseline.
+
+## Development
+
+Use the fixed validated baseline as the parent for an algorithm-specific feature branch. Keep infrastructure controls and algorithm changes reviewable separately; submit one concrete change per PR. Read [AGENTS.md](AGENTS.md) and run `scripts/git_preflight.sh` before editing. Use `scripts/validate_changes.sh` and explicit-path `scripts/git_checkpoint.sh` commits; never rewrite shared history.
+
+The current work line is `codex/cdb-av-base-audit-20261128`. `main` retains the upstream vLLM line. Older independent research branches and worktrees are listed in the branch catalog; they must not be merged wholesale.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `vllm/`, `csrc/` | vLLM runtime and CDB integration |
+| `tests/` | Runtime and API regressions |
+| `scripts/cdb_av/` | Build, launch, experiment and validation tools |
+| `docs/cdb_av/` | Architecture, scope and project records |
+| `scripts/cdb_av/release_records/` | Small validation/reproduction records |
+| `runs/` | Local service output, ignored by Git |
+
+The complete vLLM tree is retained because this is a runtime fork, not a standalone wrapper package. Weights and large artifacts are referenced by manifests and hashes. The local workspace catalog is `outputs/PROJECT_INDEX.html`, with `current/`, `reports/`, `evidence/`, and `archive/` serving separate roles.
+
+## Experimental KV admission
+
+The feature branch provides opt-in safe-sequence admission and KV growth checks.
+The default remains `complete`; HF confidence, the K cap and fixed H are unchanged.
+Use a verified deployment containing the feature implementation:
+
+```bash
+make plan PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=safe_sequence
+make serve PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=safe_sequence \
+  RUN_DIR="$PWD/runs/qwen-safe-example"
+```
+
+The launcher rejects older packages that lack the feature. See
+[the resource and progress contract](docs/cdb_av/KV_SAFE_SEQUENCE.txt) and
+[the finite validation record](scripts/cdb_av/release_records/kv_safe_sequence_20261129.json).
+Higher admission can shift waiting into the output phase, so this option is
+experimental and does not replace the fixed research baseline.
+
+The experimental `model_domains` policy gives Draft an independent CPU block
+ledger over its already allocated model KV tensors. Worker byte-range checks
+reject aliases, and both domains retain complete future progress reservation.
+It keeps H, HF confidence, the K cap and verification semantics unchanged:
+
+```bash
+make plan PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=model_domains
+make serve PACKAGE="$PACKAGE" PROFILE=qwen_4096 KV_POLICY=model_domains \
+  RUN_DIR="$PWD/runs/qwen-domains-example"
+```
+
+See [the model-domain contract](docs/cdb_av/KV_MODEL_DOMAINS.txt) and
+[the finite validation record](scripts/cdb_av/release_records/kv_model_domains_20261130.json).
+The default remains `complete`; finite screening does not replace the fixed baseline.
+
+## History and upstream
+
+Old d6 limited acceptance remains a separate historical reference. Six fully incorporated, unreferenced branch aliases were archived and removed, and superseded PRs #3 and #4 were closed; their commits and discussion remain recoverable. Running or independently developed worktrees are preserved.
+
+See [upstream vLLM documentation](https://docs.vllm.ai/) and the retained [upstream README snapshot](docs/cdb_av/UPSTREAM_README.md). The original repository license and notices remain in place.

@@ -481,6 +481,15 @@ def _log_non_streaming_response(response_body: list) -> None:
 
 
 def build_app(args: Namespace) -> FastAPI:
+    from vllm.entrypoints.http_resource_limits import (
+        HTTPResourceLimitsMiddleware,
+        validate_http_resource_limits,
+    )
+
+    http_requests = getattr(args, "max_http_requests", 0)
+    http_body_bytes = getattr(args, "max_http_request_body_bytes", 0)
+    http_body_timeout = getattr(args, "http_request_body_timeout", 0)
+    validate_http_resource_limits(http_requests, http_body_bytes, http_body_timeout)
     if args.disable_fastapi_docs:
         app = FastAPI(
             openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan
@@ -630,6 +639,14 @@ def build_app(args: Namespace) -> FastAPI:
             raise ValueError(
                 f"Invalid middleware {middleware}. Must be a function or a class."
             )
+
+    if http_requests or http_body_bytes or http_body_timeout:
+        app.add_middleware(
+            HTTPResourceLimitsMiddleware,
+            max_requests=http_requests,
+            max_body_bytes=http_body_bytes,
+            body_timeout=http_body_timeout,
+        )
 
     app = sagemaker_standards.bootstrap(app)
 

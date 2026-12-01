@@ -1,0 +1,50 @@
+name: CDB project checks
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/cdb_av/**'
+      - 'vllm/entrypoints/http_resource_limits.py'
+      - 'docs/cdb_av/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'Makefile'
+      - '.github/workflows/cdb-project-checks.yml'
+  push:
+    branches:
+      - 'codex/cdb-av-base-audit-20261128'
+      - 'cdb-av/**'
+    paths:
+      - 'scripts/cdb_av/**'
+      - 'vllm/entrypoints/http_resource_limits.py'
+      - 'docs/cdb_av/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'Makefile'
+      - '.github/workflows/cdb-project-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  developer-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test dependencies
+        run: python -m pip install pytest==8.3.5
+      - name: Developer-tool regression suite
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: python -m pytest -q --confcutdir=scripts/cdb_av/tests scripts/cdb_av/tests
+      - name: Entry and deployment syntax
+        run: >-
+          python -m py_compile
+          scripts/cdb_av/launch_profile.py
+          scripts/cdb_av/deployment_bundle.py
+          scripts/cdb_av/deployment_bootstrap.py
+          vllm/entrypoints/http_resource_limits.py
