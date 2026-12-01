@@ -81,6 +81,11 @@ class ReuseDraftSession(PersistentDraftSession):
         self.cached = {}
         self.counters = Counter()
         self.history = []
+        self._draft_extension_enabled = (
+            self.policy == 'hf_confidence'
+            and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
+        )
+        self._fresh_extension_offers = ()
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
         result = super()._forward(ids, positions, cad, last_indices, req_ids, phase)
@@ -672,7 +677,27 @@ class ReuseDraftSession(PersistentDraftSession):
                     slots=self.capacity - len(active), remaining_steps=self.horizon - self.steps_completed,
                     prefill_pending=True)
 
-    def step(self):
+    def _extend_fresh_stop(self, ticket):
+        rid, window, step, progress = ticket
+        member = self.members.get(rid)
+        if (not self._draft_extension_enabled or ticket not in self._fresh_extension_offers
+                or window != self.window or step != self.steps_completed
+                or self.steps_completed >= self.horizon or self.pending_prefill
+                or not 0 < len(self.active) < self.capacity or member is None
+                or not member['ready'] or rid in self.active
+                or not 0 < progress == member['progress'] < member['cap']
+                or member['next_position'] >= len(member['blocks']) * self.block_size):
+            raise RuntimeError('CDB Draft Extension must extend a fresh stop in an existing batch')
+        member['extension_ready_at'] = member['ready_at']
+        member['ready'] = False
+        self.active.append(rid)
+
+    def step(self, draft_extension=None):
+        if draft_extension is not None:
+            draft_extension = tuple(draft_extension)
+            self._extend_fresh_stop(draft_extension)
+        if getattr(self, '_draft_extension_enabled', False):
+            self._fresh_extension_offers = ()
         partial = self._continue_long_prefill()
         if partial is not None:
             return partial
@@ -718,6 +743,24 @@ class ReuseDraftSession(PersistentDraftSession):
             member['kv_inputs'] = list(prefix[:end])
             member.pop('prefill_cursor', None)
 
+        if getattr(self, '_draft_extension_enabled', False):
+            extended_id = draft_extension[0] if draft_extension is not None else None
+            if draft_extension is not None:
+                if (extended_id not in status['newly_completed_req_ids']
+                        or status['progress'][extended_id] != draft_extension[3] + 1):
+                    raise RuntimeError('CDB Draft Extension did not generate exactly one token')
+                normal_rows = [rid for rid in decode_inputs if rid != extended_id]
+                if not normal_rows:
+                    raise RuntimeError('CDB Draft Extension launched without a normal row')
+                status['draft_extension'] = dict(request=extended_id,
+                    normal_rows=normal_rows, before=draft_extension[3],
+                    after=status['progress'][extended_id])
+            self._fresh_extension_offers = tuple(
+                (rid, self.window, self.steps_completed, status['progress'][rid])
+                for rid in status['newly_completed_req_ids']
+                if rid != extended_id
+                and 0 < status['progress'][rid] < self.members[rid]['cap'])
+            status['draft_extension_offers'] = self._fresh_extension_offers
         return status
 
     def boundary(self):
@@ -772,6 +815,42 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _live_progress_id(self, claims):
         progress = getattr(self, '_kv_progress_request_id', None)
         return progress if any(c.request_id == progress for c in claims) else None
+
+    def _draft_extension_snapshot(self):
+        claims = self._safe_kv_claims()
+        return (tuple(claims), self._live_progress_id(claims),
+                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks(),
+                tuple((r.request_id, r.num_tokens, r.num_computed_tokens)
+                      for r in self.s.running),
+                tuple(self.draft_wait), tuple(self.ready), tuple(self.inflight))
+
+    def offer_draft_extension(self, status):
+        # The normal in-window planner has already returned no plans.
+        if (self.s.waiting or not status['active_req_ids'] or status['slots'] < 1
+                or len(status['active_req_ids']) >= self.s.max_num_scheduled_tokens
+                or not status['remaining_steps']):
+            return
+        for ticket in status.get('draft_extension_offers', ()):
+            rid, _, _, progress = ticket
+            request = self.s.requests[rid]
+            if (request.max_tokens - request.num_output_tokens < progress + 2
+                    or request.num_tokens + progress + 2 > self.s.max_model_len
+                    or not self.draft_allocation_fits_kv(request, 0)):
+                continue
+            self._draft_extension_pending = (tuple(ticket), self._draft_extension_snapshot())
+            return
+
+    def take_draft_extension(self):
+        pending = self.__dict__.pop('_draft_extension_pending', None)
+        if pending is None or self.s.waiting:
+            return None
+        ticket, snapshot = pending
+        rid, window, step, _ = ticket
+        if (window != self.window or step != self._p3_steps or rid not in self.leases
+                or self._draft_extension_snapshot() != snapshot):
+            return None
+        return ticket
 
     def _complete_domain_reservations_fit(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
@@ -1074,6 +1153,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._draft_extension_enabled = is_enabled(
+            'CDB_AV_DRAFT_EXTENSION', default=False)
+        if self._draft_extension_enabled and (
+                not self.progress_kv_enabled
+                or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
+                or self.horizon != 8 or not self._uses_mixed_prefill):
+            raise ValueError('Draft Extension requires split KV and fixed-H HF refill')
         if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.safe_kv_enabled:

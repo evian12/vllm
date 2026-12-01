@@ -956,9 +956,12 @@ class RefillSession:
                 k_actual[rid] = m['progress']
 
                 reason = get_k_stop_reason(m['progress'], m['cap'], stop)
-                if reason is not None:
+                extension_ready_at = m.pop('extension_ready_at', None)
+                if reason is not None or extension_ready_at is not None:
+                    reason = reason or 'extension_step'
                     m['ready'] = True
-                    m['ready_at'] = time.monotonic()
+                    m['ready_at'] = (time.monotonic() if extension_ready_at is None
+                                     else extension_ready_at)
                     completed.append(rid)
                     stop_reasons[rid] = reason
                     emit(

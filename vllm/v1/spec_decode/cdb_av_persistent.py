@@ -357,6 +357,8 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_prepare':
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
+        if (extension := payload.get('draft_extension')) is not None:
+            return session.step(draft_extension=extension)
         return session.step()
     if operation == 'p2_boundary':
         return session.boundary()
@@ -1384,7 +1386,11 @@ class PersistentDraftQueue:
         # The Worker returns an idle barrier tick when every current member is
         # Ready. This keeps Ready queued until H without issuing an empty GPU
         # forward, and gives Target a chance to prefill new requests meanwhile.
-        status = self.rpc("step")
+        extension = None
+        if getattr(self, '_draft_extension_enabled', False):
+            extension = self.take_draft_extension()
+        status = (self.rpc("step", {"draft_extension": extension}) if extension
+                  else self.rpc("step"))
         self._p3_steps += 1
         from vllm.v1.spec_decode.cdb_av_config import (
             validate_draft_step_status,
@@ -1441,6 +1447,8 @@ class PersistentDraftQueue:
                 self._draft_admission_active_ids = frozenset(status['active_req_ids'])
                 try:
                     plans = self.plans()
+                    if not plans and getattr(self, '_draft_extension_enabled', False):
+                        self.offer_draft_extension(status)
                     if plans:
                         ack = self.rpc("prepare", {"plans": plans})
                         expected = [p["req_id"] for p in plans]
