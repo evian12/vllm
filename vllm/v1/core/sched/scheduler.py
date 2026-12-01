@@ -480,8 +480,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # CDB Ready tokens are already included in num_new_tokens. The
+            # dual-domain Draft proposer owns its KV and does not use Target
+            # slots beyond the inputs that will be verified this step.
+            lookahead_tokens = self.num_lookahead_tokens
+            if is_p2_ready and getattr(p2, "progress_kv_enabled", False) is True:
+                lookahead_tokens = 0
             if (getattr(p2, 'safe_kv_enabled', False) is True
-                    and not p2.target_allocation_fits_kv(request, num_new_tokens)):
+                    and not p2.target_allocation_fits_kv(
+                        request, num_new_tokens, lookahead=lookahead_tokens)):
                 req_index += 1
                 continue
 
@@ -491,7 +498,7 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=lookahead_tokens,
                     )
 
                     if new_blocks is not None:

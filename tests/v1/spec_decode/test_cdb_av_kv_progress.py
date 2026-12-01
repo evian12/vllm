@@ -329,3 +329,56 @@ def test_prefill_cohort_protects_both_kv_domains(produced, guard, extra_draft_ho
         candidate, candidate.num_prompt_tokens, computed=0, lookahead=0) is expected
     assert (target.get_num_free_blocks(), draft.get_num_free_blocks()) == before
     assert q.target_allocation_fits_kv(requests[0], 1)
+
+
+
+@pytest.mark.parametrize(
+    ('policy', 'ready', 'lookahead', 'blocks'),
+    [('domain_refill', True, 0, 1), ('domain_refill', False, 8, 2),
+     ('domain_sequence', True, 8, 2), (None, True, 8, 2)],
+)
+def test_independent_verify_allocates_only_target_inputs(
+        tmp_path, policy, ready, lookahead, blocks):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    OPTConfig(max_position_embeddings=4096).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=1024,
+        max_model_len=4096, skip_tokenizer_init=True, num_speculative_tokens=8,
+        block_size=16,
+    )
+    scheduler.num_lookahead_tokens = 8
+    [request] = create_requests(num_requests=1, num_tokens=14, max_tokens=32)
+    scheduler.add_request(request)
+    assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 14
+    request.append_output_token_ids(42)
+    if ready:
+        request.spec_token_ids = [42]
+    proof_lookahead = []
+    if policy is not None:
+        queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+        queue._kv_reservation_policy = policy
+        queue.s = scheduler
+        queue.ready = {request.request_id: {'tokens': [42]}} if ready else {}
+        queue.inflight, queue.leases, queue.draft_wait = {}, {}, {}
+        queue.window = 1
+        queue._kv_progress_request_id = request.request_id
+        queue._safe_kv_order = lambda: {request.request_id: 0}
+        queue.refresh_draft_wait = lambda: None
+
+        def growth(_, __, *, lookahead=scheduler.num_lookahead_tokens):
+            proof_lookahead.append(lookahead)
+            return True
+
+        queue.target_allocation_fits_kv = growth
+        scheduler._cdb_p2 = queue
+
+    result = scheduler.schedule()
+    assert result.num_scheduled_tokens[request.request_id] == (2 if ready else 1)
+    if ready:
+        assert result.scheduled_spec_decode_tokens[request.request_id] == [42]
+    assert proof_lookahead == ([lookahead] if policy else [])
+    [owned] = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
+    assert len(owned) == blocks
