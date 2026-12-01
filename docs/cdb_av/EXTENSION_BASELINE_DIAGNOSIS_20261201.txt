@@ -1,0 +1,58 @@
+CDB-AV：回到 Extension 基线后的第一轮诊断（2026-12-01）
+
+用户决策已执行
+研发起点恢复为 Extension 策略采用后的 dbb3f587a31c139b4abf8db9eab7c085cf757c6c。
+开发线本来就在该提交，工作区干净，无需执行回滚。固定标签 cdb-av-base-20261129 未移动。
+无固定候选 bbc350bc23 及其消融路线停止推进，历史代码与结果保留。
+先前新建的 ablation 工作树为空、无源码修改、无 GPU 实验；本次新建独立诊断分支 codex/cdb-extension-baseline-diagnosis-20261201。
+
+两项只读 GPU2 短诊断
+两次均 RTX4090 GPU2、seed42；16 条原 ShareGPT 预热（2,885 tokens），随后相同的原 CodeElo 前8条、每条2,048 tokens，closed C16。
+两次均24条成功、19,269 tokens，失败0、严格AR0、抢占0。运行包所有基线 source 文件哈希一致，只有独立观测器叠层。
+该负载不同于原 open128，含诊断扰动，不能把其吞吐当成196.49的提升，也不支持正式性能归因。
+
+Ready 合批机会
+原规则在外部有排队时不等待当前H边界凑满Ready；影子只假设 waiting_count=0，实际返回值始终复用原结果。
+预热1,161次检查，仅7次由排队独立挡住，均无新Prefill需求，固定进度请求当时不在已发布Ready。
+长请求6,266次检查，2,684次有排队，原版实际合批等待42次；仅因排队错失的机会为0。
+因此不实现“放宽有排队时Ready等待”策略；这份有限轨迹不支持其作为首个优化点，不能外推所有负载。
+
+长请求执行成本
+以下为第二次短诊断 measurement 的包含式墙钟秒；嵌套项重叠，禁止相加：
+reconcile: 2.296 s
+_safe_kv_order: 0.484 s
+_complete_domain_reservations_fit: 0.224 s
+target_allocation_fits_kv: 0.297 s
+engine_step_target: 28.398 s
+draft_allocation_fits_kv: 0.178 s
+plans: 2.340 s
+rpc_open: 0.058 s
+rpc_prepare: 0.617 s
+rpc_step: 39.507 s
+engine_post_step_draft: 45.551 s
+rpc_boundary: 0.121 s
+rpc_drop: 0.002 s
+Draft post_step 中 rpc_step 占 86.7%。rpc_step 包含 Worker 模型执行和同步等待，不能叫作纯通信开销。
+安全顺序排序0.484s、完整预留检查0.224s、Target增长0.297s、Draft增长0.178s，均不是当前已测的主要耗时。
+
+实际 Forward 对账（含预热）
+Draft dispatch 6818，请求行 18013，行/dispatch 2.642。
+Verify 调用 1178，行 3602，行/调用 3.058。
+各Draft阶段调用/请求行与总数一致；Target Prefill/Verify行与总行一致；AR行0。
+100个有界CUDA样本已在预热耗尽，不能标作长请求稳态分阶段数据。当前流区间也不能称为内核活动时间。
+
+下一条路径
+保持固定进度身份、Target Ready顺序、原HF规则与Extension条件，转向正常Draft工作的合批效率。
+下一步只读记录：每次已有Forward的Active/Carry与可补位候选；区分无候选、未完成Target Prefill、token预算、双池增长拒绝和进度槽位保护；以实际Worker行数核对。
+成本采样改为预热/长请求阶段分别保留有界样本，按实际批宽区分Forward主干、logits和D2H等待，再选择一个执行或补位变量。
+暂不重跑CodeElo128；只有短诊断显示减少实际调用、提高有效批宽且不增加Ready驻留后才进入原协议。
+正式基准仍为GPU2 CodeElo196.4916；历史Native259.9026继续复用，AIME和ShareGPT门槛仍待后续复核。
+
+基础设施
+两次均使用受管实验交接，实验成功退出；GPU2常驻恢复健康，并完成8-token有效completion。
+已知第三方GPU2进程3713196保留，其余GPU作业未操作；无新Native实验、无新监控。
+功能范围仅上述输出及清理检查；本轮未执行完整双池取消回收专项，不冒充完整功能认证。
+
+远端原始证据
+rtx4090:/home/yypan/CDB-AV/results/cdb_extension_baseline_shadow_20261201
+rtx4090:/home/yypan/CDB-AV/results/cdb_extension_baseline_cost_20261201
