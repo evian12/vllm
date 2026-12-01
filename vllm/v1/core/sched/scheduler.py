@@ -480,10 +480,17 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            progress_handoff = False
             if (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
-                req_index += 1
-                continue
+                progress_handoff = (
+                    is_p2_ready
+                    and getattr(p2, 'target_progress_handoff_enabled', False) is True
+                    and p2.can_handoff_target_progress(request, num_new_tokens)
+                )
+                if not progress_handoff:
+                    req_index += 1
+                    continue
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -496,6 +503,11 @@ class Scheduler(SchedulerInterface):
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    # A prospective handoff may fail without displacing
+                    # another request or transferring the progress guarantee.
+                    if progress_handoff:
                         break
 
                     # Draft leases, Ready candidates, and in-flight
@@ -549,10 +561,15 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if progress_handoff:
+                    req_index += 1
+                    continue
                 # Cannot schedule this request.
                 break
 
             # Schedule the request.
+            if progress_handoff:
+                p2.commit_target_progress_handoff(request)
             scheduled_running_reqs.append(request)
             req_to_new_blocks[request.request_id] = new_blocks
             num_scheduled_tokens[request.request_id] = num_new_tokens

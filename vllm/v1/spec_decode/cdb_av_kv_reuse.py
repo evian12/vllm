@@ -940,12 +940,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
             claims = self._safe_kv_claims()
+            progress = self._live_progress_id(claims)
             order = progress_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims))
+                margin=2*self.s.max_num_running_reqs, progress=progress)
             if order is not None:
+                if progress is None:
+                    self._target_progress_handoff_used = False
                 self._kv_progress_request_id = order[0] if order else None
         elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
@@ -1034,6 +1036,47 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if order is None and not self.s.running:
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
+
+    def can_handoff_target_progress(self, request, num_new_tokens):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        rid = request.request_id
+        previous_id = getattr(self, '_kv_progress_request_id', None)
+        previous = self.s.requests.get(previous_id)
+        if (self._target_progress_handoff_used
+                or previous is None or previous.is_finished()
+                or rid == previous_id or rid not in self.ready
+                or rid not in self._target_selected_ready):
+            return False
+
+        if self._p3_window_open:
+            active = self.leases.keys() - self._worker_step_ready_ids
+        else:
+            active = self.carry.keys()
+        if len(active) >= self.s.max_num_running_reqs:
+            return False
+
+        claims = self._safe_kv_claims(request)
+        claim = next(c for c in claims if c.request_id == rid)
+        tokens = min(request.num_computed_tokens + num_new_tokens
+                     + self.s.num_lookahead_tokens, self.s.max_model_len)
+        pages = (tokens + self.block_size - 1) // self.block_size
+        return progress_after_growth(
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.draft_pool.get_num_free_blocks(), claims, rid,
+            target=max(0, pages - claim.target), margin=2 * self.s.max_num_running_reqs,
+            progress=rid,
+        ) is not None
+
+    def commit_target_progress_handoff(self, request):
+        previous = self._kv_progress_request_id
+        # The next handoff is permitted only after this finisher leaves the
+        # resident set, so contention cannot indefinitely rotate the guarantee.
+        self._target_progress_handoff_used = True
+        self._kv_progress_request_id = request.request_id
+        emit('target_progress_handoff', window=self.window,
+             previous=previous, req_id=request.request_id,
+             remaining=request.max_tokens - request.num_output_tokens)
 
     def draft_allocation_fits_kv(self, request, extra):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
@@ -1153,6 +1196,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._target_progress_handoff_used = False
+        self.target_progress_handoff_enabled = (
+            self.progress_kv_enabled
+            and is_enabled('CDB_AV_TARGET_PROGRESS_HANDOFF', default=False)
+        )
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (

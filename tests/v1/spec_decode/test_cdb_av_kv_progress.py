@@ -104,11 +104,14 @@ def test_progress_queue_keeps_pin_until_completion_then_selects_next(queue):
     q._kv_reservation_policy='domain_refill'
     assert q._safe_kv_order()=={'a':0,'b':1,'c':2}
     assert q._kv_progress_request_id=='a'
+    q._target_progress_handoff_used = True
     q.s.running.reverse()
     assert list(q._safe_kv_order())[0]=='a'
+    assert q._target_progress_handoff_used
     q.s.running=[r for r in q.s.running if r.request_id!='a']
     assert list(q._safe_kv_order())[0]=='c'
     assert q._kv_progress_request_id=='c'
+    assert not q._target_progress_handoff_used
 
 
 @pytest.fixture
