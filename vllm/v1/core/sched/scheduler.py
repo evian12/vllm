@@ -332,6 +332,38 @@ class Scheduler(SchedulerInterface):
                 pass
         return num_new_tokens
 
+    def num_target_tokens_for_running_request(
+        self, request: Request, token_budget: int
+    ) -> int:
+        """Size a running row before encoder and block-alignment constraints."""
+        p2 = getattr(self, "_cdb_p2", None)
+        num_new_tokens = (
+            request.num_tokens_with_spec
+            + request.num_output_placeholders
+            - request.num_computed_tokens
+        )
+        is_p2_ready = p2 is not None and request.request_id in p2.ready
+        if (p2 is not None and request.num_output_tokens
+                and request.num_computed_tokens < request.num_tokens - 1):
+            recompute_limit = p2.target_recompute_limit(
+                request, request.num_computed_tokens
+            )
+            if recompute_limit is not None:
+                num_new_tokens = min(num_new_tokens, recompute_limit)
+        if (
+            not is_p2_ready
+            and 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens
+        ):
+            num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+        num_new_tokens = min(num_new_tokens, token_budget)
+
+        # Make sure the input position does not exceed the max model len.
+        # This is necessary when using spec decoding.
+        num_new_tokens = min(
+            num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
+        )
+        return num_new_tokens
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -404,30 +436,8 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            num_new_tokens = (
-                request.num_tokens_with_spec
-                + request.num_output_placeholders
-                - request.num_computed_tokens
-            )
-            is_p2_ready = p2 is not None and request.request_id in p2.ready
-            if (p2 is not None and request.num_output_tokens
-                    and request.num_computed_tokens < request.num_tokens - 1):
-                recompute_limit = p2.target_recompute_limit(
-                    request, request.num_computed_tokens
-                )
-                if recompute_limit is not None:
-                    num_new_tokens = min(num_new_tokens, recompute_limit)
-            if (
-                not is_p2_ready
-                and 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens
-            ):
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
+            num_new_tokens = self.num_target_tokens_for_running_request(
+                request, token_budget
             )
 
             # Schedule encoder inputs.
