@@ -394,6 +394,9 @@ class EngineCore:
                     cls = ReuseDraftQueue
                 self._cdb_persistent = cls(self)
             self._cdb_persistent.reconcile()
+            if self._cdb_persistent.online_draft_phase():
+                self._process_aborts_queue()
+                return {}, False
         if not self.scheduler.has_requests():
             return {}, False
         # CDB-AV: diagnostic Executor -> Worker call.
@@ -431,7 +434,8 @@ class EngineCore:
             )
 
         if (os.getenv('CDB_AV_AR_TARGET_BYPASS', '0') == '1'
-                and os.getenv('CDB_AV_PERSISTENT', '0') == '1'):
+                and os.getenv('CDB_AV_PERSISTENT', '0') == '1'
+                and not self._cdb_persistent.online_phase_enabled):
             coalesce = self._cdb_persistent.can_defer_ready_target()
             if coalesce or self._cdb_persistent.can_bypass_ar_target():
                 # No Scheduler output has been built/mutated. The normal

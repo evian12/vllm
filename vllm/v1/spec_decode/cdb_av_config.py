@@ -293,7 +293,7 @@ def validate_draft_open_ack(
         "max_k": max_k,
     }
     for key, value in expected.items():
-        if ack.get(key) != value:
+        if key not in ack or ack[key] != value:
             raise ValueError(
                 f"Worker open ACK mismatch for {key}: "
                 f"expected={value!r}, got={ack.get(key)!r}"
@@ -301,26 +301,27 @@ def validate_draft_open_ack(
 
 
 def validate_draft_step_status(
-    status, expected_window: int, expected_step: int, horizon: int
+    status, expected_window: int, expected_step: int, horizon: int | None
 ) -> None:
-    """Validate the Worker response for one fixed-H Draft scheduling step."""
+    """Validate the Worker response for one Draft scheduling step."""
     if not hasattr(status, "get"):
         raise ValueError("Worker Draft-step status must be a mapping")
     if type(expected_window) is not int or expected_window < 1:
         raise ValueError(f"Invalid expected Draft window: {expected_window!r}")
-    if type(horizon) is not int or not 1 <= horizon <= 64:
+    if horizon is not None and (type(horizon) is not int or not 1 <= horizon <= 64):
         raise ValueError(f"Invalid Draft horizon: {horizon!r}")
-    if type(expected_step) is not int or not 1 <= expected_step <= horizon:
+    if (type(expected_step) is not int or expected_step < 1
+            or (horizon is not None and expected_step > horizon)):
         raise ValueError(f"Invalid expected Draft step: {expected_step!r}")
     expected = {
         "window": expected_window,
         "steps_completed": expected_step,
-        "remaining_steps": horizon - expected_step,
+        "remaining_steps": horizon - expected_step if horizon is not None else None,
         "pending": True,
         "done": False,
     }
     for key, value in expected.items():
-        if status.get(key) != value:
+        if key not in status or status[key] != value:
             raise ValueError(
                 f"Worker Draft-step status mismatch for {key}: "
                 f"expected={value!r}, got={status.get(key)!r}"

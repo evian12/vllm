@@ -1026,7 +1026,8 @@ class RefillSession:
             ready_req_ids=[r for r, m in self.members.items() if m['ready']],
             progress={r: m['progress'] for r, m in self.members.items()},
             slots=self.capacity - len(self.active),
-            remaining_steps=self.horizon - self.steps_completed)
+            remaining_steps=(self.horizon - self.steps_completed
+                             if self.horizon is not None else None))
         if sample is not None:
             if update_cpu_start is not None:
                 sample.cpu_span('batch_update_cpu_ms', update_cpu_start)

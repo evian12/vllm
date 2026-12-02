@@ -650,7 +650,7 @@ class ReuseDraftSession(PersistentDraftSession):
         if materialized + len(self.active) <= budget:
             return None
         if (len(self.pending_prefill) != 1 or budget <= len(self.active)
-                or self.steps_completed >= self.horizon):
+                or (self.horizon is not None and self.steps_completed >= self.horizon)):
             raise RuntimeError('Invalid chunked Draft prefill budget')
         prefix, start, end, blocks, rid, phase = self.pending_prefill[0]
         member = self.members[rid]
@@ -674,7 +674,9 @@ class ReuseDraftSession(PersistentDraftSession):
                     newly_completed_req_ids=[],
                     ready_req_ids=[rid for rid, m in self.members.items() if m['ready']],
                     progress={rid: m['progress'] for rid, m in self.members.items()},
-                    slots=self.capacity - len(active), remaining_steps=self.horizon - self.steps_completed,
+                    slots=self.capacity - len(active),
+                    remaining_steps=(self.horizon - self.steps_completed
+                                     if self.horizon is not None else None),
                     prefill_pending=True)
 
     def _extend_fresh_stop(self, ticket):
@@ -682,7 +684,8 @@ class ReuseDraftSession(PersistentDraftSession):
         member = self.members.get(rid)
         if (not self._draft_extension_enabled or ticket not in self._fresh_extension_offers
                 or window != self.window or step != self.steps_completed
-                or self.steps_completed >= self.horizon or self.pending_prefill
+                or (self.horizon is not None and self.steps_completed >= self.horizon)
+                or self.pending_prefill
                 or not 0 < len(self.active) < self.capacity or member is None
                 or not member['ready'] or rid in self.active
                 or not 0 < progress == member['progress'] < member['cap']
@@ -763,7 +766,7 @@ class ReuseDraftSession(PersistentDraftSession):
             status['draft_extension_offers'] = self._fresh_extension_offers
         return status
 
-    def boundary(self):
+    def boundary(self, *, online_window=None, online_step=None):
         done = {
             rid: m for rid, m in self.members.items()
             if m['ready']
@@ -777,7 +780,9 @@ class ReuseDraftSession(PersistentDraftSession):
             if m['kv_inputs'] != m['prefix'] + m['tokens'][:-1]:
                 raise RuntimeError('Wrong KV input lineage')
 
-        result = super().boundary()
+        result = (super().boundary() if online_step is None
+                  else super().boundary(online_window=online_window,
+                                        online_step=online_step))
 
         # Transfer cache ownership only after successful parent boundary.
         self.cached.update(done)
@@ -829,7 +834,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # The normal in-window planner has already returned no plans.
         if (self.s.waiting or not status['active_req_ids'] or status['slots'] < 1
                 or len(status['active_req_ids']) >= self.s.max_num_scheduled_tokens
-                or not status['remaining_steps']):
+                or status['remaining_steps'] == 0):
             return
         for ticket in status.get('draft_extension_offers', ()):
             rid, _, _, progress = ticket
@@ -1158,10 +1163,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._draft_extension_enabled and (
                 not self.progress_kv_enabled
                 or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
-                or self.horizon != 8 or not self._uses_mixed_prefill):
-            raise ValueError('Draft Extension requires split KV and fixed-H HF refill')
+                or self.horizon not in (None, 8) or not self._uses_mixed_prefill):
+            raise ValueError('Draft Extension requires split KV and HF refill')
         if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
+        if self.online_phase_enabled and not self.progress_kv_enabled:
+            raise ValueError('Online CDB phases require domain_refill KV')
         if self.safe_kv_enabled:
             self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.

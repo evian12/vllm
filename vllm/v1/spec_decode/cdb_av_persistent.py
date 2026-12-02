@@ -62,7 +62,7 @@ class PersistentDraftSession(RefillSession):
         ):
             raise RuntimeError("P2 Worker Carry/Active membership mismatch")
         self.window, self.horizon = payload['window'], payload['H']
-        if not 1 <= self.horizon <= 64:
+        if self.horizon is not None and not 1 <= self.horizon <= 64:
             raise ValueError('P2 H must be in [1,64]')
         self.steps_completed = 0
         for rid, old in self.suspended.items():
@@ -149,7 +149,7 @@ class PersistentDraftSession(RefillSession):
         """Advance exactly one Draft-window step, including Ready-only idle ticks."""
         if self.window is None or self.done:
             raise RuntimeError("P2 Draft step outside a configured window")
-        if self.steps_completed >= self.horizon:
+        if self.horizon is not None and self.steps_completed >= self.horizon:
             raise RuntimeError(
                 f"P2 Draft window already reached H={self.horizon}"
             )
@@ -191,7 +191,8 @@ class PersistentDraftSession(RefillSession):
                     for rid, member in self.members.items()
                 },
                 "slots": self.capacity,
-                "remaining_steps": self.horizon - self.steps_completed,
+                "remaining_steps": (self.horizon - self.steps_completed
+                                    if self.horizon is not None else None),
             }
 
         status = super().step()
@@ -212,10 +213,15 @@ class PersistentDraftSession(RefillSession):
             result.append(kv.index_select(1, ids).contiguous().view(torch.uint8).clone())
         return result
 
-    def boundary(self):
+    def boundary(self, *, online_window=None, online_step=None):
         if not self.initialized or self.done:
             raise RuntimeError("P2 Worker boundary requires an active Draft window")
-        if self.steps_completed != self.horizon:
+        if self.horizon is None:
+            if (online_window != self.window or type(online_step) is not int
+                    or not 0 < online_step == self.steps_completed):
+                raise RuntimeError("P2 Worker online phase boundary length mismatch")
+        elif (online_window is not None or online_step is not None
+              or self.steps_completed != self.horizon):
             raise RuntimeError(
                 f"P2 Worker boundary requires exactly H={self.horizon} steps "
                 f"(completed {self.steps_completed})"
@@ -282,7 +288,10 @@ class PersistentDraftSession(RefillSession):
             carry=self.active_member_ids(),
         )
 
-        return {'records': records, 'carry': self.suspended}
+        result = {'records': records, 'carry': self.suspended}
+        if online_step is not None:
+            result.update(online_window=self.window, online_step=online_step)
+        return result
 
     def drop(self, ids):
         # Do not discard ownership records before synchronization succeeds.
@@ -361,6 +370,9 @@ def worker_rpc(runner, operation, payload):
             return session.step(draft_extension=extension)
         return session.step()
     if operation == 'p2_boundary':
+        if 'online_step' in payload:
+            return session.boundary(online_window=payload['online_window'],
+                                    online_step=payload['online_step'])
         return session.boundary()
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
@@ -389,7 +401,20 @@ class PersistentDraftQueue:
         self._draft_wait_fallbacks = {}
         self.window = self.target_epoch = 0
         from vllm.v1.spec_decode.cdb_av_config import get_window_h
-        self.horizon = get_window_h()
+        self.online_phase_enabled = os.getenv("CDB_AV_ONLINE_PHASE", "0") == "1"
+        self.horizon = None if self.online_phase_enabled else get_window_h()
+        if self.online_phase_enabled:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (os.getenv("CDB_AV_KV_REUSE", "0") != "1"
+                    or getattr(engine, "async_scheduling", False)
+                    or getattr(engine, "batch_queue_size", 1) != 1):
+                raise ValueError("Online CDB phases require synchronous mixed Draft prefill")
+            self._online_ready_wait = online_wait_seconds("CDB_AV_ONLINE_READY_WAIT_MS", 50)
+            self._online_prefill_wait = online_wait_seconds("CDB_AV_ONLINE_PREFILL_WAIT_MS", 100)
+            self._online_last_target = -float("inf")
+            self._online_target_verify_rows = 0
+            self._online_ready_since = {}
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -626,7 +651,13 @@ class PersistentDraftQueue:
         occupied = (set(self.leases) | set(self.inflight)
                     | set(getattr(self, "draft_wait", ())))
         non_ready_running = set(running_ids) - set(ready_ids) - occupied
-        selected = self.select_target_ready(running_ids, ready_ids, occupied, token_budget)
+        online = getattr(self, "online_phase_enabled", False)
+        if online:
+            # Prefill rows consume the actual Scheduler budget after selected Verify.
+            chosen_running = [rid for rid in running_ids if rid in self.ready]
+        else:
+            chosen_running = running_ids
+        selected = self.select_target_ready(chosen_running, ready_ids, occupied, token_budget)
         eligible_ready_ids = {
             req.request_id
             for req in self.s.running
@@ -635,6 +666,10 @@ class PersistentDraftQueue:
         selected = [rid for rid in selected if rid in eligible_ready_ids]
 
         self._target_selected_ready = set(selected)
+        if online and selected:
+            # Preserve the resource progress order within the selected Ready group.
+            self.s.running.sort(key=lambda req: req.request_id not in self._target_selected_ready)
+
         emit(
             "target_ready_select",
             window=self.window,
@@ -1032,6 +1067,12 @@ class PersistentDraftQueue:
         if self.frozen.intersection(output.num_scheduled_tokens):
             raise RuntimeError("P2 scheduled a frozen Draft/Ready request")
 
+        if getattr(self, "online_phase_enabled", False):
+            self._online_last_target = time.monotonic()
+            self._online_target_verify_rows = len(scheduled_ready)
+            emit("p2_online_target", window=self.window, verify=len(scheduled_ready),
+                 other=len(output.num_scheduled_tokens) - len(scheduled_ready),
+                 tokens=output.total_num_scheduled_tokens)
         if not output.total_num_scheduled_tokens:
             self._target_selected_ready = set()
             return
@@ -1252,8 +1293,57 @@ class PersistentDraftQueue:
                  official_output_tokens=req.num_output_tokens)
         return plans
 
+    def online_draft_phase(self):
+        return getattr(self, "online_phase_enabled", False) and self._p3_window_open
+
+    def online_target_reason(self, status, admitted):
+        from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
+
+        now = time.monotonic()
+        self._online_ready_since = {
+            rid: self._online_ready_since.get(rid, now)
+            for rid in status["ready_req_ids"]
+        }
+        ready_times = [record["ready_at"] for record in self.ready.values()]
+        ready_times.extend(self._online_ready_since.values())
+        draft_rows = len(status["active_req_ids"]) + len(admitted)
+        capacity = self.s.max_num_running_reqs
+        prefill_due = False
+        if (0 < draft_rows < capacity
+                and now - self._online_last_target >= self._online_prefill_wait):
+            arrivals = [req.arrival_time for req in self.s.running
+                        if not req.num_output_tokens]
+            if self.s.waiting:
+                arrivals.append(self.s.waiting.peek_request().arrival_time)
+            prefill_due = (bool(arrivals)
+                           and time.time() - min(arrivals) >= self._online_prefill_wait
+                           and self.target_refill_demand_allows())
+        reason = target_reason(
+            draft_rows=draft_rows, ready_rows=len(ready_times), capacity=capacity,
+            ready_wait=now - min(ready_times, default=now),
+            ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
+        )
+        if reason is not None:
+            emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
+                 reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
+                 queued_prefill=len(self.s.waiting), queued_draft=len(self.draft_wait))
+        return reason
+
+    def online_continue_target(self):
+        if not self._online_target_verify_rows or not self.ready:
+            return False
+        if (len(self.ready) < self.s.max_num_running_reqs
+                and time.monotonic() - next(iter(self.ready.values()))["ready_at"]
+                < self._online_ready_wait):
+            return False
+        progress = getattr(self, "_kv_progress_request_id", None)
+        rid = progress if progress in self.ready else next(iter(self.ready))
+        record = self.ready[rid]
+        return self.target_allocation_fits_kv(
+            self.s.requests[rid], len(record["tokens"]) + 1)
+
     def begin_window(self, model_executed):
-        """Open a fixed-H Draft window after a Target scheduling opportunity."""
+        """Open a Draft phase after a Target scheduling opportunity."""
         if getattr(self, "_p3_window_open", False):
             raise RuntimeError("P3 window already open")
         self.reconcile()
@@ -1365,6 +1455,9 @@ class PersistentDraftQueue:
             raise
 
         self._p3_window_open = True
+        if getattr(self, "online_phase_enabled", False):
+            self._online_ready_since.clear()
+            self._online_end_reason = None
         self._p3_steps = 0
         self._p3_done = False
         self._p3_ready_seen = False
@@ -1376,7 +1469,7 @@ class PersistentDraftQueue:
         """Execute one Draft step and refill every newly available Active slot."""
         if not getattr(self, "_p3_window_open", False):
             raise RuntimeError("P3 step outside open window")
-        if self._p3_steps >= self.horizon:
+        if self.horizon is not None and self._p3_steps >= self.horizon:
             return False
 
         # Reconcile external aborts/preemptions before checking the Worker
@@ -1429,7 +1522,7 @@ class PersistentDraftQueue:
         # Ready members have left Active, but they stay in the Worker/CPU lease
         # set until H. Their freed Active slots may be filled by other requests
         # whose Target first token was produced in an intervening Target step.
-        if (intra and self._p3_steps < self.horizon
+        if (intra and status["remaining_steps"] != 0
                 and not status.get('prefill_pending', False)):
             slots = max(0, int(status.get("slots", 0)))
             if slots:
@@ -1481,6 +1574,8 @@ class PersistentDraftQueue:
                     self._cdb_admit_limit = None
                     self._cdb_admit_token_limit = None
 
+        if getattr(self, "online_phase_enabled", False):
+            self._online_end_reason = self.online_target_reason(status, admitted)
         self._p3_done = False
         emit(
             "p2_draft_step",
@@ -1498,7 +1593,10 @@ class PersistentDraftQueue:
         """Publish Ready candidates only after exactly H Draft steps."""
         if not getattr(self, "_p3_window_open", False):
             raise RuntimeError("P3 finish outside open window")
-        if self._p3_steps != self.horizon:
+        online = getattr(self, "online_phase_enabled", False)
+        if online and (self._p3_steps < 1 or self._online_end_reason is None):
+            raise RuntimeError("P2 online phase cannot seal without a Target decision")
+        if not online and self._p3_steps != self.horizon:
             raise RuntimeError(
                 f"P2 window must complete exactly H={self.horizon} Draft steps "
                 f"(completed {self._p3_steps})"
@@ -1507,13 +1605,19 @@ class PersistentDraftQueue:
         # Reconcile aborts/preemptions and re-check frozen context provenance
         # immediately before the Worker commits its H-boundary partition.
         self.reconcile()
-        result = self.rpc("boundary")
+        result = (self.rpc("boundary", {"online_window": self.window,
+                                        "online_step": self._p3_steps})
+                  if online else self.rpc("boundary"))
         records = result["records"]
         self._worker_boundary_ready_ids = {
             record["req_id"]
             for record in records
             if isinstance(record, dict) and "req_id" in record
         }
+        if online and (type(result.get("online_step")) is not int
+                       or result["online_step"] != self._p3_steps
+                       or result.get("online_window") != self.window):
+            raise RuntimeError("P2 online phase Worker boundary acknowledgement mismatch")
         record_ids = [record["req_id"] for record in records]
         ready_ids = set(record_ids)
         carry = result["carry"]
@@ -1592,6 +1696,8 @@ class PersistentDraftQueue:
             leased_pages=sum(len(blocks) for blocks in self.leases.values()),
         )
         self._p3_window_open = False
+        if online:
+            self.__dict__.pop("_draft_extension_pending", None)
         self._p3_done = True
         self._p3_ready_seen = False
         self._worker_step_ready_ids = frozenset()
@@ -1610,16 +1716,24 @@ class PersistentDraftQueue:
         removes partially published candidates before the engine can continue.
         """
         try:
+            online = getattr(self, "online_phase_enabled", False)
             if not getattr(self, "_p3_window_open", False):
+                if online:
+                    self.reconcile()
+                    if model_executed and self.online_continue_target():
+                        return
                 if not self.begin_window(model_executed):
                     return
 
-            if self._p3_steps >= self.horizon:
+            if not online and self._p3_steps >= self.horizon:
                 self.finish_window()
                 return
 
             advanced = self.advance_one_step()
-            if advanced and self._p3_steps == self.horizon:
+            if advanced and (
+                (online and self._online_end_reason is not None)
+                or (not online and self._p3_steps == self.horizon)
+            ):
                 self.finish_window()
         except BaseException:
             try:
