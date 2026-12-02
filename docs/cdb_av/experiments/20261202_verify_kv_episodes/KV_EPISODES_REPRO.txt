@@ -1,0 +1,9 @@
+Target Verify KV denial episodes
+
+This probe observes the Extension development baseline during a separate bounded GPU2 run. It wraps Scheduler.schedule and the existing Target allocation guard. Every original allocation decision and SchedulerOutput is returned unchanged. The probe reads the live free blocks and claims for each denied Verify and uses the existing completion proof to classify the observed state. The check without lookahead is a counterfactual on the same state. It does not allocate blocks.
+
+A per-request episode begins at its first denied Verify growth check and ends when that request is actually scheduled for Verify or leaves the Scheduler. A request can have several episodes over a generation. Each episode reports the number of denied checks, elapsed wall-clock time, the number of associated turns with an empty scheduler output or spare rows, and the denial reasons. Empty and underfilled turns can coincide with other constraints. The probe does not claim those turns were caused solely by the denial, and episodes can overlap in time.
+
+The controller uses eight frozen Qwen CodeElo rows with prompts longer than 1024 and an output budget of 2048 each. Concurrency is closed C16, seed 42, with 16 short warmup rows. The original private deployment has no instrumentation. The probe is attached through a private overlay to the executor and never enters the formal time measurement. Use the GPU2 managed handoff and preserve the resident fallback. The data, probe hashes, and runner are archived at /home/yypan/CDB-AV/results/cdb_execution_loss_20261202/kv_verify_episodes on rtx4090.
+
+CPU regression test: test_kv_episode_probe.py verifies that repeated denials are combined, that the Scheduler output is preserved, and that the episode closes on verified scheduling.
