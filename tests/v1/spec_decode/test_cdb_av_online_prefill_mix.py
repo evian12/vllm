@@ -5,6 +5,7 @@ from transformers import OPTConfig
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 
 
@@ -47,9 +48,9 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     queue.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 1.0} for r in rows}
     checked = []
 
-    def fits(request, n, *, computed=None, lookahead=None):
+    def fits(request, n, *, computed=None, lookahead=None, require_complete_reservation=False):
         if request is fresh:
-            checked.append((n, computed, lookahead))
+            checked.append((n, computed, lookahead, require_complete_reservation))
             return case != "kv_denied"
         return True
 
@@ -62,10 +63,65 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     assert bool(batch.scheduled_new_reqs) == plans_mix
     if plans_mix:
         assert batch.num_scheduled_tokens["fresh"] == 16
-        assert checked == [(16, 0, 0), (16, 0, 0)]
+        assert checked == [(16, 0, 0, True), (16, 0, 0, False)]
         assert rows[-2].request_id in queue.ready
         assert rows[-2].request_id not in batch.scheduled_spec_decode_tokens
     elif case == "kv_denied":
-        assert checked == [(16, 0, 0)]
+        assert checked == [(16, 0, 0, True)]
     else:
         assert not checked
+
+
+@pytest.mark.parametrize(
+    ("target_blocks", "draft_blocks", "should_mix"),
+    [(40, 40, True), (24, 40, False), (40, 20, False)],
+)
+def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
+    tmp_path, target_blocks, draft_blocks, should_mix,
+):
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+        max_model_len=512, num_blocks=target_blocks, skip_tokenizer_init=True,
+    )
+    scheduler.num_lookahead_tokens = 8
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    queue.window = 1
+    queue.block_size = 16
+    queue.max_k = 8
+    queue.online_phase_enabled = True
+    queue._online_mix_waiting_prefill = True
+    queue._online_prefill_wait = 0.1
+    queue._kv_reservation_policy = "domain_refill"
+    queue._preserve_prefill_kv_headroom = True
+    queue._model_domain_pool = DraftDomainBlockPool(draft_blocks, False, 16)
+    queue.leases, queue.inflight, queue.draft_wait = {}, {}, {}
+    queue.cached_leases, queue.ready = {}, {}
+    rows = create_requests(num_requests=4, num_tokens=8, max_tokens=16)
+    for request in rows:
+        scheduler.kv_cache_manager.allocate_slots(request, 8, num_lookahead_tokens=8)
+        request.append_output_token_ids([42])
+        request.num_computed_tokens = 8
+        request.spec_token_ids = [2, 3]
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+        queue.cached_leases[request.request_id] = queue.draft_pool.get_new_blocks(1)
+        queue.ready[request.request_id] = {"tokens": [2, 3], "ready_at": 1.0}
+    queue._kv_progress_request_id = rows[-1].request_id
+
+    fresh, = create_requests(num_requests=1, num_tokens=16, max_tokens=64, req_ids=["fresh"])
+    fresh.arrival_time = 1.0
+    scheduler.add_request(fresh)
+    scheduler._cdb_p2 = queue
+    assert queue.target_allocation_fits_kv(fresh, 16, computed=0, lookahead=0)
+    assert queue.target_allocation_fits_kv(
+        fresh, 16, computed=0, lookahead=0, require_complete_reservation=True,
+    ) is should_mix
+
+    batch = scheduler.schedule()
+    assert len(batch.num_scheduled_tokens) == 4
+    assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
+    assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
+    assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])

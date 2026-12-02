@@ -931,7 +931,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not self.target_refill_demand_allows()):
             return False
         # The scheduler repeats the safety test against the actual live allocation.
-        return self.target_allocation_fits_kv(request, prompt_tokens, computed=0, lookahead=0)
+        return self.target_allocation_fits_kv(
+            request, prompt_tokens, computed=0, lookahead=0,
+            require_complete_reservation=True,
+        )
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -1031,7 +1034,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return True
 
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
-                                 computed=None, lookahead=None):
+                                 computed=None, lookahead=None,
+                                 require_complete_reservation=False):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
         waiting_admission = computed is not None
         if computed is None:
@@ -1043,10 +1047,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
         if self.progress_kv_enabled:
-            from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+            from vllm.v1.spec_decode.cdb_av_kv_progress import (
+                complete_reservations_fit, progress_after_growth,
+            )
             target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
             draft_free = self.draft_pool.get_num_free_blocks()
-            if (waiting_admission and self.s.running
+            margin = 2 * self.s.max_num_running_reqs
+            # A speculative replacement of Ready work must leave every
+            # resident and the new Prefill fully reserved in both domains.
+            if require_complete_reservation:
+                if not complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+                    return False
+            elif (waiting_admission and self.s.running
                     and getattr(self, '_preserve_prefill_kv_headroom', False)
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
@@ -1054,7 +1066,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
             order = progress_after_growth(
                 target_free, draft_free, claims, request.request_id,
-                target=max(0, pages-claim.target), margin=2*self.s.max_num_running_reqs,
+                target=max(0, pages-claim.target), margin=margin,
                 progress=self._live_progress_id(claims))
         elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
