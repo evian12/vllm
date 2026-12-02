@@ -415,6 +415,8 @@ class PersistentDraftQueue:
             self._online_last_target = -float("inf")
             self._online_target_verify_rows = 0
             self._online_ready_since = {}
+            self._online_dedup_empty_target = os.getenv("CDB_AV_ONLINE_DEDUP_EMPTY_TARGET") == "1"
+            self._online_empty_target_state = None
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -933,6 +935,7 @@ class PersistentDraftQueue:
         self._worker_step_ready_ids = frozenset()
         self._target_selected_ready.clear()
         self._worker_boundary_ready_ids.clear()
+        self._online_empty_target_state = None
 
         emit(
             "p2_reset",
@@ -1070,6 +1073,11 @@ class PersistentDraftQueue:
         if getattr(self, "online_phase_enabled", False):
             self._online_last_target = time.monotonic()
             self._online_target_verify_rows = len(scheduled_ready)
+            if getattr(self, "_online_dedup_empty_target", False):
+                self._online_empty_target_state = (
+                    self.online_target_state()
+                    if not output.total_num_scheduled_tokens and self.ready else None
+                )
             emit("p2_online_target", window=self.window, verify=len(scheduled_ready),
                  other=len(output.num_scheduled_tokens) - len(scheduled_ready),
                  tokens=output.total_num_scheduled_tokens)
@@ -1296,6 +1304,17 @@ class PersistentDraftQueue:
     def online_draft_phase(self):
         return getattr(self, "online_phase_enabled", False) and self._p3_window_open
 
+    def online_target_state(self):
+        return (
+            tuple(self.ready),
+            len(self.s.running),
+            len(self.s.waiting),
+            self.s.waiting.peek_request().request_id if self.s.waiting else None,
+            getattr(self, "_kv_progress_request_id", None),
+            self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.draft_pool.get_num_free_blocks(),
+        )
+
     def online_target_reason(self, status, admitted):
         from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
 
@@ -1304,8 +1323,18 @@ class PersistentDraftQueue:
             rid: self._online_ready_since.get(rid, now)
             for rid in status["ready_req_ids"]
         }
-        ready_times = [record["ready_at"] for record in self.ready.values()]
-        ready_times.extend(self._online_ready_since.values())
+        empty_state = getattr(self, "_online_empty_target_state", None)
+        same_empty_state = (
+            empty_state is not None and not admitted and not self._online_ready_since
+            and self.online_target_state() == empty_state
+        )
+        if empty_state is not None and not same_empty_state:
+            self._online_empty_target_state = None
+        # A Draft Forward alone cannot make an unchanged, already tried Ready
+        # batch fit. Keep trying on new Ready, Prefill demand or Draft drain.
+        ready_times = list(self._online_ready_since.values())
+        if not same_empty_state:
+            ready_times.extend(record["ready_at"] for record in self.ready.values())
         draft_rows = len(status["active_req_ids"]) + len(admitted)
         capacity = self.s.max_num_running_reqs
         prefill_due = False
