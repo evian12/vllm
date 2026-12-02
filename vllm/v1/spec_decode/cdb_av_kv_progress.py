@@ -47,14 +47,18 @@ def progress_sequence(target_free, draft_free, claims, *, margin, progress=None)
         if progress not in order:
             raise ValueError('Progress request requires exactly one live claim')
         return (progress, *[rid for rid in order if rid != progress])
-    # Validate resources and identities even if a pinned request cannot finish.
-    ordinary = domain_safe_sequence(target_free, draft_free, claims, margin=margin)
-    if progress is None or ordinary is None:
-        return ordinary
-    selected = [c for c in claims if c.request_id == progress]
-    if len(selected) != 1:
+    if progress is None:
+        return domain_safe_sequence(target_free, draft_free, claims, margin=margin)
+
+    first = next((c for c in claims if c.request_id == progress), None)
+    if first is None:
+        # Preserve the result for an infeasible ledger with a stale progress ID.
+        if domain_safe_sequence(target_free, draft_free, claims, margin=margin) is None:
+            return None
         raise ValueError('Progress request requires exactly one live claim')
-    first = selected[0]
+
+    # A feasible pinned finisher releases its current holdings in both pools.
+    # Proving the rest from that state also proves the whole ledger feasible.
     if (first.max_target-first.target > target_free-margin
             or first.max_draft-first.draft > draft_free-margin):
         return None
