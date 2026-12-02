@@ -403,6 +403,10 @@ class PersistentDraftQueue:
         from vllm.v1.spec_decode.cdb_av_config import get_window_h
         self.online_phase_enabled = os.getenv("CDB_AV_ONLINE_PHASE", "0") == "1"
         self.horizon = None if self.online_phase_enabled else get_window_h()
+        self.online_kv_backfill_enabled = (
+            self.online_phase_enabled
+            and os.getenv("CDB_AV_ONLINE_KV_BACKFILL", "0") == "1"
+        )
         if self.online_phase_enabled:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 

@@ -611,6 +611,7 @@ class Scheduler(SchedulerInterface):
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
+        kv_backfill_head = None
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
@@ -809,6 +810,7 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
+                allocation_checked = False
                 if getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
@@ -816,18 +818,45 @@ class Scheduler(SchedulerInterface):
                     # its residency is governed by safe growth, execution by the
                     # existing per-tick row cap.
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
-                    fits = ((progress_policy
-                             or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
-                            and p2.target_allocation_fits_kv(
-                                request, num_new_tokens,
-                                computed=num_computed_tokens,
-                                lookahead=effective_lookahead_tokens))
+                    allocation_checked = (
+                        (progress_policy or len(self.running) < self.max_num_running_reqs)
+                        and (not progress_policy or p2.target_refill_demand_allows())
+                    )
+                    fits = allocation_checked and p2.target_allocation_fits_kv(
+                        request, num_new_tokens, computed=num_computed_tokens,
+                        lookahead=effective_lookahead_tokens,
+                    )
                 else:
                     fits = (not getattr(p2, 'reserved_kv_enabled', False)
                             or p2.target_admission_fits_kv(request))
                 if not fits:
                     self.encoder_cache_manager.free(request)
+                    if (
+                        allocation_checked and kv_backfill_head is None
+                        and self.policy == SchedulingPolicy.FCFS
+                        and getattr(p2, "online_kv_backfill_enabled", False)
+                        and request.status == RequestStatus.WAITING
+                        and not request.num_computed_tokens
+                        and not request.num_output_tokens
+                        and not request.has_encoder_inputs and request.lora_request is None
+                        and not getattr(request, "_cdb_kv_backfilled", False)
+                    ):
+                        follower = next(itertools.islice(self.waiting, 1, 2), None)
+                        if (
+                            follower is not None
+                            and follower.status == RequestStatus.WAITING
+                            and follower.priority == request.priority
+                            and not follower.num_computed_tokens
+                            and not follower.num_output_tokens
+                            and not follower.has_encoder_inputs and follower.lora_request is None
+                            and follower.num_prompt_tokens < request.num_prompt_tokens
+                            and follower.max_tokens <= request.max_tokens
+                        ):
+                            # Retry exactly the immediate follower through the normal
+                            # allocation path. Any rejection restores the original head.
+                            kv_backfill_head = self.waiting.pop_request()
+                            skipped_waiting_requests.prepend_request(kv_backfill_head)
+                            continue
                     break
 
                 new_blocks = self.kv_cache_manager.allocate_slots(
@@ -920,6 +949,9 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+                if kv_backfill_head is not None:
+                    kv_backfill_head._cdb_kv_backfilled = True
+                    break
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
