@@ -7,6 +7,7 @@ required before they can become active again. Rejection invalidates actual slots
 """
 import os
 import json
+import time
 from vllm.logger import init_logger
 from collections import Counter
 import torch
@@ -899,10 +900,38 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 else ready_rank.get(req.request_id, len(ready_rank))))
             return tuple(ready_ids)
 
-        return select_progress_ready(
-            running_ids, ready_ids, occupied, self.s.max_num_running_reqs,
+        selected = select_progress_ready(
+            running_ids, ready_ids, occupied, capacity,
             costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
             token_budget=token_budget, progress=progress)
+        if (getattr(self, "_online_mix_waiting_prefill", False)
+                and capacity > 1 and len(selected) == capacity
+                and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
+            return selected[:-1]
+        return selected
+
+    def online_prefill_fits(self, verify, occupied, token_budget):
+        """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
+        if not self.s.waiting or token_budget is None:
+            return False
+        request = self.s.waiting.peek_request()
+        if (request.status != RequestStatus.WAITING
+                or request.num_computed_tokens or request.num_output_tokens
+                or request.has_encoder_inputs or request.lora_request is not None
+                or time.time() - request.arrival_time < self._online_prefill_wait):
+            return False
+        # Continued Prefill and recompute already claim the next Target row.
+        if any(req.request_id not in self.ready and req.request_id not in occupied
+               for req in self.s.running):
+            return False
+        available = token_budget - sum(len(self.ready[rid]["tokens"]) + 1 for rid in verify)
+        threshold = self.s.scheduler_config.long_prefill_token_threshold
+        prompt_tokens = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
+        if (prompt_tokens <= 0 or prompt_tokens > available
+                or not self.target_refill_demand_allows()):
+            return False
+        # The scheduler repeats the safety test against the actual live allocation.
+        return self.target_allocation_fits_kv(request, prompt_tokens, computed=0, lookahead=0)
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -1159,6 +1188,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
+        self._online_mix_waiting_prefill = (
+            self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._draft_extension_enabled = is_enabled(
