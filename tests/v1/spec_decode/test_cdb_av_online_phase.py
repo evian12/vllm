@@ -10,6 +10,7 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
 from vllm.v1.spec_decode.cdb_av_persistent import (
     PersistentDraftQueue,
@@ -88,6 +89,59 @@ def test_online_worker_carries_unfinished_request_across_target(monkeypatch):
     assert ack["horizon"] is None and ack["window"] == 2
     assert session.active == ["carry"]
     assert snapshot(session.members["carry"]) == old
+
+
+def test_online_prepared_prefill_resumes_before_reopening_admission(monkeypatch):
+    monkeypatch.setenv("CDB_AV_CARRY_VALIDATE", "0")
+    monkeypatch.setattr(cdb_av_persistent.torch.cuda, "synchronize", lambda device: None)
+    prefix = [1, 2, 3]
+    request = SimpleNamespace(prompt_token_ids=prefix[:-1], output_token_ids=prefix[-1:])
+    session = ReuseDraftSession.__new__(ReuseDraftSession)
+    session.initialized = True
+    session.done = False
+    session.steps_completed = 1
+    session.horizon = None
+    session.window = 1
+    session.target_epoch = 1
+    session.capacity = 4
+    session.block_size = 16
+    session.active = []
+    session.pending_prefill = []
+    session.members = {}
+    session.cached = {}
+    session.kv_snapshots = {}
+    session.counters = {"reused_kv_tokens": 0, "full_prefill_tokens": 0, "full_prefill_count": 0}
+    session.p = SimpleNamespace(device="cpu", num_speculative_tokens=8)
+    plan = dict(req_id="r", prefix=prefix, blocks=[1], cap=8, fingerprint=token_fingerprint(prefix))
+    assert session._prepare_mixed([plan], {"r": request})["prepared"] == ["r"]
+    result = session.boundary(online_window=1, online_step=1)
+    assert result["carry"]["r"]["prefill_cursor"] == 0
+
+    queue = PersistentDraftQueue.__new__(PersistentDraftQueue)
+    queue.online_phase_enabled = True
+    queue._online_ready_since = {}
+    queue._p3_window_open = False
+    queue._uses_mixed_prefill = True
+    queue.horizon, queue.max_k = None, 8
+    queue.window, queue.target_epoch = 1, 2
+    queue.s = SimpleNamespace(max_num_running_reqs=4, max_num_scheduled_tokens=1024)
+    queue.carry = result["carry"]
+    queue.leases = {"r": [1]}
+    queue.inflight = {}
+    queue.reconcile = lambda: None
+
+    def plans():
+        assert queue._cdb_admit_limit == 0
+        return []
+
+    def rpc(operation, payload):
+        assert operation == "open"
+        return session.open_window(payload, {"r": request})
+
+    queue.plans, queue.rpc = plans, rpc
+    assert queue.begin_window(False)
+    assert session.pending_prefill[0][1] == 0
+    assert session.active_member_ids() == ["r"]
 
 
 @pytest.mark.parametrize("budget", [16, 28])

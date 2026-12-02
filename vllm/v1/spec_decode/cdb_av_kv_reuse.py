@@ -622,6 +622,9 @@ class ReuseDraftSession(PersistentDraftSession):
                 ready=False, ready_at=None, origin_window=self.window,
                 prefix=prefix, kv_inputs=list(prefix[:start]),
                 stale_kv_end=old_valid)
+            if getattr(self, 'horizon', 0) is None:
+                # An online Target boundary can precede this row's first Forward.
+                member['prefill_cursor'] = start
             self.members[rid] = member
             self.pending_prefill.append(
                 (prefix, start, end, blocks, rid, item['phase']))
