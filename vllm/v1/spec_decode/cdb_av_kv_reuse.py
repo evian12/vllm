@@ -1072,6 +1072,25 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
 
+    def target_lookahead_after_verify_denial(self, request, num_new_tokens, lookahead):
+        """Keep the largest lookahead that frees a page and passes the same proof."""
+        if not getattr(self, "_verify_lookahead_trim", False):
+            return None
+
+        verify_end = request.num_computed_tokens + num_new_tokens
+        while lookahead > 0:
+            reserved_end = min(verify_end + lookahead, self.s.max_model_len)
+            # Different token counts within the same page give the same proof.
+            page_boundary = (reserved_end - 1) // self.block_size * self.block_size
+            lookahead = page_boundary - verify_end
+            if lookahead < 0:
+                return None
+            if self.target_allocation_fits_kv(
+                request, num_new_tokens, lookahead=lookahead
+            ):
+                return lookahead
+        return None
+
     def draft_allocation_fits_kv(self, request, extra):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
         if self.progress_kv_enabled:
@@ -1190,6 +1209,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
+        self._verify_lookahead_trim = (
+            self.online_phase_enabled and self.progress_kv_enabled
+            and is_enabled("CDB_AV_VERIFY_LOOKAHEAD_TRIM")
+        )
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._draft_extension_enabled = is_enabled(

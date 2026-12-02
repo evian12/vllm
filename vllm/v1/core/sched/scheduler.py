@@ -480,10 +480,18 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            lookahead = self.num_lookahead_tokens
             if (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
-                req_index += 1
-                continue
+                trim = getattr(p2, "target_lookahead_after_verify_denial", None)
+                reduced = (
+                    trim(request, num_new_tokens, lookahead)
+                    if is_p2_ready and trim is not None else None
+                )
+                if reduced is None:
+                    req_index += 1
+                    continue
+                lookahead = reduced
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -491,11 +499,12 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=lookahead,
                     )
 
-                    if new_blocks is not None:
-                        # The request can be scheduled.
+                    if new_blocks is not None or lookahead < self.num_lookahead_tokens:
+                        # A reduced reservation can retry on a later turn.
+                        # Keep the Ready candidates intact on allocator failure.
                         break
 
                     # Draft leases, Ready candidates, and in-flight
@@ -549,7 +558,9 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
-                # Cannot schedule this request.
+                if lookahead < self.num_lookahead_tokens:
+                    req_index += 1
+                    continue
                 break
 
             # Schedule the request.
