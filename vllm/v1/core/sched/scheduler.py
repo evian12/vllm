@@ -78,6 +78,8 @@ class Scheduler(SchedulerInterface):
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
+        self._cdb_prefill_choice = os.getenv("CDB_AV_PREFILL_CHOICE") == "1"
+        self._cdb_prefill_bypassed: set[str] = set()
         self.lora_config = vllm_config.lora_config
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
@@ -363,6 +365,39 @@ class Scheduler(SchedulerInterface):
             num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
         )
         return num_new_tokens
+
+    @staticmethod
+    def _cdb_plain_waiting_prefill(request: Request) -> bool:
+        return (request.status == RequestStatus.WAITING
+                and not request.num_computed_tokens and not request.num_output_tokens
+                and not request.num_preemptions and not request.spec_token_ids
+                and request.num_prompt_tokens > 0 and not request.has_encoder_inputs
+                and request.lora_request is None and not request.use_structured_output
+                and request.streaming_queue is None)
+
+    def _cdb_choose_waiting_prefill(self, p2, head: Request, token_budget: int):
+        # The native metadata calculation can be reused only for these fresh
+        # text requests, without cached blocks, transfer, or encoder work.
+        if (not self._cdb_prefill_choice or self.policy != SchedulingPolicy.FCFS
+                or self.cache_config.enable_prefix_caching
+                or self.connector is not None or self.ec_connector is not None
+                or self.is_encoder_decoder or self.need_mamba_block_aligned_split
+                or getattr(self, "_cdb_refill_queue", None) is not None
+                or head.request_id in self._cdb_prefill_bypassed
+                or not self._cdb_plain_waiting_prefill(head)):
+            return None
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        for candidate in itertools.islice(self.waiting, 1, 4):
+            if not self._cdb_plain_waiting_prefill(candidate):
+                continue
+            work = min(candidate.num_prompt_tokens, threshold or candidate.num_prompt_tokens)
+            if work > token_budget:
+                if not self.scheduler_config.enable_chunked_prefill:
+                    continue
+                work = token_budget
+            if p2.target_allocation_fits_kv(candidate, work, computed=0, lookahead=0):
+                return candidate, work
+        return None
 
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
@@ -819,6 +854,7 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
+                bypassed_head = None
                 if getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
@@ -826,13 +862,19 @@ class Scheduler(SchedulerInterface):
                     # its residency is governed by safe growth, execution by the
                     # existing per-tick row cap.
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
-                    fits = ((progress_policy
-                             or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
+                    demand = progress_policy and p2.target_refill_demand_allows()
+                    fits = ((demand if progress_policy
+                             else len(self.running) < self.max_num_running_reqs)
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,
                                 lookahead=effective_lookahead_tokens))
+                    if not fits and demand and self._cdb_prefill_choice:
+                        replacement = self._cdb_choose_waiting_prefill(p2, request, token_budget)
+                        if replacement is not None:
+                            bypassed_head = request
+                            request, num_new_tokens = replacement
+                            fits = True
                 else:
                     fits = (not getattr(p2, 'reserved_kv_enabled', False)
                             or p2.target_admission_fits_kv(request))
@@ -871,9 +913,16 @@ class Scheduler(SchedulerInterface):
                         num_external_computed_tokens,
                     )
 
-                # Request was already popped from self.waiting
-                # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
+                if bypassed_head is None:
+                    request = self.waiting.pop_request()
+                else:
+                    # Charge the bypass only after the real allocator accepts.
+                    # Keep the queue and fairness marker intact on failure.
+                    self.waiting.remove_request(request)
+                    self._cdb_prefill_bypassed.add(bypassed_head.request_id)
+                    logger.info("[CDB_PREFILL_CHOICE] bypassed=%s selected=%s",
+                                bypassed_head.request_id, request.request_id)
+                self._cdb_prefill_bypassed.discard(request.request_id)
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -2201,6 +2250,7 @@ class Scheduler(SchedulerInterface):
 
     def _free_request(self, request: Request) -> dict[str, Any] | None:
         assert request.is_finished()
+        self._cdb_prefill_bypassed.discard(request.request_id)
 
         delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
