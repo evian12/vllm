@@ -356,9 +356,18 @@ class GPUModelRunner(
         if self.cdb_varlen:
             if os.environ.get("CDB_AV_STEP_MODE", "0") != "1":
                 raise ValueError("CDB_AV_VARLEN requires CDB_AV_STEP_MODE=1")
+            # A compiled Target can use vLLM's normal dispatcher while
+            # persistent Draft still owns its exact unpadded input batches.
+            compiled_target = (
+                os.getenv("CDB_EXPERIMENT_COMPILED_TARGET") == "1"
+                and self.cdb_persistent
+                and self.speculative_config is not None
+                and self.speculative_config.enforce_eager is True
+                and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+            )
             if (not self.speculative_config
                     or not self.speculative_config.uses_draft_model()
-                    or not self.model_config.enforce_eager
+                    or (not self.model_config.enforce_eager and not compiled_target)
                     or self.scheduler_config.async_scheduling
                     or self.parallel_config.tensor_parallel_size != 1
                     or self.parallel_config.pipeline_parallel_size != 1
