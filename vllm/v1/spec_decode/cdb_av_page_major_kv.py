@@ -91,3 +91,31 @@ def initialize_page_major(runner, config, kernel_block_sizes):
         raise RuntimeError("Page-major CDB changed the physical KV budget")
     runner._cdb_page_major_layout = layout
     return layout.views()
+
+
+def shared_address_views(storage, layers, *, block_tokens):
+    """Create typed views over the same storage for a physical-page map.
+
+    Both domain views can address the range. The map must supply disjoint live
+    block IDs and retain ownership until the Worker confirms release.
+    """
+    if (storage.ndim != 1 or not storage.is_contiguous() or storage.dtype != torch.bfloat16
+            or block_tokens <= 0 or {layer.draft for layer in layers} != {False, True}
+            or len({layer.name for layer in layers}) != len(layers)
+            or any(layer.heads < 1 or layer.width < 1 for layer in layers)):
+        raise ValueError("Invalid shared page-major view")
+    result = {}
+    for draft in (False, True):
+        members = [row for row in layers if row.draft == draft]
+        sizes = [2 * block_tokens * row.heads * row.width for row in members]
+        pitch = sum(sizes)
+        blocks = storage.numel() // pitch
+        if blocks < 2 or storage.numel() % pitch:
+            raise ValueError("Shared backing cannot be divided into typed page pitches")
+        offset = 0
+        for row, size in zip(members, sizes):
+            shape = (2, blocks, block_tokens, row.heads, row.width)
+            stride = (size // 2, pitch, row.heads * row.width, row.width, 1)
+            result[row.name] = storage.as_strided(shape, stride, storage_offset=offset)
+            offset += size
+    return result
