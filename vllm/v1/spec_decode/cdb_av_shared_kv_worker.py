@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind typed FA2 views and apply resource-manager mapping transactions."""
+import json
 import os
 
 import torch
@@ -23,6 +24,9 @@ class LiveKVWorker:
         self.used = set(range(page_bytes[0] // page_bytes[1]))
         self.previous_domain = {}
         self.reuse_directions = set()
+        self._release_history = {} if os.getenv("CDB_EXPERIMENT_REUSE_RELEASED_KV") == "1" else None
+        self._diagnostic_bindings = {}
+        self._diagnostic_directions = set()
         self.sequence = 0
 
     def apply(self, payload):
@@ -34,6 +38,8 @@ class LiveKVWorker:
         ratio = self.page_bytes[0] // self.page_bytes[1]
         ownership = self.previous_domain.copy()
         crossed = set()
+        history = self._release_history.copy() if self._release_history is not None else None
+        bindings = self._diagnostic_bindings.copy()
 
         if released:
             event = torch.cuda.Event()
@@ -54,11 +60,24 @@ class LiveKVWorker:
                         del logical[side][block]
                         used.difference_update(units)
                         ownership.update((unit, side) for unit in units)
+                        if history is not None:
+                            bindings.pop((side, block), None)
+                            proof = {"release_domain": side.name, "release_owner": row["owner"],
+                                     "release_lease": row["lease"], "release_logical": block,
+                                     "release_physical": physical, "release_ack": payload["sequence"]}
+                            history.update((unit, proof) for unit in units)
                     else:
                         if block in logical[side] or used.intersection(units):
                             raise RuntimeError("Overlapping live shared KV address")
                         changed = {ownership[unit] for unit in units if unit in ownership and ownership[unit] != side}
                         crossed.update((previous, side) for previous in changed)
+                        if history is not None and changed:
+                            unit = min(unit for unit in units if ownership.get(unit) in changed)
+                            bindings[(side, block)] = {**history[unit], "physical_unit": unit,
+                                                       "mapped_domain": side.name, "mapped_owner": row["owner"],
+                                                       "mapped_lease": row["lease"], "mapped_logical": block,
+                                                       "mapped_physical": physical,
+                                                       "mapping_sequence": payload["sequence"]}
                         logical[side][block] = value
                         used.update(units)
         if os.getenv("CDB_AV_SHARED_KV_TRACE") == "1":
@@ -68,6 +87,7 @@ class LiveKVWorker:
                                 payload["sequence"])
         self.reuse_directions.update(crossed)
         self.logical, self.used, self.previous_domain = logical, used, ownership
+        self._release_history, self._diagnostic_bindings = history, bindings
         self.sequence = payload["sequence"]
         return {"sequence": self.sequence, "released": released}
 
@@ -78,6 +98,13 @@ class LiveKVWorker:
             entry = table.get(block)
             if entry is None or (block and owner is not None and entry[0] != owner):
                 raise RuntimeError(f"Worker did not receive shared KV mapping: {domain.name} {owner} {block}")
+            if self._release_history is not None:
+                witness = self._diagnostic_bindings.get((domain, block))
+                if witness is not None:
+                    direction = witness["release_domain"], witness["mapped_domain"]
+                    if direction not in self._diagnostic_directions:
+                        self._diagnostic_directions.add(direction)
+                        logger.info("[CDB_SHARED_KV_REUSE] %s", json.dumps(witness, sort_keys=True))
             result.append(entry[1])
         return result
 

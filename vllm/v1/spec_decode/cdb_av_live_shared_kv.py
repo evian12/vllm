@@ -2,6 +2,7 @@
 """Request leases and Worker publication for the synchronous CDB KV pilot."""
 from collections import defaultdict
 from dataclasses import replace
+import os
 
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_page_map import SharedKVPageMap
@@ -13,7 +14,8 @@ class LiveSharedKV:
         self.queue = queue
         self.arena = SharedKVPageMap(total_bytes=ack["storage_bytes"],
                                     page_bytes=tuple(ack["page_bytes"]),
-                                    margin_pages=(2 * queue.s.max_num_running_reqs,) * 2)
+                                    margin_pages=(2 * queue.s.max_num_running_reqs,) * 2,
+                                    exercise_reuse=os.getenv("CDB_EXPERIMENT_REUSE_RELEASED_KV") == "1")
         manager = queue.s.kv_cache_manager
         if manager.block_pool.get_usage() or len(manager.coordinator.single_type_managers) != 1:
             raise RuntimeError("Shared KV must attach to an empty full-attention manager")

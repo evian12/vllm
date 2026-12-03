@@ -22,7 +22,7 @@ class PhysicalPlan:
 class SharedKVPageMap:
     """Map typed block IDs to one common address space, with Worker ACKs."""
 
-    def __init__(self, *, total_bytes, page_bytes, margin_pages):
+    def __init__(self, *, total_bytes, page_bytes, margin_pages, exercise_reuse=False):
         target, draft = page_bytes
         if min(target, draft) <= 0 or target % draft or total_bytes % target:
             raise ValueError("Physical sharing requires integral KV page sizes")
@@ -36,6 +36,7 @@ class SharedKVPageMap:
         self._live: dict[int, PhysicalLease] = {}
         self._versions = Lock()
         self._last_nonempty_plan = None
+        self._confirmed_domain = {} if exercise_reuse else None
 
     def snapshot(self):
         return self._budget.snapshot()
@@ -84,14 +85,27 @@ class SharedKVPageMap:
             for i, request in enumerate(requests):
                 if request.domain != domain:
                     continue
+                previous = self._confirmed_domain
                 if domain == KVDomain.TARGET:
-                    ids = tuple(sorted(full)[:request.pages])
+                    if previous is None:
+                        ordered = sorted(full)
+                    else:
+                        # A diagnostic preference among equally sized aligned groups.
+                        groups_with_prior_draft = {unit // self.units_per_target for unit, old in previous.items()
+                                                   if old == KVDomain.DRAFT}
+                        ordered = sorted(full, key=lambda group: (group not in groups_with_prior_draft, group))
                 else:
-                    # Fill fragments first so a Draft row does not strand an
-                    # otherwise usable Target region unnecessarily.
+                    # Preserve the usual fragmentation priority in both modes.
                     ratio = self.units_per_target
-                    ordered = sorted(free, key=lambda unit: (unit // ratio in full, -unit))
-                    ids = tuple(ordered[:request.pages])
+                    if previous is None:
+                        ordered = sorted(free, key=lambda unit: (unit // ratio in full, -unit))
+                    else:
+                        groups_with_prior_target = {unit // ratio for unit, old in previous.items()
+                                                    if old == KVDomain.TARGET}
+                        ordered = sorted(free, key=lambda unit: (unit // ratio in full,
+                                                                 unit // ratio not in groups_with_prior_target,
+                                                                 -unit))
+                ids = tuple(ordered[:request.pages])
                 if len(ids) != request.pages:
                     return None
                 units = tuple(self._take_units(domain, ids))
@@ -226,6 +240,8 @@ class SharedKVPageMap:
             self._budget.confirm_release(lease.lease)
             units = tuple(self._take_units(lease.lease.allocation.domain, lease.block_ids))
             self._free.update(units)
+            if self._confirmed_domain is not None:
+                self._confirmed_domain.update((unit, lease.lease.allocation.domain) for unit in units)
             touched = {unit // self.units_per_target for unit in units}
             self._full.update(group for group in touched if self._group_is_full(group, self._free))
             del self._pending[lease_id]

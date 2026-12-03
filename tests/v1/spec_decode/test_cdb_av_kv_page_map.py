@@ -51,3 +51,27 @@ def test_typed_views_can_reuse_one_released_physical_address():
     target[:, 1].fill_(42)
     assert torch.all(draft[:, 2:4] == 42)
     assert torch.all(draft[:, 0:2] == 0)
+
+
+def test_diagnostic_reuse_prefers_opposite_confirmed_physical_units():
+    arena = SharedKVPageMap(total_bytes=44, page_bytes=(4, 1), margin_pages=(1, 1),
+                            exercise_reuse=True)
+    target = KVPageRequest(KVDomain.TARGET, "target", 1)
+    draft = KVPageRequest(KVDomain.DRAFT, "draft", 4)
+
+    def allocate(row):
+        plan = arena.prepare([row], revision=arena.snapshot().revision)
+        lease, = arena.commit(plan)
+        return lease
+
+    def retire(lease):
+        arena.defer_release(lease)
+        arena.confirm_release(lease, worker_block_ids=lease.block_ids)
+
+    original = allocate(target)
+    retire(original)
+    middle = allocate(draft)
+    group, = original.block_ids
+    assert set(middle.block_ids) == set(range(group * 4, (group + 1) * 4))
+    retire(middle)
+    assert allocate(target).block_ids == original.block_ids
