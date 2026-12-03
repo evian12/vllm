@@ -209,6 +209,14 @@ class RefillSession:
         tick = (time.perf_counter() if profiler is not None
                 and profiler.has_capacity else None)
         dev = self.p.device
+        if (shared := getattr(self.p, "_cdb_live_kv", None)) is not None:
+            from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+            logical = {block for row in blocks for block in row}
+            mapping = dict(zip(logical, shared.translate(KVDomain.DRAFT, logical), strict=True))
+            blocks = [[mapping[block] for block in row] for row in blocks]
+            slots = [mapping[slot // self.block_size] * self.block_size + slot % self.block_size
+                     if slot >= 0 else slot for slot in slots]
         if os.getenv('CDB_AV_PACKED_METADATA', '0') == '1':
             from vllm.v1.spec_decode.cdb_av_metadata import packed_metadata_tensors
             fields = packed_metadata_tensors(blocks, seqs, qlens, slots, dev)

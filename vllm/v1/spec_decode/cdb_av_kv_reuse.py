@@ -863,9 +863,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _complete_domain_reservations_fit(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
+        claims = self._safe_kv_claims()
+        if (live := getattr(self, "_cdb_live_kv", None)) is not None:
+            return live.complete_fit(claims)
         return complete_reservations_fit(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-            self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
+            self.draft_pool.get_num_free_blocks(), claims,
             margin=2*self.s.max_num_running_reqs)
 
     def target_refill_demand_allows(self):
@@ -980,11 +983,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
             claims = self._safe_kv_claims()
-            order = progress_sequence(
-                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims))
+            if (live := getattr(self, "_cdb_live_kv", None)) is not None:
+                order = live.fit(claims, progress=self._live_progress_id(claims))
+            else:
+                order = progress_sequence(
+                    self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    self.draft_pool.get_num_free_blocks(), claims,
+                    margin=2*self.s.max_num_running_reqs,
+                    progress=self._live_progress_id(claims))
             if order is not None:
                 self._kv_progress_request_id = order[0] if order else None
         elif self.model_domains_enabled:
@@ -1010,7 +1016,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
 
         margin = 2 * self.s.max_num_running_reqs
-        if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+        live = getattr(self, "_cdb_live_kv", None)
+        if (live.complete_fit(claims) if live is not None else
+                complete_reservations_fit(target_free, draft_free, claims, margin=margin)):
             return True
 
         members = (*self.s.running, candidate)
@@ -1019,6 +1027,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         horizon = min((tokens for tokens in remaining if tokens), default=0)
         target_room = target_free - margin
         draft_room = draft_free - margin
+        cohort = []
         for req, claim, tokens in zip(members, claims, remaining, strict=True):
             assert req.request_id == claim.request_id
             length = (req.num_prompt_tokens + req.num_output_tokens
@@ -1027,11 +1036,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             draft_length = min(length, self.s.max_model_len)
             target_pages = (target_length + self.block_size - 1) // self.block_size
             draft_pages = (draft_length + self.block_size - 1) // self.block_size
-            target_room -= max(0, target_pages - claim.target)
-            draft_room -= max(0, draft_pages - claim.draft)
-            if min(target_room, draft_room) < 0:
-                return False
-        return True
+            if live is not None:
+                from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+                cohort.append(KVClaim(claim.request_id, claim.target, claim.draft,
+                                      max(claim.target, target_pages), max(claim.draft, draft_pages)))
+            else:
+                target_room -= max(0, target_pages - claim.target)
+                draft_room -= max(0, draft_pages - claim.draft)
+                if min(target_room, draft_room) < 0:
+                    return False
+        return live.complete_fit(cohort) if live is not None else True
 
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
@@ -1055,8 +1070,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin = 2 * self.s.max_num_running_reqs
             # A speculative replacement of Ready work must leave every
             # resident and the new Prefill fully reserved in both domains.
+            live = getattr(self, "_cdb_live_kv", None)
             if require_complete_reservation:
-                if not complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+                if not (live.complete_fit(claims) if live is not None else
+                        complete_reservations_fit(target_free, draft_free, claims, margin=margin)):
                     return False
             elif (waiting_admission and self.s.running
                     and getattr(self, '_preserve_prefill_kv_headroom', False)
@@ -1064,10 +1081,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and all(req is not request for req in self.s.running)
                     and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
                 return False
-            order = progress_after_growth(
-                target_free, draft_free, claims, request.request_id,
-                target=max(0, pages-claim.target), margin=margin,
-                progress=self._live_progress_id(claims))
+            if live is not None:
+                from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+                order = live.fit(claims, request.request_id, domain=KVDomain.TARGET,
+                                 pages=max(0, pages - claim.target), progress=self._live_progress_id(claims))
+            else:
+                order = progress_after_growth(
+                    target_free, draft_free, claims, request.request_id,
+                    target=max(0, pages-claim.target), margin=margin,
+                    progress=self._live_progress_id(claims))
         elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
             order = domain_sequence_after_growth(
@@ -1089,6 +1112,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
             claims = self._safe_kv_claims()
+            if (live := getattr(self, "_cdb_live_kv", None)) is not None:
+                from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+                return live.fit(claims, request.request_id, domain=KVDomain.DRAFT,
+                                pages=extra, progress=self._live_progress_id(claims)) is not None
             return progress_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims, request.request_id,
@@ -1231,8 +1259,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ack = self.rpc('kv_domains')
             validate_layout_ack(ack, target_pool.num_gpu_blocks, self.block_size)
             self._domain_layout_proof = ack
-            self._model_domain_pool = DraftDomainBlockPool(
-                target_pool.num_gpu_blocks, False, self.block_size)
+            if ack.get("layout") == "dynamic_shared":
+                from vllm.v1.spec_decode.cdb_av_live_shared_kv import LiveSharedKV
+
+                self._cdb_live_kv = LiveSharedKV(self, ack)
+                self._model_domain_pool = self._cdb_live_kv.draft
+            else:
+                self._model_domain_pool = DraftDomainBlockPool(
+                    target_pool.num_gpu_blocks, False, self.block_size)
             logger.info('[CDB_KV_MODEL_DOMAINS] %s', json.dumps(ack))
 
     def _release_audit_leases(self):
@@ -1280,6 +1314,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        if (live := getattr(self, "_cdb_live_kv", None)) is not None:
+            claims = self._safe_kv_claims()
+            live.preflight_target(output, claims, progress=self._live_progress_id(claims),
+                                  row_limit=self.s.max_num_running_reqs,
+                                  token_budget=self.s.max_num_scheduled_tokens)
+            live.publish()
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -1471,7 +1511,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             audit_blocks=[]
             try:
                 if extra:
-                    new_blocks=pool.get_new_blocks(extra)
+                    if getattr(self, "_cdb_live_kv", None) is not None:
+                        new_blocks = pool.get_new_blocks(extra, request_id=rid)
+                    else:
+                        new_blocks = pool.get_new_blocks(extra)
                     if len(new_blocks) != extra:
                         raise RuntimeError('P2 allocator returned an incomplete new lease')
                 blocks=list(cached)+list(new_blocks)
@@ -1514,6 +1557,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return plans
 
     def rpc(self,operation,payload=None):
+        live = getattr(self, "_cdb_live_kv", None)
+        if live is not None and operation == "prepare":
+            live.publish()
         staged = getattr(self, '_audit_staged', False)
         if operation == 'open' and staged:
             # Plans allocate audit pages before the new Worker window opens.

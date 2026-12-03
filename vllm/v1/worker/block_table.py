@@ -105,6 +105,8 @@ class BlockTable:
         if not block_ids:
             return
 
+        if (translate := getattr(self, "_cdb_translate", None)) is not None:
+            block_ids = translate(block_ids)
         if self.use_hybrid_blocks:
             block_ids = self.map_to_kernel_blocks(
                 np.array(block_ids), self.blocks_per_kv_block, self._kernel_block_arange

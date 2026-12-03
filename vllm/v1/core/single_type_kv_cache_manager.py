@@ -228,7 +228,12 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return []
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            from vllm.v1.spec_decode.cdb_av_live_shared_kv import DomainBlocks
+
+            if isinstance(self.block_pool, DomainBlocks):
+                new_blocks = self.block_pool.get_new_blocks(num_new_blocks, request_id=request_id)
+            else:
+                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             return new_blocks
 

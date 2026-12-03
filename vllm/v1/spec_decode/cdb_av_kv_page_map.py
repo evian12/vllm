@@ -34,6 +34,8 @@ class SharedKVPageMap:
         self._pending: dict[int, PhysicalLease] = {}
         self._live: dict[int, PhysicalLease] = {}
         self._versions = Lock()
+        self._available_revision = -1
+        self._available = (0, 0)
 
     def snapshot(self):
         return self._budget.snapshot()
@@ -52,8 +54,8 @@ class SharedKVPageMap:
 
     def _target_groups(self, free):
         ratio = self.units_per_target
-        return [start // ratio for start in range(ratio, self.units, ratio)
-                if all(unit in free for unit in range(start, start + ratio))]
+        return sorted(start // ratio for start in free if start % ratio == 0
+                      and all(unit in free for unit in range(start + 1, start + ratio)))
 
     def _holds_reservations(self, free, margins, reservations):
         needed = list(margins)
@@ -95,6 +97,65 @@ class SharedKVPageMap:
         if not self._holds_reservations(free, projected.margin_pages, projected.reservations):
             return None
         return PhysicalPlan(state.revision, requests, tuple(selected))
+
+    def capacity_fits(self, target, draft):
+        state = self.snapshot()
+        target += state.margin_pages[0]
+        draft += state.margin_pages[1]
+        if state.reservations:
+            return False
+        return (len(self._free) >= target * self.units_per_target + draft
+                and self.addresses_available(KVDomain.TARGET) >= target)
+
+    def addresses_available(self, domain):
+        state = self.snapshot()
+        if self._available_revision != state.revision:
+            units = len(self._free)
+            max_target = min(len(self._target_groups(self._free)),
+                             (units - state.margin_pages[1]) // self.units_per_target)
+            max_draft = units - state.margin_pages[0] * self.units_per_target
+            self._available = max(0, max_target), max(0, max_draft)
+            self._available_revision = state.revision
+        return self._available[domain]
+
+    def completion_order(self, claims, *, progress, plan):
+        """Retain the complete, physically reachable finish order after growth."""
+        state = self.snapshot()
+        if state.revision != plan.revision or state.reservations:
+            return None
+        pending = list(claims)
+        if not plan.requests and self.capacity_fits(
+                sum(c.max_target - c.target for c in pending),
+                sum(c.max_draft - c.draft for c in pending)):
+            order = tuple(c.request_id for c in pending)
+            return order if progress is None else (progress, *(rid for rid in order if rid != progress))
+        held = {}
+        for physical in self._live.values():
+            row = physical.lease.allocation
+            held.setdefault(row.request_id, []).extend(self._take_units(row.domain, physical.block_ids))
+        free = self._free.copy()
+        for row, ids in zip(plan.requests, plan.block_ids, strict=True):
+            units = list(self._take_units(row.domain, ids))
+            held.setdefault(row.request_id, []).extend(units)
+            free.difference_update(units)
+        if progress is not None:
+            index = next(i for i, claim in enumerate(pending) if claim.request_id == progress)
+            pending.insert(0, pending.pop(index))
+        order = []
+        while pending:
+            aligned = len(self._target_groups(free))
+            possible = []
+            for index, claim in enumerate(pending):
+                target = claim.max_target - claim.target + state.margin_pages[0]
+                draft = claim.max_draft - claim.draft + state.margin_pages[1]
+                if aligned >= target and len(free) >= target * self.units_per_target + draft:
+                    possible.append(index)
+            if not possible or (not order and progress is not None and possible[0] != 0):
+                return None
+            row = pending.pop(possible[0])
+            order.append(row.request_id)
+            free.update(held.get(row.request_id, ()))
+        return tuple(order)
 
     def prepare(self, requests, *, revision):
         """Preflight typed addresses and existing reservations for the whole batch."""

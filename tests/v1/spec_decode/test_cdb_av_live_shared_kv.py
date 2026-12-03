@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.v1.spec_decode.cdb_av_kv_page_map import SharedKVPageMap
+from vllm.v1.spec_decode.cdb_av_live_shared_kv import DomainBlocks
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain, KVPageRequest
+from vllm.v1.spec_decode.cdb_av_shared_kv_worker import LiveKVWorker
+
+
+def test_shared_worker_maps_independent_logical_ids_and_rejects_stale_publication():
+    worker = LiveKVWorker("cpu", 24, (4, 1), 4)
+    target = dict(domain=0, owner="a", logical=(4,), physical=(3,), lease=7)
+    receiver = dict(domain=1, owner="b", logical=(1,), physical=(12,), lease=8)
+    worker.apply(dict(sequence=1, add=[target], release=[]))
+    assert worker.translate(KVDomain.TARGET, [4], "a") == [3]
+    with pytest.raises(RuntimeError, match="Overlapping"):
+        worker.apply(dict(sequence=2, add=[receiver], release=[]))
+    with pytest.raises(RuntimeError, match="Stale"):
+        worker.apply(dict(sequence=1, add=[], release=[]))
+    with pytest.raises(RuntimeError, match="did not receive"):
+        worker.translate(KVDomain.DRAFT, [1], "b")
+
+
+def test_domain_release_does_not_credit_pages_until_worker_ack():
+    arena = SharedKVPageMap(total_bytes=16, page_bytes=(4, 1), margin_pages=(0, 0))
+    shared = SimpleNamespace(arena=arena, pending=[])
+    pool = DomainBlocks(shared, KVDomain.TARGET, 4, 16)
+    blocks = pool.get_new_blocks(2, request_id="a")
+    assert len(blocks) == 2
+    with pytest.raises(RuntimeError, match="partially"):
+        pool.free_blocks(blocks[:1])
+    start = arena.snapshot().free_bytes
+
+    def ack(releases):
+        assert arena.snapshot().free_bytes == start
+        for lease, mapping in releases:
+            arena.confirm_release(lease, worker_block_ids=mapping["physical"])
+
+    shared.publish = ack
+    pool.free_blocks(blocks)
+    assert arena.snapshot().free_bytes == start + 8
+
+
+def test_finish_proof_releases_known_addresses_and_preserves_the_pin():
+    arena = SharedKVPageMap(total_bytes=16, page_bytes=(4, 1), margin_pages=(0, 0))
+    req = KVPageRequest(KVDomain.TARGET, "a", 2)
+    arena.commit(arena.prepare([req], revision=0))
+    plan = arena.prepare([], revision=arena.snapshot().revision)
+    claims = [KVClaim("b", 0, 0, 3, 0), KVClaim("a", 2, 0, 2, 0)]
+    assert arena.completion_order(claims, progress=None, plan=plan) == ("a", "b")
+    assert arena.completion_order(claims, progress="b", plan=plan) is None

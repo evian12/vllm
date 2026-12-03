@@ -351,6 +351,8 @@ class PersistentDraftSession(RefillSession):
 
 
 def worker_rpc(runner, operation, payload):
+    if operation == "p2_kv_changes":
+        return runner._cdb_live_kv.apply(payload)
     if operation == 'p2_kv_domains':
         from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
         return worker_domain_layout(runner)

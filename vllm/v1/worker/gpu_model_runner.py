@@ -3348,6 +3348,18 @@ class GPUModelRunner(
                 for groups in scheduler_output.scheduled_cached_reqs.new_block_ids:
                     for blocks in groups or ():
                         page_major.validate_blocks(blocks)
+            shared = getattr(self, "_cdb_live_kv", None)
+            if shared is not None:
+                from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+                table = self.input_batch.block_table[0]
+                table._cdb_translate = lambda ids: shared.translate(KVDomain.TARGET, ids)
+                for request in scheduler_output.scheduled_new_reqs:
+                    shared.translate(KVDomain.TARGET, request.block_ids[0], request.req_id)
+                cached = scheduler_output.scheduled_cached_reqs
+                for request_id, blocks in zip(cached.req_ids, cached.new_block_ids, strict=True):
+                    if blocks:
+                        shared.translate(KVDomain.TARGET, blocks[0], request_id)
             self._update_states(scheduler_output)
 
             if has_ec_transfer() and get_ec_transfer().is_producer:
@@ -6213,7 +6225,11 @@ class GPUModelRunner(
 
         # Try creating KV caches optimized for kv-connector transfers
         cache_dtype = self.cache_config.cache_dtype
-        if os.getenv("CDB_AV_PAGE_MAJOR_KV") == "1":
+        if os.getenv("CDB_AV_DYNAMIC_KV") == "1":
+            from vllm.v1.spec_decode.cdb_av_shared_kv_worker import initialize_shared_kv
+
+            kv_caches = initialize_shared_kv(self, kv_cache_config, kernel_block_sizes)
+        elif os.getenv("CDB_AV_PAGE_MAJOR_KV") == "1":
             from vllm.v1.spec_decode.cdb_av_page_major_kv import initialize_page_major
 
             kv_caches = initialize_page_major(self, kv_cache_config, kernel_block_sizes)
