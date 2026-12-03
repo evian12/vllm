@@ -1563,8 +1563,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def rpc(self,operation,payload=None):
         live = getattr(self, "_cdb_live_kv", None)
+        publication = None
         if live is not None and operation == "prepare":
-            live.publish()
+            if os.getenv("CDB_EXPERIMENT_FUSE_DRAFT_KV_PREPARE") == "1":
+                publication = live.begin_publication()
+                if publication is not None:
+                    payload = {**payload, "kv_publication": publication}
+            else:
+                live.publish()
         staged = getattr(self, '_audit_staged', False)
         if operation == 'open' and staged:
             # Plans allocate audit pages before the new Worker window opens.
@@ -1587,6 +1593,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._audit_staged = False
             self._audit_cleanup_safe = False
         result=super().rpc(operation,payload)
+        if publication is not None:
+            live.acknowledge_publication(publication, result.get("kv_ack"))
         if operation == 'prepare':
             expected = [plan['req_id'] for plan in (payload or {}).get('plans', ())]
             if result.get('prepared') != expected:

@@ -58,17 +58,25 @@ class LiveSharedKV:
                        for request in output.num_scheduled_tokens)):
             raise RuntimeError("Shared KV complete Target batch proof failed before publication")
 
-    def publish(self, releases=()):
-        releases = tuple(releases)
+    def begin_publication(self, releases=()):
         if not self.pending and not releases:
-            return
+            return None
         self.sequence += 1
-        payload = {"sequence": self.sequence, "add": self.pending,
-                   "release": [mapping for _, mapping in releases]}
-        result = self.queue.rpc("kv_changes", payload)
-        if result.get("sequence") != self.sequence or result.get("released") != payload["release"]:
+        return {"sequence": self.sequence, "add": self.pending,
+                "release": [mapping for _, mapping in releases]}
+
+    def acknowledge_publication(self, payload, result):
+        if (not isinstance(result, dict) or result.get("sequence") != self.sequence
+                or result.get("released") != payload["release"]):
             raise RuntimeError("Shared KV Worker publication ACK mismatch")
         self.pending = []
+
+    def publish(self, releases=()):
+        releases = tuple(releases)
+        payload = self.begin_publication(releases)
+        if payload is None:
+            return
+        self.acknowledge_publication(payload, self.queue.rpc("kv_changes", payload))
         for lease, mapping in releases:
             self.arena.confirm_release(lease, worker_block_ids=mapping["physical"])
 

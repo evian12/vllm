@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.v1.spec_decode.cdb_av_kv_page_map import SharedKVPageMap
-from vllm.v1.spec_decode.cdb_av_live_shared_kv import DomainBlocks
+from vllm.v1.spec_decode.cdb_av_live_shared_kv import DomainBlocks, LiveSharedKV
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_persistent import worker_rpc
 from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain, KVPageRequest
 from vllm.v1.spec_decode.cdb_av_shared_kv_worker import LiveKVWorker
 
@@ -67,3 +68,26 @@ def test_draft_translation_rejects_absent_owner_foreign_owner_and_stale_generati
     with pytest.raises(RuntimeError, match="did not receive"):
         worker.translate(KVDomain.DRAFT, [4], "a", generations=[None])
     assert worker.translate(KVDomain.DRAFT, [4], "a", generations=[7]) == [9]
+
+
+def test_draft_prepare_combines_mapping_apply_without_weakening_worker_ack():
+    worker = LiveKVWorker("cpu", 24, (4, 1), 4)
+    arena = LiveSharedKV.__new__(LiveSharedKV)
+    arena.pending = [dict(domain=1, owner="a", logical=(1,), physical=(5,), lease=4)]
+    arena.sequence = 0
+    plan = dict(req_id="a", blocks=[1], kv_generations=[4])
+    payload = arena.begin_publication()
+    assert arena.pending
+
+    def prepare(plans, requests):
+        assert worker.translate(KVDomain.DRAFT, [1], "a", generations=[4]) == [5]
+        return {"prepared": [item["req_id"] for item in plans]}
+
+    runner = SimpleNamespace(_cdb_live_kv=worker,
+                             _cdb_persistent_session=SimpleNamespace(prepare=prepare), requests={})
+    ack = worker_rpc(runner, "p2_prepare", {"plans": [plan], "kv_publication": payload})
+    with pytest.raises(RuntimeError, match="ACK mismatch"):
+        arena.acknowledge_publication(payload, {"sequence": 0, "released": []})
+    assert arena.pending
+    arena.acknowledge_publication(payload, ack["kv_ack"])
+    assert not arena.pending and ack["prepared"] == ["a"]

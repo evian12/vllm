@@ -368,16 +368,25 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_open':
         return session.open_window(payload, runner.requests)
     if operation == 'p2_prepare':
-        if (shared := getattr(runner, "_cdb_live_kv", None)) is not None:
+        publication = payload.get("kv_publication")
+        shared = getattr(runner, "_cdb_live_kv", None)
+        if publication is not None and (shared is None or publication["release"]):
+            raise RuntimeError("Draft Prepare can only publish new shared KV mappings")
+        if shared is not None:
             from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
 
+            if publication is not None:
+                kv_ack = shared.apply(publication)
             for plan in payload["plans"]:
                 shared.translate(KVDomain.DRAFT, plan["blocks"], plan["req_id"],
                                  generations=plan.get("kv_generations"))
         if (page_major := getattr(runner, "_cdb_page_major_layout", None)) is not None:
             for plan in payload["plans"]:
                 page_major.validate_blocks(plan["blocks"])
-        return session.prepare(payload['plans'], runner.requests)
+        result = session.prepare(payload['plans'], runner.requests)
+        if publication is not None:
+            result["kv_ack"] = kv_ack
+        return result
     if operation == 'p2_step':
         if (extension := payload.get('draft_extension')) is not None:
             return session.step(draft_extension=extension)
