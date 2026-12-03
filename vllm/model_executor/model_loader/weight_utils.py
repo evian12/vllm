@@ -266,9 +266,10 @@ def get_quant_config(
     if hf_quant_config is not None:
         return quant_cls.from_config(hf_quant_config)
 
-    # if hf_quant_config is None, we will try to get config from
-    # hf_overrides
+    # Callable overrides have already been applied to hf_config.
     hf_overrides = model_config.hf_overrides
+    if callable(hf_overrides):
+        hf_overrides = {}
     quantization_config_file = hf_overrides.get("quantization_config_file", None)
     if quantization_config_file is not None:
         if hasattr(quant_cls, "from_config_file"):
