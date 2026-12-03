@@ -31,7 +31,7 @@ class Entry:
 class ContextFingerprintCache:
     def __init__(self,*,max_entries=64,max_tokens=1024,validate=False):
         if (type(max_entries) is not int or not 1<=max_entries<=256
-                or type(max_tokens) is not int or not 1<=max_tokens<=1024):
+                or type(max_tokens) is not int or not 1<=max_tokens<=4096):
             raise ValueError('Unbounded context fingerprint memoization')
         self.max_entries=max_entries;self.max_tokens=max_tokens;self.validate=validate
         self.entries=weakref.WeakKeyDictionary();self.owner=threading.get_ident()
@@ -82,7 +82,7 @@ class ContextFingerprintCache:
         if self.calls==1 or self.calls%1024==0:
             logger.info('[CDB_CONTEXT_FP_CACHE] %s',json.dumps(dict(
                 source=__file__,calls=self.calls,hits=self.hits,misses=self.misses,
-                fallbacks=self.fallbacks,entries=len(self.entries),max_entries=self.max_entries,
+                fallbacks=self.fallbacks,entries=len(self.entries),max_entries=self.max_entries,max_tokens=self.max_tokens,
                 full_typed_prefix_equality=True,request_weak_references=True,
                 owner_thread_only=True,native_exact_type_check=NATIVE_TYPES,
                 native_type_calls=_NATIVE_TYPES.calls() if NATIVE_TYPES else 0,
@@ -98,11 +98,16 @@ if NATIVE_TYPES:
     if not ENABLED:raise ValueError('Native type predicate requires context fingerprint cache')
     from vllm.v1.spec_decode import _cdb_av_prefix_types as _NATIVE_TYPES
 VALIDATE=flag('CDB_AV_CONTEXT_FINGERPRINT_VALIDATE')
+LONG_CONTEXT=flag('CDB_EXPERIMENT_LONG_CONTEXT_FP_CACHE')
+if LONG_CONTEXT and not (ENABLED and NATIVE_TYPES):
+    raise ValueError('Long context fingerprint cache requires native exact token checks')
 _cache=None
 
 
 def cached_context(request,tokens,hasher):
     global _cache
     if not ENABLED:raise RuntimeError('Context memoization called while disabled')
-    if _cache is None:_cache=ContextFingerprintCache(validate=VALIDATE)
+    if _cache is None:
+        _cache=ContextFingerprintCache(max_tokens=4096 if LONG_CONTEXT else 1024,
+                                       validate=VALIDATE)
     return _cache.context(request,tokens,hasher)

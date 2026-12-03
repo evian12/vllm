@@ -144,9 +144,31 @@ class CacheTests(unittest.TestCase):
                     self.assertEqual(self.context(ids)['fingerprint'],reference._batched_token_fingerprint(ids))
 
     def test_bad_configuration_rejected(self):
-        for kw in [dict(max_entries=0),dict(max_entries=True),dict(max_tokens=1025)]:
+        for kw in [dict(max_entries=0),dict(max_entries=True),dict(max_tokens=4097)]:
             with self.assertRaises(ValueError):m.ContextFingerprintCache(**kw)
         with self.assertRaises(ValueError):m.flag('X',{'X':'true'})
 
 
 if __name__=='__main__':unittest.main()
+
+
+def test_long_cache_rejects_changed_context_and_caps_length():
+    class Request:
+        pass
+
+    req = Request()
+    calls = []
+
+    def hasher(tokens):
+        calls.append(len(tokens))
+        return str(tokens[-1])
+
+    cache = m.ContextFingerprintCache(max_tokens=4096)
+    first = [1] * 4096
+    assert cache.context(req, first, hasher)["fingerprint"] == "1"
+    assert cache.context(req, first.copy(), hasher)["fingerprint"] == "1"
+    first[-1] = 2
+    assert cache.context(req, first, hasher)["fingerprint"] == "2"
+    assert cache.context(req, first + [3], hasher)["fingerprint"] == "3"
+    assert cache.context(req, first, hasher)["fingerprint"] == "2"
+    assert calls == [4096, 4096, 4097]
