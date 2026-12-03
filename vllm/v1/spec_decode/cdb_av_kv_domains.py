@@ -72,6 +72,10 @@ def worker_domain_layout(runner):
     draft_names = set(runner.drafter.attn_layer_names)
     if not draft_names or not draft_names.issubset(group.layer_names):
         raise ValueError('Draft layer domain is missing or ambiguous')
+    if (page_major := getattr(runner, "_cdb_page_major_layout", None)) is not None:
+        actual = {name: runner.compilation_config.static_forward_context[name].kv_cache[0]
+                  for name in group.layer_names}
+        return page_major.attest(actual, draft_names)
     records = []
     for name in group.layer_names:
         layer = runner.compilation_config.static_forward_context[name]

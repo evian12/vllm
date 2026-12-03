@@ -364,6 +364,9 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_open':
         return session.open_window(payload, runner.requests)
     if operation == 'p2_prepare':
+        if (page_major := getattr(runner, "_cdb_page_major_layout", None)) is not None:
+            for plan in payload["plans"]:
+                page_major.validate_blocks(plan["blocks"])
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
         if (extension := payload.get('draft_extension')) is not None:

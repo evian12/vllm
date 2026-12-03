@@ -3340,6 +3340,14 @@ class GPUModelRunner(
             self.synchronize_input_prep(),
         ):
             # Update persistent batch states.
+            page_major = getattr(self, "_cdb_page_major_layout", None)
+            if page_major is not None:
+                for request in scheduler_output.scheduled_new_reqs:
+                    for blocks in request.block_ids:
+                        page_major.validate_blocks(blocks)
+                for groups in scheduler_output.scheduled_cached_reqs.new_block_ids:
+                    for blocks in groups or ():
+                        page_major.validate_blocks(blocks)
             self._update_states(scheduler_output)
 
             if has_ec_transfer() and get_ec_transfer().is_producer:
@@ -6205,7 +6213,11 @@ class GPUModelRunner(
 
         # Try creating KV caches optimized for kv-connector transfers
         cache_dtype = self.cache_config.cache_dtype
-        if self.use_uniform_kv_cache(self.attn_groups, cache_dtype):
+        if os.getenv("CDB_AV_PAGE_MAJOR_KV") == "1":
+            from vllm.v1.spec_decode.cdb_av_page_major_kv import initialize_page_major
+
+            kv_caches = initialize_page_major(self, kv_cache_config, kernel_block_sizes)
+        elif self.use_uniform_kv_cache(self.attn_groups, cache_dtype):
             kv_caches, cross_layers_kv_cache, attn_backend = (
                 self.allocate_uniform_kv_caches(
                     kv_cache_config,
