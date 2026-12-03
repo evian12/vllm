@@ -91,3 +91,18 @@ def test_invalid_startup_flag_fails(value, monkeypatch):
     spec = importlib.util.spec_from_file_location("fp_bad_flag_test", fp.__file__)
     with pytest.raises(ValueError, match="CDB_AV_FINGERPRINT_BATCH"):
         spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
+
+def test_native_encoding_matches_reference_and_validator(monkeypatch):
+    from vllm.v1.spec_decode import _cdb_av_prefix_types
+
+    monkeypatch.setattr(fp, "_NATIVE_TYPES", _cdb_av_prefix_types)
+    for n in (0, 2, 257, 1024, 2048, 4096, 4097):
+        values = [(i * 262144) % 2**32 for i in range(n)]
+        assert fp.token_fingerprint(values) == reference(values)
+        assert fp.token_fingerprint(tuple(values)) == reference(values)
+    assert fp.token_fingerprint([0, True, 2**32 - 1]) == reference([0, True, 2**32 - 1])
+    for invalid in (-1, 2**32, "7"):
+        with pytest.raises(ValueError, match="Invalid token ID"):
+            fp.token_fingerprint([invalid])
