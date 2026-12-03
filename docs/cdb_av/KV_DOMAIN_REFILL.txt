@@ -49,3 +49,12 @@ GPU2 seed 42, measured 196.49 tokens/s against the archived 192.35 tokens/s.
 Two-model functional checks verified 3,132 extensions in existing Draft
 Forwards and 1,408 accepted extra candidates. This extends the development
 line. Release qualification still requires the original workload gates.
+
+Development opening admission (2026-12-03)
+Four-row domain_refill launch profiles with an opening limit of 3 now use 4.
+Carry occupies slots before any new admission. Existing page, proof, token
+budget, and Worker ownership checks apply to the fourth slot.
+The tested online mixed-Prefill runtime was 567862121c7513391e01ea9f86d32e38f18e6411.
+In one GPU2 seed-42 Llama CodeElo open-128 pair the opening limit was the only
+runtime setting changed. Throughput was 364.11 versus 368.14 tokens/s, with no
+AR fallback or preemption. The best matching Native result was 418.55 tokens/s.

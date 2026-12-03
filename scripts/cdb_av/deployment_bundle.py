@@ -98,11 +98,17 @@ def admission_profiles(profiles):
         'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM': '1',
         'CDB_AV_RECLAIM_READY_ROWS': '0',
     }
-    return {
-        name: dict(profile, command=profile['command']+options,
-                   domain_refill_environment=domain_refill_environment.copy())
-        for name, profile in profiles.items()
-    }
+    result = {}
+    for name, profile in profiles.items():
+        command = profile['command']
+        overrides = domain_refill_environment.copy()
+        if (profile['environment'].get('CDB_AV_INITIAL_ADMIT') == '3'
+                and '--max-num-seqs' in command
+                and command[command.index('--max-num-seqs') + 1] == '4'):
+            overrides['CDB_AV_INITIAL_ADMIT'] = '4'
+        result[name] = dict(profile, command=command+options,
+                            domain_refill_environment=overrides)
+    return result
 
 
 def build(source, frozen, output, artifacts, expected_commit):
