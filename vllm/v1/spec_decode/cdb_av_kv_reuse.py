@@ -57,15 +57,9 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
-    common = 0
-    for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
-        if cached_token != current_token:
-            break
-        common += 1
-
-    # The final candidate and Target bonus token are not cached Draft inputs.
-    bound = len(old_prefix) + accepted
-    return min(common, bound), None, None
+    # The checks above establish equality through old_prefix plus the
+    # accepted drafts, limited by the inputs Draft actually forwarded.
+    return min(len(cached_inputs), len(old_prefix) + accepted), None, None
 
 
 def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
