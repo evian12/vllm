@@ -3,6 +3,7 @@
 
 import os
 import tempfile
+from types import SimpleNamespace
 
 import huggingface_hub.constants
 import pytest
@@ -11,7 +12,23 @@ from huggingface_hub.utils import LocalEntryNotFoundError
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     enable_hf_transfer,
+    get_quant_config,
 )
+
+
+def test_get_quant_config_with_callable_hf_override(tmp_path):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    model = SimpleNamespace(
+        quantization="fp8",
+        hf_config=SimpleNamespace(),
+        hf_overrides=lambda config: config,
+        model=str(tmp_path),
+        revision=None,
+    )
+    config = get_quant_config(model, SimpleNamespace(download_dir=None))
+    assert isinstance(config, Fp8Config)
+    assert not config.is_checkpoint_fp8_serialized
 
 
 def test_hf_transfer_auto_activation():
