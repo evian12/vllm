@@ -30,12 +30,12 @@ class SharedKVPageMap:
         self.units = total_bytes // draft
         # The initial region holds null block IDs and never belongs to a lease.
         self._free = set(range(self.units_per_target, self.units))
+        self._full = set(range(1, self.units // self.units_per_target))
         self._budget = SharedKVResources(total_bytes - target, page_bytes, margin_pages)
         self._pending: dict[int, PhysicalLease] = {}
         self._live: dict[int, PhysicalLease] = {}
         self._versions = Lock()
-        self._available_revision = -1
-        self._available = (0, 0)
+        self._last_nonempty_plan = None
 
     def snapshot(self):
         return self._budget.snapshot()
@@ -48,21 +48,20 @@ class SharedKVPageMap:
                             if (row.domain, row.request_id) != key)
             if not clear:
                 pending = (*pending, request)
-            if not self._holds_reservations(self._free, state.margin_pages, pending):
+            if not self._holds_reservations(len(self._free), len(self._full), state.margin_pages, pending):
                 return False
             return self._budget.set_reservation(request, revision=revision, clear=clear)
 
-    def _target_groups(self, free):
+    def _group_is_full(self, group, free):
         ratio = self.units_per_target
-        return sorted(start // ratio for start in free if start % ratio == 0
-                      and all(unit in free for unit in range(start + 1, start + ratio)))
+        return all(unit in free for unit in range(group * ratio, (group + 1) * ratio))
 
-    def _holds_reservations(self, free, margins, reservations):
+    def _holds_reservations(self, free_count, full_count, margins, reservations):
         needed = list(margins)
         for row in reservations:
             needed[row.domain] += row.pages
-        return (len(free) >= needed[KVDomain.TARGET] * self.units_per_target + needed[KVDomain.DRAFT]
-                and len(self._target_groups(free)) >= needed[KVDomain.TARGET])
+        return (free_count >= needed[KVDomain.TARGET] * self.units_per_target + needed[KVDomain.DRAFT]
+                and full_count >= needed[KVDomain.TARGET])
 
     def _take_units(self, domain, ids):
         ratio = self.units_per_target
@@ -74,27 +73,32 @@ class SharedKVPageMap:
         projected = state.project(requests)
         if projected is None:
             return None
+        if not requests:
+            if self._holds_reservations(len(self._free), len(self._full),
+                                         projected.margin_pages, projected.reservations):
+                return PhysicalPlan(state.revision, (), ())
+            return None
         selected = [()] * len(requests)
-        free = self._free.copy()
+        free, full = self._free.copy(), self._full.copy()
         for domain in KVDomain:
             for i, request in enumerate(requests):
                 if request.domain != domain:
                     continue
-                groups = self._target_groups(free)
                 if domain == KVDomain.TARGET:
-                    ids = tuple(groups[:request.pages])
+                    ids = tuple(sorted(full)[:request.pages])
                 else:
                     # Fill fragments first so a Draft row does not strand an
                     # otherwise usable Target region unnecessarily.
-                    full = set(groups)
                     ratio = self.units_per_target
                     ordered = sorted(free, key=lambda unit: (unit // ratio in full, -unit))
                     ids = tuple(ordered[:request.pages])
                 if len(ids) != request.pages:
                     return None
-                free.difference_update(self._take_units(domain, ids))
+                units = tuple(self._take_units(domain, ids))
+                free.difference_update(units)
+                full.difference_update(unit // self.units_per_target for unit in units)
                 selected[i] = ids
-        if not self._holds_reservations(free, projected.margin_pages, projected.reservations):
+        if not self._holds_reservations(len(free), len(full), projected.margin_pages, projected.reservations):
             return None
         return PhysicalPlan(state.revision, requests, tuple(selected))
 
@@ -109,14 +113,10 @@ class SharedKVPageMap:
 
     def addresses_available(self, domain):
         state = self.snapshot()
-        if self._available_revision != state.revision:
-            units = len(self._free)
-            max_target = min(len(self._target_groups(self._free)),
-                             (units - state.margin_pages[1]) // self.units_per_target)
-            max_draft = units - state.margin_pages[0] * self.units_per_target
-            self._available = max(0, max_target), max(0, max_draft)
-            self._available_revision = state.revision
-        return self._available[domain]
+        units = len(self._free)
+        if domain == KVDomain.TARGET:
+            return max(0, min(len(self._full), (units - state.margin_pages[1]) // self.units_per_target))
+        return max(0, units - state.margin_pages[0] * self.units_per_target)
 
     def completion_order(self, claims, *, progress, plan):
         """Retain the complete, physically reachable finish order after growth."""
@@ -124,26 +124,30 @@ class SharedKVPageMap:
         if state.revision != plan.revision or state.reservations:
             return None
         pending = list(claims)
-        if not plan.requests and self.capacity_fits(
-                sum(c.max_target - c.target for c in pending),
-                sum(c.max_draft - c.draft for c in pending)):
+        staged = [(row.request_id, tuple(self._take_units(row.domain, ids)))
+                  for row, ids in zip(plan.requests, plan.block_ids, strict=True)]
+        taken = {unit for _, units in staged for unit in units}
+        taken_groups = {unit // self.units_per_target for unit in taken}
+        available_units = len(self._free) - len(taken)
+        available_groups = len(self._full) - len(self._full.intersection(taken_groups))
+        target = state.margin_pages[0] + sum(c.max_target - c.target for c in pending)
+        draft = state.margin_pages[1] + sum(c.max_draft - c.draft for c in pending)
+        if available_groups >= target and available_units >= target * self.units_per_target + draft:
             order = tuple(c.request_id for c in pending)
             return order if progress is None else (progress, *(rid for rid in order if rid != progress))
         held = {}
         for physical in self._live.values():
             row = physical.lease.allocation
             held.setdefault(row.request_id, []).extend(self._take_units(row.domain, physical.block_ids))
-        free = self._free.copy()
-        for row, ids in zip(plan.requests, plan.block_ids, strict=True):
-            units = list(self._take_units(row.domain, ids))
-            held.setdefault(row.request_id, []).extend(units)
-            free.difference_update(units)
+        free = self._free.difference(taken)
+        for request_id, units in staged:
+            held.setdefault(request_id, []).extend(units)
         if progress is not None:
             index = next(i for i, claim in enumerate(pending) if claim.request_id == progress)
             pending.insert(0, pending.pop(index))
         order = []
         while pending:
-            aligned = len(self._target_groups(free))
+            aligned = available_groups
             possible = []
             for index, claim in enumerate(pending):
                 target = claim.max_target - claim.target + state.margin_pages[0]
@@ -154,14 +158,28 @@ class SharedKVPageMap:
                 return None
             row = pending.pop(possible[0])
             order.append(row.request_id)
-            free.update(held.get(row.request_id, ()))
+            released = held.get(row.request_id, ())
+            groups = {unit // self.units_per_target for unit in released}
+            available_groups -= sum(self._group_is_full(group, free) for group in groups)
+            free.update(released)
+            available_groups += sum(self._group_is_full(group, free) for group in groups)
         return tuple(order)
+
+    def _prepare(self, requests, state):
+        if not requests:
+            return self._plan(requests, state)
+        key = state.revision, requests
+        if self._last_nonempty_plan is not None and self._last_nonempty_plan[0] == key:
+            return self._last_nonempty_plan[1]
+        plan = self._plan(requests, state)
+        self._last_nonempty_plan = key, plan
+        return plan
 
     def prepare(self, requests, *, revision):
         """Preflight typed addresses and existing reservations for the whole batch."""
         with self._versions:
             state = self.snapshot()
-            return self._plan(tuple(requests), state) if state.revision == revision else None
+            return self._prepare(tuple(requests), state) if state.revision == revision else None
 
     def prepare_target(self, rows, claims, *, row_limit, token_budget, progress=None):
         """Check Target batch work, claim progress, and aligned addresses."""
@@ -181,13 +199,15 @@ class SharedKVPageMap:
     def commit(self, plan):
         with self._versions:
             state = self.snapshot()
-            if state.revision != plan.revision or self._plan(plan.requests, state) != plan:
+            if state.revision != plan.revision or self._prepare(plan.requests, state) != plan:
                 return None
             leases = self._budget.allocate(plan.requests, revision=plan.revision)
             assert leases is not None
             physical = tuple(PhysicalLease(lease, ids) for lease, ids in zip(leases, plan.block_ids))
             for item in physical:
-                self._free.difference_update(self._take_units(item.lease.allocation.domain, item.block_ids))
+                units = tuple(self._take_units(item.lease.allocation.domain, item.block_ids))
+                self._free.difference_update(units)
+                self._full.difference_update(unit // self.units_per_target for unit in units)
                 self._live[item.lease.lease_id] = item
             return physical
 
@@ -204,6 +224,9 @@ class SharedKVPageMap:
             if self._pending.get(lease_id) is not lease or tuple(worker_block_ids) != lease.block_ids:
                 raise ValueError("Worker did not confirm the physical KV lease")
             self._budget.confirm_release(lease.lease)
-            self._free.update(self._take_units(lease.lease.allocation.domain, lease.block_ids))
+            units = tuple(self._take_units(lease.lease.allocation.domain, lease.block_ids))
+            self._free.update(units)
+            touched = {unit // self.units_per_target for unit in units}
+            self._full.update(group for group in touched if self._group_is_full(group, self._free))
             del self._pending[lease_id]
             del self._live[lease_id]
