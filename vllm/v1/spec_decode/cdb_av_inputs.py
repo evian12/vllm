@@ -90,13 +90,13 @@ def encode_input_plan(plan, destination, *, clear=True):
         struct.pack_into(f"={len(f.values)}{f.code}",view,f.offset,*f.values)
 
 
-def validate_staging_scope(cfg):
+def validate_staging_scope(cfg, *, context_limit=1024):
     pc = cfg.parallel_config
     if (not cfg.model_config.enforce_eager
             or cfg.model_config.dtype != torch.bfloat16
             or cfg.scheduler_config.async_scheduling
             or cfg.scheduler_config.max_num_seqs != 4
-            or not 1 <= cfg.model_config.max_model_len <= 1024
+            or not 1 <= cfg.model_config.max_model_len <= context_limit
             or cfg.lora_config is not None
             or getattr(cfg.model_config, "enable_sleep_mode", False)
             or any(type(x) is not int or x != 1 for x in (pc.tensor_parallel_size,
@@ -217,7 +217,17 @@ def get_input_stager(proposer):
         return None
     if any(os.getenv(k,"0") != "1" for k in ("CDB_AV_REFILL","CDB_AV_PERSISTENT")):
         raise ValueError("Pinned input experiment requires persistent refill")
-    validate_staging_scope(proposer.vllm_config)
+    cfg = proposer.vllm_config
+    long_context = cfg.model_config.max_model_len > 1024
+    context_limit = 1024
+    if long_context:
+        if (type(proposer.model).__name__ != "LlamaForCausalLM"
+                or cfg.model_config.quantization is not None
+                or os.getenv("CDB_AV_DYNAMIC_KV") == "1"
+                or os.getenv("CDB_AV_PAGE_MAJOR_KV") == "1"):
+            raise ValueError("Long pinned Draft staging requires unquantized Llama and independent KV")
+        context_limit = 4096
+    validate_staging_scope(cfg, context_limit=context_limit)
     current = getattr(proposer,"_cdb_input_stager",None)
     if current is None:
         current = PinnedDraftInputStager(proposer.device,

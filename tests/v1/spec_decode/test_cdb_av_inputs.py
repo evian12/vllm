@@ -249,3 +249,50 @@ def test_long_ragged_block_table_bytes_and_snapshot(qlens):
                                count=256, offset=field2.offset).view(4, 64)
     assert torch.equal(actual2, expected(args)['block_table_tensor'])
     assert actual[0, 0] == 1 and actual2[0, 0] == 123456
+
+
+@pytest.mark.parametrize("context", [1025, 2048, 4096])
+def test_pinned_llama_stager_accepts_independent_long_context(context, monkeypatch):
+    for key in ("CDB_AV_PINNED_INPUTS", "CDB_AV_PERSISTENT", "CDB_AV_REFILL"):
+        monkeypatch.setenv(key, "1")
+    cfg = config()
+    cfg.model_config.max_model_len = context
+    cfg.model_config.quantization = None
+    model = type("LlamaForCausalLM", (), {})()
+    proposer = NS(model=model, vllm_config=cfg, device="cuda:0", max_model_len=context)
+
+    class StubStager:
+        def __init__(self, device, *, max_tokens, max_context):
+            self.max_context = max_context
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_inputs.PinnedDraftInputStager", StubStager)
+    stager = get_input_stager(proposer)
+    assert stager.max_context == context and get_input_stager(proposer) is stager
+    monkeypatch.setenv("CDB_AV_DYNAMIC_KV", "1")
+    with pytest.raises(ValueError, match="independent KV"):
+        get_input_stager(proposer)
+    monkeypatch.delenv("CDB_AV_DYNAMIC_KV")
+    cfg.model_config.max_model_len = 4097
+    with pytest.raises(ValueError, match="Pinned input experiment"):
+        get_input_stager(proposer)
+
+
+def test_pinned_long_block_table_and_slot_bytes():
+    args = case([1, 2, 4, 8])
+    args["seqs"] = [1025, 2048, 3073, 4096]
+    args["blocks"] = [list(range(i * 256 + 1, i * 256 + (s + 15) // 16 + 1))
+                      for i, s in enumerate(args["seqs"])]
+    args["positions"] = [pos for seq, q in zip(args["seqs"], args["qlens"], strict=True)
+                         for pos in range(seq - q, seq)]
+    args["slots"] = [blocks[pos // 16] * 16 + pos % 16
+                     for blocks, seq, q in zip(args["blocks"], args["seqs"], args["qlens"], strict=True)
+                     for pos in range(seq - q, seq)]
+    plan = make_input_plan(**args, max_context=4096)
+    assert plan.width == 256
+    data = bytearray(plan.nbytes)
+    encode_input_plan(plan, data)
+    reference = expected(args)
+    for field in plan.fields:
+        actual = torch.frombuffer(data, dtype=field.dtype, count=len(field.values),
+                                  offset=field.offset).view(field.shape)
+        assert torch.equal(actual, reference[field.name])
