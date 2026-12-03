@@ -21,6 +21,8 @@ def snapshot(m):
         'progress', 'next_token', 'next_position', 'blocks', 'tokens', 'origin_window')}
     if 'prefill_cursor' in m:
         state['prefill_cursor'] = m['prefill_cursor']
+    if 'kv_generations' in m:
+        state['kv_generations'] = m['kv_generations']
     return state
 
 
@@ -366,6 +368,12 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_open':
         return session.open_window(payload, runner.requests)
     if operation == 'p2_prepare':
+        if (shared := getattr(runner, "_cdb_live_kv", None)) is not None:
+            from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+            for plan in payload["plans"]:
+                shared.translate(KVDomain.DRAFT, plan["blocks"], plan["req_id"],
+                                 generations=plan.get("kv_generations"))
         if (page_major := getattr(runner, "_cdb_page_major_layout", None)) is not None:
             for plan in payload["plans"]:
                 page_major.validate_blocks(plan["blocks"])
@@ -565,7 +573,7 @@ class PersistentDraftQueue:
         audit = (hasattr(self, "cached_leases")
                  and os.getenv("CDB_AV_REUSE_VALIDATE", "0") == "1")
         required = extra + (nblocks if audit else 0)
-        if pool.get_num_free_blocks() < required + self.s.max_num_running_reqs * 2:
+        if pool.get_num_free_blocks() < required + self.draft_unallocated_margin():
             return 'kv_resource'
         return None
 
@@ -737,6 +745,11 @@ class PersistentDraftQueue:
     def draft_pool(self):
         domain = self.__dict__.get('_model_domain_pool')
         return domain if domain is not None else self.s.kv_cache_manager.block_pool
+
+    def draft_unallocated_margin(self):
+        if getattr(self, "_cdb_live_kv", None) is not None:
+            return 0
+        return 2 * self.s.max_num_running_reqs
 
     def rpc(self, operation, payload=None):
         return self.engine.model_executor.collective_rpc('cdb_refill_rpc',
@@ -1236,7 +1249,7 @@ class PersistentDraftQueue:
             nblocks = (req.num_tokens+cap+self.block_size-1)//self.block_size
             # Preserve room for Target progress. Allocation failure falls back to
             # native Target-only generation, never a fabricated Draft context.
-            if pool.get_num_free_blocks() < nblocks + self.s.max_num_running_reqs*2:
+            if pool.get_num_free_blocks() < nblocks + self.draft_unallocated_margin():
                 continue
             if ctx is None:
                 ctx = RefillQueue.context(req)

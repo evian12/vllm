@@ -51,3 +51,21 @@ def test_typed_views_can_reuse_one_released_physical_address():
     target[:, 1].fill_(42)
     assert torch.all(draft[:, 2:4] == 42)
     assert torch.all(draft[:, 0:2] == 0)
+
+
+def test_typed_available_matches_allocator_with_margins_claims_and_pending_release():
+    arena = SharedKVPageMap(total_bytes=32, page_bytes=(4, 1), margin_pages=(1, 2))
+    draft = KVPageRequest(KVDomain.DRAFT, "draft", 3)
+    lease, = arena.commit(arena.prepare([draft], revision=0))
+    revision = arena.snapshot().revision
+    target_reserve = KVPageRequest(KVDomain.TARGET, "carry", 1)
+    assert arena.set_reservation(target_reserve, revision=revision)
+    before = [arena.addresses_available(side) for side in KVDomain]
+    assert before == [3, 15]
+    for side, count in zip(KVDomain, before, strict=True):
+        assert arena.prepare([KVPageRequest(side, "new", count)], revision=arena.snapshot().revision)
+        assert arena.prepare([KVPageRequest(side, "new", count + 1)], revision=arena.snapshot().revision) is None
+    arena.defer_release(lease)
+    assert [arena.addresses_available(side) for side in KVDomain] == before
+    arena.confirm_release(lease, worker_block_ids=lease.block_ids)
+    assert [arena.addresses_available(side) for side in KVDomain] == [4, 18]

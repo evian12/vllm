@@ -21,7 +21,7 @@ def test_shared_worker_maps_independent_logical_ids_and_rejects_stale_publicatio
     with pytest.raises(RuntimeError, match="Stale"):
         worker.apply(dict(sequence=1, add=[], release=[]))
     with pytest.raises(RuntimeError, match="did not receive"):
-        worker.translate(KVDomain.DRAFT, [1], "b")
+        worker.translate(KVDomain.DRAFT, [1], "b", generations=[8])
 
 
 def test_domain_release_does_not_credit_pages_until_worker_ack():
@@ -52,3 +52,18 @@ def test_finish_proof_releases_known_addresses_and_preserves_the_pin():
     claims = [KVClaim("b", 0, 0, 3, 0), KVClaim("a", 2, 0, 2, 0)]
     assert arena.completion_order(claims, progress=None, plan=plan) == ("a", "b")
     assert arena.completion_order(claims, progress="b", plan=plan) is None
+
+
+def test_draft_translation_rejects_absent_owner_foreign_owner_and_stale_generation():
+    worker = LiveKVWorker("cpu", 24, (4, 1), 4)
+    lease = dict(domain=1, owner="a", logical=(4,), physical=(9,), lease=7)
+    worker.apply(dict(sequence=1, add=[lease], release=[]))
+    with pytest.raises(RuntimeError, match="owner and generations"):
+        worker.translate(KVDomain.DRAFT, [4])
+    with pytest.raises(RuntimeError, match="did not receive"):
+        worker.translate(KVDomain.DRAFT, [4], "b", generations=[7])
+    with pytest.raises(RuntimeError, match="did not receive"):
+        worker.translate(KVDomain.DRAFT, [4], "a", generations=[6])
+    with pytest.raises(RuntimeError, match="did not receive"):
+        worker.translate(KVDomain.DRAFT, [4], "a", generations=[None])
+    assert worker.translate(KVDomain.DRAFT, [4], "a", generations=[7]) == [9]

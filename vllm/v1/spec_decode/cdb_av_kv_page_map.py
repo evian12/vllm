@@ -105,16 +105,20 @@ class SharedKVPageMap:
         if state.reservations:
             return False
         return (len(self._free) >= target * self.units_per_target + draft
-                and self.addresses_available(KVDomain.TARGET) >= target)
+                and self.addresses_available(KVDomain.TARGET) >= target - state.margin_pages[0])
 
     def addresses_available(self, domain):
+        """Unreserved, immediately allocatable pages for one typed domain."""
         state = self.snapshot()
         if self._available_revision != state.revision:
-            units = len(self._free)
-            max_target = min(len(self._target_groups(self._free)),
-                             (units - state.margin_pages[1]) // self.units_per_target)
-            max_draft = units - state.margin_pages[0] * self.units_per_target
-            self._available = max(0, max_target), max(0, max_draft)
+            protected = list(state.margin_pages)
+            for row in state.reservations:
+                protected[row.domain] += row.pages
+            target, draft = protected
+            ratio = self.units_per_target
+            units = len(self._free) - target * ratio - draft
+            aligned = len(self._target_groups(self._free)) - target
+            self._available = max(0, min(aligned, units // ratio)), max(0, units)
             self._available_revision = state.revision
         return self._available[domain]
 

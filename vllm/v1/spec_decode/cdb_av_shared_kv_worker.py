@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind typed FA2 views and apply resource-manager mapping transactions."""
+from itertools import repeat
 import os
 
 import torch
@@ -71,12 +72,16 @@ class LiveKVWorker:
         self.sequence = payload["sequence"]
         return {"sequence": self.sequence, "released": released}
 
-    def translate(self, domain, ids, owner=None):
+    def translate(self, domain, ids, owner=None, *, generations=None):
+        if domain == KVDomain.DRAFT and (owner is None or generations is None):
+            raise RuntimeError("Shared Draft KV translation needs an owner and generations")
         table = self.logical[domain]
         result = []
-        for block in ids:
+        for block, generation in zip(ids, repeat(None) if generations is None else generations,
+                                     strict=generations is not None):
             entry = table.get(block)
-            if entry is None or (block and owner is not None and entry[0] != owner):
+            if (entry is None or (block and owner is not None and entry[0] != owner)
+                    or (generations is not None and entry[2] != generation)):
                 raise RuntimeError(f"Worker did not receive shared KV mapping: {domain.name} {owner} {block}")
             result.append(entry[1])
         return result

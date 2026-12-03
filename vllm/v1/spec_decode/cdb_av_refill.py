@@ -204,19 +204,34 @@ class RefillSession:
         self.contexts = contexts
         emit('window_begin', window=window, H=horizon, contexts=contexts)
 
+    def _draft_kv_addresses(self, blocks, qlens, slots, request_ids):
+        shared = getattr(self.p, "_cdb_live_kv", None)
+        if shared is None:
+            return blocks, slots
+        from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
+
+        rows, physical_slots, offset = [], [], 0
+        for rid, logical, qlen in zip(request_ids, blocks, qlens, strict=True):
+            member = self.members[rid]
+            physical = shared.translate(KVDomain.DRAFT, logical, rid,
+                                        generations=member.get("kv_generations"))
+            mapping = dict(zip(logical, physical, strict=True))
+            for slot in slots[offset:offset + qlen]:
+                if slot >= 0:
+                    block, position = divmod(slot, self.block_size)
+                    slot = mapping[block] * self.block_size + position
+                physical_slots.append(slot)
+            rows.append(physical)
+            offset += qlen
+        if offset != len(slots):
+            raise RuntimeError("Shared Draft KV slot counts do not match the batch")
+        return rows, physical_slots
+
     def _metadata(self, blocks, seqs, qlens, slots):
         profiler = getattr(self, '_draft_stage_profiler', None)
         tick = (time.perf_counter() if profiler is not None
                 and profiler.has_capacity else None)
         dev = self.p.device
-        if (shared := getattr(self.p, "_cdb_live_kv", None)) is not None:
-            from vllm.v1.spec_decode.cdb_av_shared_kv import KVDomain
-
-            logical = {block for row in blocks for block in row}
-            mapping = dict(zip(logical, shared.translate(KVDomain.DRAFT, logical), strict=True))
-            blocks = [[mapping[block] for block in row] for row in blocks]
-            slots = [mapping[slot // self.block_size] * self.block_size + slot % self.block_size
-                     if slot >= 0 else slot for slot in slots]
         if os.getenv('CDB_AV_PACKED_METADATA', '0') == '1':
             from vllm.v1.spec_decode.cdb_av_metadata import packed_metadata_tensors
             fields = packed_metadata_tensors(blocks, seqs, qlens, slots, dev)
@@ -833,6 +848,7 @@ class RefillSession:
 
             ids_cpu = [token for part in ids_parts for token in part]
             positions_cpu = [pos for part in pos_parts for pos in part]
+            block_rows, slots = self._draft_kv_addresses(block_rows, qlens, slots, worked)
             stager = getattr(self, '_input_stager', None)
             if stager is None:
                 ids = torch.tensor(ids_cpu, dtype=torch.int32, device=self.p.device)

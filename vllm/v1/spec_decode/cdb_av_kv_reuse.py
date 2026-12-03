@@ -623,6 +623,8 @@ class ReuseDraftSession(PersistentDraftSession):
                 ready=False, ready_at=None, origin_window=self.window,
                 prefix=prefix, kv_inputs=list(prefix[:start]),
                 stale_kv_end=old_valid)
+            if "kv_generations" in plan:
+                member["kv_generations"] = tuple(plan["kv_generations"])
             if getattr(self, 'horizon', 0) is None:
                 # An online Target boundary can precede this row's first Forward.
                 member['prefill_cursor'] = start
@@ -664,7 +666,8 @@ class ReuseDraftSession(PersistentDraftSession):
         positions = list(range(start, stop))
         slots = [blocks[pos // self.block_size] * self.block_size + pos % self.block_size
                  for pos in positions]
-        metadata = self._metadata([blocks], [stop], [stop - start], slots)
+        block_rows, slots = self._draft_kv_addresses([blocks], [stop - start], slots, [rid])
+        metadata = self._metadata(block_rows, [stop], [stop - start], slots)
         self._forward(torch.tensor(prefix[start:stop], dtype=torch.int32, device=self.p.device),
                       torch.tensor(positions, dtype=torch.int64, device=self.p.device),
                       metadata, None, [rid], 'chunked_draft_prefill')
@@ -1499,7 +1502,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             n=(req.num_tokens+cap+self.block_size-1)//self.block_size
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
-            if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
+            if pool.get_num_free_blocks() < extra + (n if audit else 0) + self.draft_unallocated_margin():
                 self.discard_cached([rid] if cached else [],'capacity_fallback');continue
 
             if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
@@ -1532,6 +1535,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     blocks=[b.block_id for b in blocks],
                     audit_blocks=[b.block_id for b in audit_blocks],
                     reuse=bool(cached),commit=commit,**ctx)
+                if getattr(self, "_cdb_live_kv", None) is not None:
+                    plan["kv_generations"] = [pool.owned[b.block_id][0].lease.lease_id for b in blocks]
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise
