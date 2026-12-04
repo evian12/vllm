@@ -40,6 +40,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_adaptive_target',
     'p2_adaptive_draft',
     'p2_adaptive_after_target',
+    'p2_draft_choice',
     'target_ready_select',
     'p2_defer_prefill_budget',
     'p2_window_begin',
