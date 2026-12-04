@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-copy Draft metadata; fresh storage, no asynchronous host reuse."""
+from struct import pack
+
 import torch
 
 
@@ -45,4 +47,57 @@ def packed_metadata_tensors(blocks, seqs, qlens, slots, device):
         seq_lens=device32[seq_start:seq_start + nr],
         block_table_tensor=device32[table_start:table_start + nr * width].view(nr, width),
         slot_mapping=device64[prefix64:],
+    )
+
+
+def packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last_indices, device):
+    """Upload the exact mixed Draft inputs and FA2 metadata in one transfer."""
+    nr, n = len(blocks), len(ids)
+    if not nr or not n or len(seqs) != nr or len(qlens) != nr or any(not row for row in blocks):
+        raise ValueError("Packed Draft step has invalid rows")
+    starts = [0]
+    for length in qlens:
+        if length <= 0:
+            raise ValueError("Packed Draft step requires positive query lengths")
+        starts.append(starts[-1] + length)
+    if (starts[-1] != n or len(positions) != n or len(slots) != n
+            or list(last_indices) != [end - 1 for end in starts[1:]]):
+        raise ValueError("Packed Draft step token lengths or indices differ")
+
+    width = max(map(len, blocks))
+    ints = list(ids)
+    ints.extend([0] * (-len(ints) % 4))
+    query_offset = len(ints)
+    ints.extend(starts)
+    ints.extend([0] * (-len(ints) % 4))
+    seq_offset = len(ints)
+    ints.extend(seqs)
+    ints.extend([0] * (-len(ints) % 4))
+    table_offset = len(ints)
+    for row in blocks:
+        ints.extend(row)
+        ints.extend([0] * (width - len(row)))
+    ints.extend([0] * (-len(ints) % 4))
+    longs = list(positions)
+    longs.extend([0] * (-n % 2))
+    slot_offset = len(longs)
+    longs.extend(slots)
+    longs.extend([0] * (-n % 2))
+    last_offset = len(longs)
+    longs.extend(last_indices)
+    payload = bytearray(pack(f"={len(ints)}i", *ints))
+    payload.extend(pack(f"={len(longs)}q", *longs))
+    host = torch.frombuffer(payload, dtype=torch.int64)
+    # The blocking copy protects fresh CPU storage without a DMA reuse fence.
+    gpu = host.to(device, copy=True)
+    int_words = len(ints) // 2
+    fields32 = gpu[:int_words].view(torch.int32)
+    fields64 = gpu[int_words:]
+    return dict(
+        ids=fields32[:n], positions=fields64[:n],
+        query_start_loc=fields32[query_offset:query_offset + nr + 1],
+        query_start_loc_cpu=host[:int_words].view(torch.int32)[query_offset:query_offset + nr + 1],
+        seq_lens=fields32[seq_offset:seq_offset + nr],
+        block_table_tensor=fields32[table_offset:table_offset + nr * width].view(nr, width),
+        slot_mapping=fields64[slot_offset:slot_offset + n], last_indices=fields64[last_offset:],
     )
