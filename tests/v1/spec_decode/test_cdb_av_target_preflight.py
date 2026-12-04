@@ -142,3 +142,15 @@ def test_target_projection_offers_same_verify_slot_for_waiting_prefill():
 
     queue.target_allocation_fits_kv = lambda *args, **kwargs: False
     assert preview_target(queue, status, match_selection=True) == preview_target(queue, status)
+
+    queue.target_allocation_fits_kv = lambda *args, **kwargs: True
+    queue.ready = {"a": {"tokens": [8]}}
+    queue.leases.update(dict.fromkeys("bcd"))
+    for req in rows[1:]:
+        req.spec_token_ids = []
+    status = {"ready_req_ids": list("bcd"), "progress": dict.fromkeys("bcd", 1),
+              "ready_in_publication_order": tuple("dbc")}
+    assert preview_target(queue, status, match_selection=True, use_completion_order=True) == (
+        ("verify", "a", 2), ("verify", "d", 2), ("verify", "b", 2),
+        ("new_prefill", "fresh", 80),
+    )

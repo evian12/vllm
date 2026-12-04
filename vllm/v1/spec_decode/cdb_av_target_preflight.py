@@ -35,7 +35,7 @@ class TargetBatchPreview:
         self.rows.append((kind, request_id, tokens))
 
 
-def preview_target(queue, status, *, match_selection=False):
+def preview_target(queue, status, *, match_selection=False, use_completion_order=False):
     """Return projected rows, or None when this Scheduler profile is outside the model."""
     s = queue.s
     if (
@@ -61,6 +61,8 @@ def preview_target(queue, status, *, match_selection=False):
     ):
         return None
     worker_ready = status["ready_req_ids"]
+    if use_completion_order:
+        worker_ready = status.get("ready_in_publication_order", worker_ready)
     if set(worker_ready) & queue.ready.keys():
         return None
 
