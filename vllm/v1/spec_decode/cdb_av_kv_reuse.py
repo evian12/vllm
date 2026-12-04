@@ -904,11 +904,75 @@ class ReuseDraftQueue(PersistentDraftQueue):
             running_ids, ready_ids, occupied, capacity,
             costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
             token_budget=token_budget, progress=progress)
+        if getattr(self, '_ready_progress_handoff_enabled', False):
+            handoff = self._blocked_ready_progress_handoff(selected, occupied, token_budget)
+            if handoff:
+                return handoff
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
         return selected
+
+    def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            ReadyVerifyGrowth, blocked_ready_progress_handoff,
+        )
+
+        progress = self._kv_progress_request_id
+        if not selected or progress is None or progress in self.ready or token_budget is None:
+            return ()
+        scheduler = self.s
+        running = {request.request_id: request for request in scheduler.running}
+        if (progress not in running or getattr(self, '_ready_progress_handoff', None) in running
+                or scheduler.use_pp or scheduler.need_mamba_block_aligned_split):
+            return ()
+        claims = self._safe_kv_claims()
+        by_id = {claim.request_id: claim for claim in claims}
+        offers = []
+        for rid in selected:
+            request = running[rid]
+            expected = self.ready[rid]['tokens']
+            if (request.status != RequestStatus.RUNNING or request.is_finished()
+                    or request.has_encoder_inputs or request.num_output_placeholders
+                    or request.num_computed_tokens != request.num_tokens - 1
+                    or request.spec_token_ids != list(expected)):
+                return ()
+            tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
+            if tokens != len(expected) + 1:
+                return ()
+            length = min(request.num_computed_tokens + tokens + scheduler.num_lookahead_tokens,
+                         scheduler.max_model_len)
+            pages = (length + self.block_size - 1) // self.block_size
+            offers.append(ReadyVerifyGrowth(rid, tokens, max(0, pages - by_id[rid].target),
+                                            request.max_tokens - request.num_output_tokens))
+        free = (scheduler.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks())
+        pinned = running[progress]
+        handoff = blocked_ready_progress_handoff(
+            free, claims, offers, margin=2 * scheduler.max_num_running_reqs, progress=progress,
+            remaining_output_tokens=pinned.max_tokens - pinned.num_output_tokens,
+            token_budget=token_budget)
+        if not handoff:
+            return ()
+
+        for request in scheduler.running:
+            rid = request.request_id
+            if rid in occupied or rid in self.ready or request.is_finished():
+                continue
+            tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
+            if (request.has_encoder_inputs or request.num_output_placeholders
+                    or tokens > 0 and self.target_allocation_fits_kv(request, tokens)):
+                return ()
+
+        winner = handoff[0]
+        # No placement or ownership changes before the Scheduler's allocation.
+        # Retain this completion witness until it leaves the resident set.
+        self._kv_progress_request_id = self._ready_progress_handoff = winner
+        scheduler.running.sort(key=lambda request: request.request_id != winner)
+        emit('p2_ready_progress_handoff', window=self.window, previous=progress,
+             winner=winner, selected=handoff)
+        return handoff
 
     def online_prefill_fits(self, verify, occupied, token_budget):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
@@ -1200,6 +1264,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
+        self._ready_progress_handoff_enabled = (
+            self.online_phase_enabled and not self._reclaim_ready_rows
+            and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
