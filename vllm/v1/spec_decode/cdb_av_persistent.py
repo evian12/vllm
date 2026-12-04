@@ -415,6 +415,12 @@ class PersistentDraftQueue:
             self._online_last_target = -float("inf")
             self._online_target_verify_rows = 0
             self._online_ready_since = {}
+        self._adaptive_phase = None
+        adaptive_mode = os.getenv("CDB_EXPERIMENT_ADAPTIVE_PHASE")
+        if self.online_phase_enabled and adaptive_mode in ("shadow", "live"):
+            from vllm.v1.spec_decode.cdb_av_adaptive_phase import AdaptivePhase
+
+            self._adaptive_phase = AdaptivePhase(adaptive_mode)
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -1009,6 +1015,9 @@ class PersistentDraftQueue:
                 emit('p2_ready_invalidated', window=self.window, req_id=rid)
 
     def before_target(self, output):
+        adaptive = getattr(self, "_adaptive_phase", None)
+        if adaptive is not None:
+            adaptive.start_target(output, self.s.requests)
         self.reconcile()
 
         scheduled_ready = set(output.scheduled_spec_decode_tokens)
@@ -1136,6 +1145,9 @@ class PersistentDraftQueue:
                     window=None if record is None else record["window"],
                 )
             return
+        adaptive = getattr(self, "_adaptive_phase", None)
+        if adaptive is not None:
+            adaptive.observe_commit(len(drafts), len(generated), record["ready_at"])
         emit('p2_verified', target_epoch=self.target_epoch, req_id=req.request_id,
              window=record['window'], drafts=drafts, generated=generated,
              accepted=accepted, fingerprint=record['fingerprint'],
@@ -1323,6 +1335,14 @@ class PersistentDraftQueue:
             ready_wait=now - min(ready_times, default=now),
             ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
         )
+        adaptive = getattr(self, "_adaptive_phase", None)
+        if adaptive is not None and draft_rows:
+            choice = adaptive.choose(self, status, admitted)
+            if choice is not None:
+                emit("p2_adaptive_target" if choice else "p2_adaptive_draft",
+                     window=self.window, step=self._p3_steps, previous_reason=reason)
+                if adaptive.mode == "live":
+                    reason = "adaptive_target" if choice else None
         if reason in ("ready_batch", "ready_wait") and draft_rows:
             mode = os.getenv("CDB_EXPERIMENT_TARGET_PREFLIGHT")
             if mode in ("shadow", "gate"):
@@ -1340,6 +1360,19 @@ class PersistentDraftQueue:
         return reason
 
     def online_continue_target(self):
+        adaptive = getattr(self, "_adaptive_phase", None)
+        if adaptive is not None and self.ready and self.carry:
+            status = {
+                "active_req_ids": tuple(self.carry),
+                "ready_req_ids": (),
+                "progress": {rid: row["progress"] for rid, row in self.carry.items()},
+                "prefill_pending": any("prefill_cursor" in row for row in self.carry.values()),
+            }
+            choice = adaptive.choose(self, status, ())
+            if choice is not None:
+                emit("p2_adaptive_after_target", target=choice, window=self.window)
+                if adaptive.mode == "live":
+                    return choice
         if not self._online_target_verify_rows or not self.ready:
             return False
         if (len(self.ready) < self.s.max_num_running_reqs
@@ -1482,6 +1515,8 @@ class PersistentDraftQueue:
         if self.horizon is not None and self._p3_steps >= self.horizon:
             return False
 
+        adaptive = getattr(self, "_adaptive_phase", None)
+        started = time.monotonic_ns() if adaptive is not None else None
         # Reconcile external aborts/preemptions before checking the Worker
         # membership partition and advancing the next global Draft step.
         self.reconcile()
@@ -1584,6 +1619,8 @@ class PersistentDraftQueue:
                     self._cdb_admit_limit = None
                     self._cdb_admit_token_limit = None
 
+        if adaptive is not None:
+            adaptive.observe_draft(status, admitted, time.monotonic_ns() - started)
         if getattr(self, "online_phase_enabled", False):
             self._online_end_reason = self.online_target_reason(status, admitted)
         self._p3_done = False
@@ -1727,6 +1764,9 @@ class PersistentDraftQueue:
         """
         try:
             online = getattr(self, "online_phase_enabled", False)
+            adaptive = getattr(self, "_adaptive_phase", None)
+            if adaptive is not None and model_executed:
+                adaptive.finish_target()
             if not getattr(self, "_p3_window_open", False):
                 if online:
                     self.reconcile()
