@@ -12,7 +12,8 @@ from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 @pytest.mark.parametrize(
     ("case", "plans_mix"),
     [("safe_aged", True), ("recent", False), ("no_demand", False),
-     ("kv_denied", False), ("too_large", False), ("disabled", False)],
+     ("kv_denied", False), ("too_large", False), ("disabled", False),
+     ("next_draft_full", False), ("possible_finish", True)],
 )
 def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, case, plans_mix):
     monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.0)
@@ -45,6 +46,14 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     queue._safe_kv_order = lambda: {r.request_id: i for i, r in enumerate(rows[::-1])}
     queue.target_refill_demand_allows = lambda: case != "no_demand"
     queue.leases, queue.inflight, queue.draft_wait = {}, {}, {}
+    queue.carry = {"carry": {}} if case in ("next_draft_full", "possible_finish") else {}
+    queue.max_k = 8
+    if queue.carry:
+        monkeypatch.setenv("CDB_EXPERIMENT_NEXT_DRAFT_DEMAND", "1")
+        for request in rows:
+            request.sampling_params.ignore_eos = True
+        if case == "possible_finish":
+            rows[-1].sampling_params.ignore_eos = False
     queue.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 1.0} for r in rows}
     checked = []
 
@@ -66,7 +75,7 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
         assert checked == [(16, 0, 0, True), (16, 0, 0, False)]
         assert rows[-2].request_id in queue.ready
         assert rows[-2].request_id not in batch.scheduled_spec_decode_tokens
-    elif case == "kv_denied":
+    elif case in ("kv_denied", "next_draft_full"):
         assert checked == [(16, 0, 0, True)]
     else:
         assert not checked

@@ -907,8 +907,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
-            return selected[:-1]
+            retained = selected[:-1]
+            if (os.getenv('CDB_EXPERIMENT_NEXT_DRAFT_DEMAND') == '1'
+                    and not self.optional_prefill_supplies_draft(retained)):
+                emit('p2_online_prefill_supply_already_full', window=self.window)
+                return selected
+            return retained
         return selected
+
+    def optional_prefill_supplies_draft(self, verify):
+        """Account for confirmed work that is already headed to the next Draft."""
+        available = len(self.carry) + len(self.draft_wait)
+        for rid in verify:
+            request = self.s.requests[rid]
+            sampling = request.sampling_params
+            max_delivered = len(self.ready[rid]['tokens']) + 1
+            # Only count known survivors. Any possible stop or model-length
+            # fallback leaves the normal optional Prefill decision in place.
+            if (sampling is not None and sampling.ignore_eos
+                    and not sampling.stop and not sampling.stop_token_ids
+                    and request.max_tokens - request.num_output_tokens > max_delivered
+                    and request.num_tokens + max_delivered + self.max_k < self.s.max_model_len):
+                available += 1
+        return available < self.s.max_num_running_reqs
 
     def online_prefill_fits(self, verify, occupied, token_budget):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
