@@ -147,6 +147,17 @@ def _log_draft_graph_runtime_once(
     )))
 
 
+def _pack_greedy_confidence(logits):
+    """Return the original HF-policy token and FP32 confidence in one D2H payload."""
+    logits_fp32 = logits.float()
+    max_logits, tokens = logits_fp32.max(dim=-1)
+    log_normalizer = torch.logsumexp(logits_fp32, dim=-1)
+    confidence = (max_logits - log_normalizer).exp()
+    return torch.stack(
+        (tokens.to(torch.float64), confidence.to(torch.float64)), dim=1,
+    )
+
+
 class RefillSession:
     def __init__(self, proposer, kwargs):
         self.p = proposer
@@ -345,7 +356,12 @@ class RefillSession:
         p = self.p
         if cache is None:
             cache = self._decode_graph_cache()
+        full_graph = (os.getenv('CDB_EXPERIMENT_DRAFT_FULL_GRAPH', '0') == '1'
+                      and getattr(self, 'policy', None) == 'hf_confidence')
         entry = cache.get(key)
+        if entry is not None and entry.get('full_graph', False) != full_graph:
+            del cache[key]
+            entry = None
         if entry is None:
             bucket = key[1]
             dynamic_layout = len(key) == 4
@@ -379,8 +395,7 @@ class RefillSession:
             per_layer = {name: metadata for name in p.attn_layer_names}
             entry = dict(cad=static_cad, per_layer=per_layer,
                          capture_qlens=qlens,
-                         last_indices=(None if dynamic_layout
-                                       else static_last_indices))
+                         last_indices=static_last_indices, full_graph=full_graph)
         else:
             static_cad = entry['cad']
 
@@ -392,6 +407,8 @@ class RefillSession:
             # fixes request/token counts and the query upper bound; layouts move.
             static_cad.query_start_loc.copy_(cad.query_start_loc)
             static_cad.query_start_loc_cpu.copy_(cad.query_start_loc_cpu)
+            if full_graph:
+                entry['last_indices'].copy_(last_indices)
 
         width = cad.block_table_tensor.shape[1]
         static_cad.block_table_tensor.zero_()
@@ -416,8 +433,18 @@ class RefillSession:
                     ret = p.model(input_ids=p.input_ids[:n],
                                   positions=p._get_positions(n),
                                   inputs_embeds=None)
+                hidden = ret[0] if p.model_returns_tuple() else ret
+                if full_graph:
+                    if len(key) >= 3:
+                        hidden = hidden[entry['last_indices']]
+                    graph_logits = p.model.compute_logits(hidden)
+                    graph_packed = _pack_greedy_confidence(graph_logits)
             entry['graph'] = graph
-            entry['hidden'] = ret[0] if p.model_returns_tuple() else ret
+            if full_graph:
+                entry['logits'] = graph_logits
+                entry['packed'] = graph_packed
+            else:
+                entry['hidden'] = hidden
             cache[key] = entry
             action = 'capture'
         else:
@@ -441,16 +468,26 @@ class RefillSession:
                                        if dynamic_layout else None),
                 static_max_query_len=static_cad.max_query_len,
                 dynamic_layout=dynamic_layout)))
-        hidden = entry['hidden']
-        if profile is not None:
-            profile.start('logits')
-        if len(key) >= 3:
-            hidden = hidden[last_indices if dynamic_layout
-                            else entry['last_indices']]
-        logits = p.model.compute_logits(hidden)
-        if profile is not None:
-            profile.end('logits')
-        if os.getenv('CDB_AV_DRAFT_GRAPH_VALIDATE', '0') == '1':
+        audit_count = getattr(p, '_cdb_full_draft_graph_checks', 0)
+        audit_full = (full_graph and audit_count < 24
+                      and os.getenv('CDB_EXPERIMENT_DRAFT_FULL_GRAPH_AUDIT') == '1')
+        if full_graph:
+            logits = entry['logits']
+            self._draft_graph_packed = entry['packed']
+            if audit_full and not torch.equal(
+                    entry['packed'], _pack_greedy_confidence(logits)):
+                raise RuntimeError('Draft Graph changed token or HF confidence')
+        else:
+            hidden = entry['hidden']
+            if profile is not None:
+                profile.start('logits')
+            if len(key) >= 3:
+                hidden = hidden[last_indices if dynamic_layout
+                                else entry['last_indices']]
+            logits = p.model.compute_logits(hidden)
+            if profile is not None:
+                profile.end('logits')
+        if audit_full or os.getenv('CDB_AV_DRAFT_GRAPH_VALIDATE', '0') == '1':
             # Diagnostic only. The eager replay writes the same owned slots;
             # compare them before allowing a later Draft step to observe them.
             slot = static_cad.slot_mapping
@@ -527,10 +564,16 @@ class RefillSession:
                 dynamic_max_abs=dynamic_max_abs)))
             if not (kv_exact and token_exact and logits_close):
                 raise RuntimeError('Draft Decode Graph/eager validation mismatch')
+            if audit_full:
+                p._cdb_full_draft_graph_checks = audit_count + 1
+                logger.info('[CDB_DRAFT_FULL_GRAPH_AUDIT] %s', json.dumps(dict(
+                    number=audit_count + 1, phase=phase, key=key,
+                    hf_payload_exact=True, token_exact=token_exact, kv_exact=kv_exact)))
         return logits
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
         p = self.p
+        self._draft_graph_packed = None
         n = ids.numel()
         if n <= 0 or len(req_ids) > self.capacity:
             raise RuntimeError('Invalid refill forward dimensions')
@@ -883,20 +926,10 @@ class RefillSession:
             if need_confidence:
                 if sample is not None:
                     sample.start('confidence_gpu')
-                # The confidence of the greedy token is exp(max(logits) -
-                # logsumexp(logits)). Avoid materializing a full log_softmax
-                # tensor for every vocabulary row.
-                logits_fp32 = logits.float()
-                max_logits, tokens = logits_fp32.max(dim=-1)
-                log_normalizer = torch.logsumexp(logits_fp32, dim=-1)
-                confidence = (max_logits - log_normalizer).exp()
-                # Pack the small per-request result before D2H. A single
-                # synchronization is cheaper than separately materializing
-                # confidence.cpu().tolist() and tokens.tolist().
-                packed_gpu = torch.stack(
-                    (tokens.to(torch.float64), confidence.to(torch.float64)),
-                    dim=1,
-                )
+                # The graph may have packed the identical greedy HF result.
+                packed_gpu = getattr(self, '_draft_graph_packed', None)
+                if packed_gpu is None:
+                    packed_gpu = _pack_greedy_confidence(logits)
                 if sample is not None:
                     sample.end('confidence_gpu')
                     d2h_total_start = time.perf_counter()
