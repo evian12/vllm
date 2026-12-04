@@ -69,11 +69,13 @@ def prefer_separate_target(now_time, future_time, together_time, holding_cost):
 
 class AdaptivePhase:
     def __init__(self, mode, *, match_target_selection=False, learn_prefill_cost=False,
-                 compare_dispatch_orders=False):
+                 compare_dispatch_orders=False, use_completion_order=False):
         self.mode = mode
         self.compare_dispatch_orders = compare_dispatch_orders
-        self._preview_target = (partial(preview_target, match_selection=True)
-                                if match_target_selection else preview_target)
+        self._preview_target = (
+            partial(preview_target, match_selection=True, use_completion_order=use_completion_order)
+            if match_target_selection else preview_target
+        )
         self.ready_next = Samples()
         self.committed = Samples()
         self.draft_time = Samples()

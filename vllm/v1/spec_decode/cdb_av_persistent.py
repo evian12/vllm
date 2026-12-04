@@ -367,8 +367,14 @@ def worker_rpc(runner, operation, payload):
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
         if (extension := payload.get('draft_extension')) is not None:
-            return session.step(draft_extension=extension)
-        return session.step()
+            status = session.step(draft_extension=extension)
+        else:
+            status = session.step()
+        if os.getenv("CDB_EXPERIMENT_ORDERED_WORKER_READY") == "1":
+            status["ready_in_publication_order"] = tuple(sorted(
+                status["ready_req_ids"], key=lambda rid: session.members[rid]["ready_at"],
+            ))
+        return status
     if operation == 'p2_boundary':
         if 'online_step' in payload:
             return session.boundary(online_window=payload['online_window'],
@@ -427,6 +433,7 @@ class PersistentDraftQueue:
                 match_target_selection=os.getenv("CDB_EXPERIMENT_MATCH_TARGET_SELECTION") == "1",
                 learn_prefill_cost=os.getenv("CDB_EXPERIMENT_LEARN_PREFILL_COST") == "1",
                 compare_dispatch_orders=os.getenv("CDB_EXPERIMENT_COMPARE_TARGET_ORDERS") == "1",
+                use_completion_order=os.getenv("CDB_EXPERIMENT_ORDERED_WORKER_READY") == "1",
             )
         self._audit_target_projection = os.getenv("CDB_EXPERIMENT_AUDIT_TARGET_PROJECTION") == "1"
         self._target_projections = None
@@ -1378,9 +1385,10 @@ class PersistentDraftQueue:
             if getattr(self, "_audit_target_projection", False):
                 from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
 
+                ordered = "ready_in_publication_order" in status
                 self._target_projections = (
-                    preview_target(self, status),
-                    preview_target(self, status, match_selection=True),
+                    preview_target(self, status, match_selection=ordered),
+                    preview_target(self, status, match_selection=True, use_completion_order=ordered),
                 )
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
