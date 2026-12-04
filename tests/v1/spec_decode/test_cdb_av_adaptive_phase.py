@@ -50,3 +50,27 @@ def test_only_observed_worker_progress_trains_ready_prediction():
                          "active_req_ids": []}, (), 4_000_000)
     assert model.ready_next.mean(2) == 1
     assert model.draft_time.shape_time(1, True) == .004
+
+
+
+def test_pays_for_several_draft_steps_when_one_step_is_not_enough(monkeypatch):
+    monkeypatch.setattr(phase, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(phase, "time", lambda: 10.0)
+    now = (("verify", "ready", 3),)
+    later = (*now, ("verify", "carry", 9))
+    monkeypatch.setattr(phase, "preview_target",
+                        lambda queue, status: later if len(status["ready_req_ids"]) == 2 else now)
+    s = SimpleNamespace(max_num_running_reqs=4, requests={"ready": object(), "carry": object()})
+    q = SimpleNamespace(s=s, max_k=8, ready={"ready": {"ready_at": 10.0}}, _online_ready_since={})
+    status = {"active_req_ids": ["carry"], "ready_req_ids": ["ready"], "progress": {"carry": 5}}
+    model = phase.AdaptivePhase("live")
+    model.draft_time.add((1, False), .004)
+    model.target_time.add((1, False), .02)
+    model.target_time.add((2, False), .02)
+    model.committed.add(2, 3)
+    model.committed.add(8, 8)
+    model.ready_next.add(5, 0.0)
+    model.ready_next.add(6, 0.0)
+    assert model.choose(q, status, ()) is False
+    model.draft_time.add((1, False), .2)
+    assert model.choose(q, status, ()) is True
