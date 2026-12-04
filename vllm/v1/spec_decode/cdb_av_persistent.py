@@ -425,6 +425,7 @@ class PersistentDraftQueue:
             self._adaptive_phase = AdaptivePhase(
                 adaptive_mode,
                 match_target_selection=os.getenv("CDB_EXPERIMENT_MATCH_TARGET_SELECTION") == "1",
+                learn_prefill_cost=os.getenv("CDB_EXPERIMENT_LEARN_PREFILL_COST") == "1",
             )
         self._audit_target_projection = os.getenv("CDB_EXPERIMENT_AUDIT_TARGET_PROJECTION") == "1"
         self._target_projections = None

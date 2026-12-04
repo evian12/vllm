@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Learn the cost and yield of continuing Draft before the next Target batch."""
 
-from time import monotonic, monotonic_ns, time
-
 from functools import partial
+from time import monotonic, monotonic_ns, time
 
 from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
 
@@ -27,13 +26,43 @@ class Samples:
         return self.mean(key)
 
 
+class PrefillCost:
+    """Fit Target duration to Prefill input tokens at each observed batch width."""
+
+    def __init__(self):
+        self.points = {}
+
+    def observe(self, rows, tokens, elapsed):
+        if not tokens:
+            return
+        n, sx, sy, sxx, sxy, low, high, fastest = self.points.get(
+            rows, (0, 0, 0.0, 0, 0.0, tokens, tokens, elapsed),
+        )
+        self.points[rows] = (
+            n + 1, sx + tokens, sy + elapsed, sxx + tokens * tokens,
+            sxy + tokens * elapsed, min(low, tokens), max(high, tokens), min(fastest, elapsed),
+        )
+
+    def estimate(self, rows, tokens):
+        point = self.points.get(rows)
+        if point is None:
+            return None
+        n, sx, sy, sxx, sxy, low, high, fastest = point
+        spread = n * sxx - sx * sx
+        if not spread:
+            return None
+        slope = max(0.0, (n * sxy - sx * sy) / spread)
+        position = min(high, max(low, tokens))
+        return max(fastest, sy / n + slope * (position - sx / n))
+
+
 def prefer_target(now_work, now_time, next_work, next_time, draft_time):
     """Compare usable work per service time over the two possible continuations."""
     return now_work * (draft_time + next_time) >= next_work * now_time
 
 
 class AdaptivePhase:
-    def __init__(self, mode, *, match_target_selection=False):
+    def __init__(self, mode, *, match_target_selection=False, learn_prefill_cost=False):
         self.mode = mode
         self._preview_target = (partial(preview_target, match_selection=True)
                                 if match_target_selection else preview_target)
@@ -41,6 +70,7 @@ class AdaptivePhase:
         self.committed = Samples()
         self.draft_time = Samples()
         self.target_time = Samples()
+        self.prefill_cost = PrefillCost() if learn_prefill_cost else None
         self.wait_time = Samples()
         self._previous = {}
         self._stage_pending = False
@@ -69,17 +99,29 @@ class AdaptivePhase:
             verify = output.scheduled_spec_decode_tokens
             prefills = tuple(requests[rid] for rid in rows
                              if rid not in verify and not requests[rid].num_output_tokens)
-            self._target_start = (monotonic_ns(), len(rows), bool(prefills), prefills)
+            prefill_tokens = (sum(rows[request.request_id] for request in prefills)
+                              if self.prefill_cost is not None else 0)
+            self._target_start = (monotonic_ns(), len(rows), prefills, prefill_tokens)
 
     def finish_target(self):
         if self._target_start is not None:
-            started, rows, mixed, prefills = self._target_start
+            started, rows, prefills, prefill_tokens = self._target_start
             self._target_start = None
-            self.target_time.add((rows, mixed), (monotonic_ns() - started) / 1e9)
+            elapsed = (monotonic_ns() - started) / 1e9
+            self.target_time.add((rows, bool(prefills)), elapsed)
+            if self.prefill_cost is not None:
+                self.prefill_cost.observe(rows, prefill_tokens, elapsed)
             now = time()
             for request in prefills:
                 if request.num_output_tokens:
                     self.wait_time.add("prefill", max(0.0, now - request.arrival_time))
+
+    def estimate_target(self, rows, prefill_tokens):
+        if prefill_tokens and self.prefill_cost is not None:
+            estimate = self.prefill_cost.estimate(rows, prefill_tokens)
+            if estimate is not None:
+                return estimate
+        return self.target_time.shape_time(rows, bool(prefill_tokens))
 
     def observe_commit(self, proposed, committed, ready_at):
         self.committed.add(proposed, committed)
@@ -121,8 +163,8 @@ class AdaptivePhase:
         if not eligible:
             return True
 
-        mixed = any(kind != "verify" for kind, *_ in now)
-        now_time = self.target_time.shape_time(len(now), mixed)
+        prefill_tokens = sum(tokens for kind, _, tokens in now if kind != "verify")
+        now_time = self.estimate_target(len(now), prefill_tokens)
         ready_clock = monotonic()
         prefill_clock = time()
         verify_wait = self.wait_time.mean("verify") or now_time
@@ -169,10 +211,10 @@ class AdaptivePhase:
             expected_rows = len(now) + sum(1.0 - survival[rid] for rid in eligible)
             lower = int(expected_rows)
             fraction = expected_rows - lower
-            expected_time = self.target_time.shape_time(lower, mixed)
+            expected_time = self.estimate_target(lower, prefill_tokens)
             if fraction:
                 expected_time += fraction * (
-                    self.target_time.shape_time(lower + 1, mixed) - expected_time
+                    self.estimate_target(lower + 1, prefill_tokens) - expected_time
                 )
             if not prefer_target(now_work, now_time, now_work + extra_work, expected_time, draft_time):
                 return False

@@ -74,3 +74,17 @@ def test_pays_for_several_draft_steps_when_one_step_is_not_enough(monkeypatch):
     assert model.choose(q, status, ()) is False
     model.draft_time.add((1, False), .2)
     assert model.choose(q, status, ()) is True
+
+
+def test_target_service_estimate_depends_on_observed_prefill_tokens():
+    import pytest
+
+    model = phase.AdaptivePhase("live", learn_prefill_cost=True)
+    model.target_time.add((4, False), .019)
+    model.target_time.add((4, True), .030)
+    model.prefill_cost.observe(4, 64, .024)
+    assert model.estimate_target(4, 128) == .030
+    model.prefill_cost.observe(4, 256, .036)
+    assert model.estimate_target(4, 160) == pytest.approx(.030)
+    assert model.estimate_target(4, 512) == pytest.approx(.036)
+    assert model.estimate_target(4, 0) == .019
