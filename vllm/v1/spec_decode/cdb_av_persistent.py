@@ -667,8 +667,12 @@ class PersistentDraftQueue:
 
         self._target_selected_ready = set(selected)
         if online and selected:
-            # Preserve the resource progress order within the selected Ready group.
-            self.s.running.sort(key=lambda req: req.request_id not in self._target_selected_ready)
+            # Dispatch in the selected order, with the KV witness first and
+            # the remaining Verify rows in Ready order. Leave other rows stable.
+            selected_rank = {rid: rank for rank, rid in enumerate(selected)}
+            self.s.running.sort(
+                key=lambda req: selected_rank.get(req.request_id, len(selected_rank))
+            )
 
         emit(
             "target_ready_select",

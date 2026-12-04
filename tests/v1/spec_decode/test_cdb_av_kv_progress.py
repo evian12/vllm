@@ -99,6 +99,49 @@ def test_real_parent_ready_selection_calls_progress_hook_with_full_candidate_cos
     assert q.frozen=={'d'}
 
 
+def test_online_scheduler_dispatches_verify_in_selected_order(tmp_path):
+    from transformers import OPTConfig
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    OPTConfig(max_position_embeddings=4096).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=1024,
+        max_model_len=4096, skip_tokenizer_init=True, num_speculative_tokens=8,
+    )
+    requests = create_requests(num_requests=4, num_tokens=128, max_tokens=32)
+    for request in requests:
+        scheduler.add_request(request)
+    assert len(scheduler.schedule().num_scheduled_tokens) == 4
+    third, oldest, pin, next_oldest = requests
+    for request in requests:
+        request.append_output_token_ids(42)
+        request.spec_token_ids = [43]
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    queue._kv_reservation_policy = "domain_refill"
+    queue._kv_progress_request_id = pin.request_id
+    queue.online_phase_enabled = True
+    queue.inflight, queue.leases, queue.draft_wait = {}, {}, {}
+    queue.window = 1
+    queue.ready = {
+        r.request_id: {"tokens": [43], "window": 1}
+        for r in (oldest, next_oldest, third, pin)
+    }
+    queue.refresh_draft_wait = lambda: None
+    queue._safe_kv_order = lambda: {
+        r.request_id: i for i, r in enumerate((pin, third, oldest, next_oldest))
+    }
+    queue.target_allocation_fits_kv = lambda *args, **kwargs: True
+    scheduler._cdb_p2 = queue
+
+    output = scheduler.schedule()
+    assert tuple(output.scheduled_spec_decode_tokens) == tuple(
+        r.request_id for r in (pin, oldest, next_oldest, third)
+    )
+    assert not output.preempted_req_ids
+
+
 def test_progress_queue_keeps_pin_until_completion_then_selects_next(queue):
     q,_,_,_=queue
     q._kv_reservation_policy='domain_refill'
