@@ -76,9 +76,11 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     ("target_blocks", "draft_blocks", "should_mix"),
     [(40, 40, True), (24, 40, False), (40, 20, False)],
 )
+@pytest.mark.parametrize("allow_cohort", [False, True])
 def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
-    tmp_path, target_blocks, draft_blocks, should_mix,
+    tmp_path, monkeypatch, target_blocks, draft_blocks, should_mix, allow_cohort,
 ):
+    monkeypatch.setenv("CDB_EXPERIMENT_ONLINE_PREFILL_COHORT", str(int(allow_cohort)))
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
     scheduler = create_scheduler(
         model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
@@ -98,6 +100,7 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     queue._model_domain_pool = DraftDomainBlockPool(draft_blocks, False, 16)
     queue.leases, queue.inflight, queue.draft_wait = {}, {}, {}
     queue.cached_leases, queue.ready = {}, {}
+    queue.target_epoch = 0
     rows = create_requests(num_requests=4, num_tokens=8, max_tokens=16)
     for request in rows:
         scheduler.kv_cache_manager.allocate_slots(request, 8, num_lookahead_tokens=8)
@@ -121,6 +124,7 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     ) is should_mix
 
     batch = scheduler.schedule()
+    should_mix = should_mix or allow_cohort
     assert len(batch.num_scheduled_tokens) == 4
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)

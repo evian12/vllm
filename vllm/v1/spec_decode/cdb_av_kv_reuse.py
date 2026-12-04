@@ -931,10 +931,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not self.target_refill_demand_allows()):
             return False
         # The scheduler repeats the safety test against the actual live allocation.
-        return self.target_allocation_fits_kv(
+        if self.target_allocation_fits_kv(
             request, prompt_tokens, computed=0, lookahead=0,
             require_complete_reservation=True,
-        )
+        ):
+            return True
+        # In the experiment, a batch may use the same cohort proof as an
+        # ordinary free Target row. Keep both pool margins and the current
+        # completion witness. The real Scheduler still checks and allocates.
+        if (os.getenv('CDB_EXPERIMENT_ONLINE_PREFILL_COHORT') == '1'
+                and getattr(self, '_preserve_prefill_kv_headroom', False)
+                and self.target_allocation_fits_kv(
+                    request, prompt_tokens, computed=0, lookahead=0)):
+            emit('p2_online_prefill_cohort_offer', req_id=request.request_id,
+                 target_epoch=self.target_epoch, prompt_tokens=prompt_tokens)
+            return True
+        return False
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
