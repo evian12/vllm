@@ -1328,15 +1328,85 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 # Do not silently lose block IDs if validation/free fails.
                 self.pending_allocations.append(list(blocks))
 
+    def _draft_materialization(self, request, cached):
+        prefix = list(request.prompt_token_ids) + list(request.output_token_ids)
+        commit = self.commits.get(request.request_id) if cached else None
+        if commit is None:
+            return prefix, None, 0, "no_cached_lease", "no_prior_commit"
+        cached_inputs = list(commit["old_prefix"]) + list(commit["drafts"][:-1])
+        start, reason, detail = reuse_span_diagnostic(
+            cached_inputs, prefix, list(commit["old_prefix"]),
+            list(commit["drafts"]), commit,
+        )
+        return prefix, commit, start, reason, detail
+
+    def _draft_choice_cost(self, request):
+        from vllm.v1.spec_decode.cdb_av_config import can_verify_ready_tokens
+
+        if self.unsupported_reason(request) is not None:
+            return None
+        cap, _ = self.resolve_k_cap(request, None)
+        if (
+            not cap
+            or request.num_tokens + cap >= self.s.max_model_len
+            or not can_verify_ready_tokens(cap, self.s.max_num_scheduled_tokens)
+        ):
+            return None
+        cached = self.cached_leases.get(request.request_id, ())
+        prefix, _, start, _, _ = self._draft_materialization(request, cached)
+        pages = (request.num_tokens + cap + self.block_size - 1) // self.block_size
+        return (
+            max(0, pages - len(cached)),
+            len(prefix) - start,
+            request.max_tokens - request.num_output_tokens,
+        )
+
+    def _bounded_draft_choice(self, requests):
+        """Try one cheaper successor for the final free Draft slot."""
+        limit = self._cdb_admit_limit
+        if not limit or len(requests) <= limit:
+            return requests, None
+        front, successor = requests[limit - 1:limit + 1]
+        front_id, successor_id = front.request_id, successor.request_id
+        progress = getattr(self, "_kv_progress_request_id", None)
+        entry = self.draft_wait.get(front_id)
+        if progress in (front_id, successor_id) or not entry or entry.get("choice_bypassed"):
+            return requests, None
+
+        front_cost = self._draft_choice_cost(front)
+        successor_cost = self._draft_choice_cost(successor)
+        if (
+            front_cost is None
+            or successor_cost is None
+            or successor_cost == front_cost
+            or any(new > old for new, old in zip(successor_cost, front_cost, strict=True))
+        ):
+            return requests, None
+        ordered = list(requests)
+        ordered[limit - 1:limit + 1] = [successor, front]
+        return ordered, (front_id, successor_id)
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
         refill_progress = getattr(self, '_kv_progress_request_id', None)
-        if self.progress_kv_enabled and self._complete_domain_reservations_fit():
+        choice = None
+        fully_reserved = self.progress_kv_enabled and self._complete_domain_reservations_fit()
+        if fully_reserved:
             # For a fixed resident set, actual growth decreases free and total
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
             refill_progress = None
+        choice_scope = "refill" if getattr(self, "_p3_window_open", False) else "open"
+        if (
+            fully_reserved
+            and getattr(self, "online_phase_enabled", False)
+            and getattr(self, "draft_wait_enabled", False)
+            and os.getenv("CDB_EXPERIMENT_DRAFT_CHOICE") == choice_scope
+            and self.acceptance_replay is None
+            and self.request_average is None
+        ):
+            requests, choice = self._bounded_draft_choice(requests)
         for req in requests:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -1390,23 +1460,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
             if ctx is None:
                 ctx=RefillQueue.context(req)
-            prefix=list(req.prompt_token_ids)+list(req.output_token_ids)
-            commit=self.commits.get(rid) if cached else None
-            reuse_start=0
-            reuse_reason="no_cached_lease"
-            if commit is not None:
-                expected_cached_inputs = (
-                    list(commit["old_prefix"]) + list(commit["drafts"][:-1])
-                )
-                reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
-                    expected_cached_inputs,
-                    prefix,
-                    list(commit["old_prefix"]),
-                    list(commit["drafts"]),
-                    commit,
-                )
-            else:
-                reuse_detail = "no_prior_commit"
+            prefix, commit, reuse_start, reuse_reason, reuse_detail = (
+                self._draft_materialization(req, cached)
+            )
             prefill_cost=len(prefix)-reuse_start
             emit(
                 "p2_reuse_plan",
@@ -1511,6 +1567,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.commits.pop(rid,None)
             plans.append(plan)
             planned_prefill_tokens+=prefill_cost
+        if choice is not None:
+            front, successor = choice
+            if front in self.draft_wait and any(p["req_id"] == successor for p in plans):
+                self.draft_wait[front]["choice_bypassed"] = True
+                emit("p2_draft_choice", window=self.window, scope=choice_scope,
+                     skipped=front, selected=successor)
         return plans
 
     def rpc(self,operation,payload=None):

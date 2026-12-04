@@ -99,6 +99,38 @@ def test_real_parent_ready_selection_calls_progress_hook_with_full_candidate_cos
     assert q.frozen=={'d'}
 
 
+@pytest.mark.parametrize(
+    ("cost", "pinned", "bypassed", "expected"),
+    [
+        ((0, 1, 8), None, False, ("tail", "next")),
+        ((1, 2, 8), None, False, ("tail", "next")),
+        ((0, 3, 8), None, False, None),
+        ((2, 1, 8), None, False, None),
+        ((1, 2, 12), None, False, None),
+        ((1, 2, 16), None, False, None),
+        ((0, 1, 8), "tail", False, None),
+        ((0, 1, 8), "next", False, None),
+        ((0, 1, 8), None, True, None),
+    ],
+)
+def test_bounded_draft_selection_requires_no_higher_cost(cost, pinned, bypassed, expected):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._cdb_admit_limit = 2
+    queue._kv_progress_request_id = pinned
+    queue.draft_wait = {"tail": {"choice_bypassed": bypassed}}
+    waiting = [State(request_id=rid) for rid in ("first", "tail", "next", "later")]
+    queue._draft_choice_cost = lambda req: cost if req.request_id == "next" else (1, 2, 12)
+
+    ordered, choice = queue._bounded_draft_choice(waiting)
+
+    assert choice == expected
+    assert [req.request_id for req in ordered] == (
+        ["first", "next", "tail", "later"] if expected else
+        ["first", "tail", "next", "later"]
+    )
+    assert queue.draft_wait["tail"]["choice_bypassed"] == bypassed
+
+
 def test_progress_queue_keeps_pin_until_completion_then_selects_next(queue):
     q,_,_,_=queue
     q._kv_reservation_policy='domain_refill'
