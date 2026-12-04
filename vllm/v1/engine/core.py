@@ -393,10 +393,12 @@ class EngineCore:
                     from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
                     cls = ReuseDraftQueue
                 self._cdb_persistent = cls(self)
-            self._cdb_persistent.reconcile()
             if self._cdb_persistent.online_draft_phase():
+                # A Draft step reconciles state in advance_one_step before
+                # contacting the Worker. Process pending aborts first.
                 self._process_aborts_queue()
                 return {}, False
+            self._cdb_persistent.reconcile()
         if not self.scheduler.has_requests():
             return {}, False
         # CDB-AV: diagnostic Executor -> Worker call.

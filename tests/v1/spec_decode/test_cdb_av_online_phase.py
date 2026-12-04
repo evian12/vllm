@@ -190,4 +190,15 @@ def test_engine_skips_empty_target_dispatch_while_draft_owns_phase(monkeypatch):
         _cdb_persistent=queue, _process_aborts_queue=lambda: calls.append("aborts"),
     )
     assert EngineCore.step(engine) == ({}, False)
-    assert calls == ["reconcile", "aborts"]
+    assert calls == ["aborts"]
+
+    def worker_step(operation):
+        assert operation == "step"
+        calls.append("worker")
+        raise RuntimeError("test stopped at Worker boundary")
+
+    queue.horizon = None
+    queue.rpc = worker_step
+    with pytest.raises(RuntimeError, match="test stopped at Worker boundary"):
+        queue.advance_one_step()
+    assert calls == ["aborts", "reconcile", "worker"]
