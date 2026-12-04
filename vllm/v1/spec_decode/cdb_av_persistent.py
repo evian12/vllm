@@ -422,7 +422,12 @@ class PersistentDraftQueue:
                 raise ValueError("Adaptive phase requires a single phase policy")
             from vllm.v1.spec_decode.cdb_av_adaptive_phase import AdaptivePhase
 
-            self._adaptive_phase = AdaptivePhase(adaptive_mode)
+            self._adaptive_phase = AdaptivePhase(
+                adaptive_mode,
+                match_target_selection=os.getenv("CDB_EXPERIMENT_MATCH_TARGET_SELECTION") == "1",
+            )
+        self._audit_target_projection = os.getenv("CDB_EXPERIMENT_AUDIT_TARGET_PROJECTION") == "1"
+        self._target_projections = None
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -1017,6 +1022,18 @@ class PersistentDraftQueue:
                 emit('p2_ready_invalidated', window=self.window, req_id=rid)
 
     def before_target(self, output):
+        projections = getattr(self, "_target_projections", None)
+        if projections is not None:
+            self._target_projections = None
+            actual = output.num_scheduled_tokens
+            emit("p2_projection_seen")
+            for mode, rows in zip(("prior", "matched"), projections, strict=True):
+                if rows is None:
+                    emit(f"p2_projection_{mode}_unknown")
+                elif {rid: tokens for _, rid, tokens in rows} == actual:
+                    emit(f"p2_projection_{mode}_exact")
+                else:
+                    emit(f"p2_projection_{mode}_mismatch")
         adaptive = getattr(self, "_adaptive_phase", None)
         if adaptive is not None:
             adaptive.start_target(output, self.s.requests)
@@ -1356,6 +1373,13 @@ class PersistentDraftQueue:
                 if mode == "gate" and projected == ():
                     return None
         if reason is not None:
+            if getattr(self, "_audit_target_projection", False):
+                from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
+
+                self._target_projections = (
+                    preview_target(self, status),
+                    preview_target(self, status, match_selection=True),
+                )
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
                  queued_prefill=len(self.s.waiting), queued_draft=len(self.draft_wait))

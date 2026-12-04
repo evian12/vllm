@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from vllm.v1.request import RequestStatus
-from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth, select_progress_ready
 
 
 class TargetBatchPreview:
@@ -35,7 +35,7 @@ class TargetBatchPreview:
         self.rows.append((kind, request_id, tokens))
 
 
-def preview_target(queue, status):
+def preview_target(queue, status, *, match_selection=False):
     """Return projected rows, or None when this Scheduler profile is outside the model."""
     s = queue.s
     if (
@@ -85,6 +85,22 @@ def preview_target(queue, status):
 
     progress = batch.progress
     order = sorted(verify, key=lambda rid: rid != progress)
+    if match_selection:
+        if getattr(queue, "_reclaim_ready_rows", False):
+            return None
+        ready_costs = {rid: proposals + 1 for rid, proposals in verify.items()}
+        occupied = (set(queue.leases) | set(queue.draft_wait)) - verify.keys()
+        order = select_progress_ready(
+            list(verify), order, occupied, batch.row_limit, costs=ready_costs,
+            token_budget=batch.token_budget, progress=progress,
+        )
+        if (
+            getattr(queue, "_online_mix_waiting_prefill", False)
+            and batch.row_limit > 1 and len(order) == batch.row_limit
+            and queue.online_prefill_fits(order[:-1], occupied, batch.token_budget,
+                                          ready_costs=ready_costs)
+        ):
+            order = order[:-1]
     for rid in order:
         req = running[rid]
         ready_record = queue.ready.get(rid)

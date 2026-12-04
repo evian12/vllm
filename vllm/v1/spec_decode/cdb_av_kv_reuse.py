@@ -910,7 +910,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return selected[:-1]
         return selected
 
-    def online_prefill_fits(self, verify, occupied, token_budget):
+    def online_prefill_fits(self, verify, occupied, token_budget, *, ready_costs=None):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
         if not self.s.waiting or token_budget is None:
             return False
@@ -921,10 +921,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or time.time() - request.arrival_time < self._online_prefill_wait):
             return False
         # Continued Prefill and recompute already claim the next Target row.
-        if any(req.request_id not in self.ready and req.request_id not in occupied
+        ready = self.ready if ready_costs is None else ready_costs
+        if any(req.request_id not in ready and req.request_id not in occupied
                for req in self.s.running):
             return False
-        available = token_budget - sum(len(self.ready[rid]["tokens"]) + 1 for rid in verify)
+        cost = (sum(len(self.ready[rid]["tokens"]) + 1 for rid in verify)
+                if ready_costs is None else sum(ready_costs[rid] for rid in verify))
+        available = token_budget - cost
         threshold = self.s.scheduler_config.long_prefill_token_threshold
         prompt_tokens = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
         if (prompt_tokens <= 0 or prompt_tokens > available

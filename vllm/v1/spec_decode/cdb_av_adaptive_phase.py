@@ -3,6 +3,8 @@
 
 from time import monotonic, monotonic_ns, time
 
+from functools import partial
+
 from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
 
 
@@ -31,8 +33,10 @@ def prefer_target(now_work, now_time, next_work, next_time, draft_time):
 
 
 class AdaptivePhase:
-    def __init__(self, mode):
+    def __init__(self, mode, *, match_target_selection=False):
         self.mode = mode
+        self._preview_target = (partial(preview_target, match_selection=True)
+                                if match_target_selection else preview_target)
         self.ready_next = Samples()
         self.committed = Samples()
         self.draft_time = Samples()
@@ -88,7 +92,7 @@ class AdaptivePhase:
             or not self.committed.values or not self.target_time.values or not self.draft_time.values
         ):
             return None
-        now = preview_target(queue, status)
+        now = self._preview_target(queue, status)
         if now is None:
             return None
         if not now:
@@ -108,7 +112,7 @@ class AdaptivePhase:
             ready_req_ids=(*status["ready_req_ids"], *candidates),
             progress={**status["progress"], **candidates},
         )
-        later = preview_target(queue, projected)
+        later = self._preview_target(queue, projected)
         if later is None:
             return None
         if current - {rid for _, rid, _ in later}:

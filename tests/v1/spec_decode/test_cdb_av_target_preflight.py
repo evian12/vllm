@@ -84,3 +84,61 @@ def test_only_proven_empty_target_can_be_deferred(monkeypatch, mode, projected, 
     status = {"active_req_ids": active, "ready_req_ids": ["r2"]}
 
     assert queue.online_target_reason(status, []) == reason
+
+
+def test_target_projection_offers_same_verify_slot_for_waiting_prefill():
+    from time import time
+
+    def running(rid):
+        return State(
+            request_id=rid, status=RequestStatus.RUNNING, is_finished=lambda: False,
+            has_encoder_inputs=False, lora_request=None, num_output_placeholders=0,
+            num_computed_tokens=30, num_tokens=31, spec_token_ids=[8],
+        )
+
+    rows = [running(rid) for rid in "abcd"]
+    fresh = State(
+        request_id="fresh", status=RequestStatus.WAITING, num_computed_tokens=0,
+        num_output_tokens=0, num_tokens=80, num_prompt_tokens=80, has_encoder_inputs=False,
+        lora_request=None, arrival_time=time() - 1,
+    )
+    claims = [KVClaim(row.request_id, 2, 1, 8, 8) for row in rows]
+    fresh_claim = KVClaim("fresh", 0, 0, 8, 8)
+    pool = State(get_num_free_blocks=lambda: 60)
+
+    class Waiting(list):
+        def peek_request(self):
+            return self[0]
+
+    s = State(
+        running=rows, waiting=Waiting([fresh]), max_num_running_reqs=4,
+        connector=None, ec_connector=None, use_pp=False, need_mamba_block_aligned_split=False,
+        kv_cache_manager=State(enable_caching=False, block_pool=pool),
+        scheduler_config=State(policy="fcfs", long_prefill_token_threshold=0,
+                               enable_chunked_prefill=True),
+        max_num_scheduled_tokens=96, max_model_len=128, num_lookahead_tokens=0,
+    )
+    queue = State(
+        s=s, progress_kv_enabled=True, inflight={}, max_k=8, block_size=16, draft_pool=pool,
+        ready={row.request_id: {"tokens": [8]} for row in rows}, leases={}, draft_wait={},
+        _safe_kv_claims=lambda req=None: [*claims, fresh_claim] if req else claims,
+        _live_progress_id=lambda _: "a", _online_mix_waiting_prefill=True,
+        _online_prefill_wait=.1, _preserve_prefill_kv_headroom=False,
+        target_refill_demand_allows=lambda: True,
+        target_allocation_fits_kv=lambda *args, **kwargs: kwargs["require_complete_reservation"],
+    )
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    queue.online_prefill_fits = (
+        lambda *args, **kwargs: ReuseDraftQueue.online_prefill_fits(queue, *args, **kwargs)
+    )
+    status = {"ready_req_ids": [], "progress": {}}
+    assert preview_target(queue, status) == tuple(("verify", rid, 2) for rid in "abcd")
+    assert preview_target(queue, status, match_selection=True) == (
+        ("verify", "a", 2), ("verify", "b", 2), ("verify", "c", 2),
+        ("new_prefill", "fresh", 80),
+    )
+    assert [row.request_id for row in s.running] == list("abcd")
+    assert list(queue.ready) == list("abcd") and s.waiting == [fresh]
+
+    queue.target_allocation_fits_kv = lambda *args, **kwargs: False
+    assert preview_target(queue, status, match_selection=True) == preview_target(queue, status)
