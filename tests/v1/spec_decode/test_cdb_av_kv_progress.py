@@ -131,6 +131,25 @@ def test_bounded_draft_selection_requires_no_higher_cost(cost, pinned, bypassed,
     assert queue.draft_wait["tail"]["choice_bypassed"] == bypassed
 
 
+@pytest.mark.parametrize("first,next_cost,expected", [
+    ((1, 1), (1, 1), ("tail", "next")),
+    ((1, 2), (1, 1), None),
+    ((1, 1), (2, 1), None),
+    ((1, 1), (1, 2), None),
+    (None, (1, 1), None),
+])
+def test_draft_graph_selection_requires_single_query_in_every_row(first, next_cost, expected):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._cdb_admit_limit = 2
+    queue.draft_wait = {"tail": {"choice_bypassed": False}}
+    waiting = [State(request_id=rid) for rid in ("first", "tail", "next", "later")]
+    costs = {"first": first, "tail": (1, 2), "next": next_cost}
+    queue._draft_cached_query_cost = lambda req: costs[req.request_id]
+    ordered, choice = queue._bounded_draft_choice(waiting, graph_shape=True)
+    assert choice == expected
+    assert ordered[1].request_id == ("next" if expected else "tail")
+
+
 def test_progress_queue_keeps_pin_until_completion_then_selects_next(queue):
     q,_,_,_=queue
     q._kv_reservation_policy='domain_refill'

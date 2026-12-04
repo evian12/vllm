@@ -1361,7 +1361,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request.max_tokens - request.num_output_tokens,
         )
 
-    def _bounded_draft_choice(self, requests):
+    def _draft_cached_query_cost(self, request):
+        """Estimate the query width from a committed, still-owned Draft prefix."""
+        rid = request.request_id
+        cached, commit = self.cached_leases.get(rid), self.commits.get(rid)
+        if not cached or commit is None:
+            return None
+        generated = commit['generated']
+        if not generated or request.num_tokens != len(commit['old_prefix']) + len(generated):
+            return None
+        cap, _ = self.resolve_k_cap(request, None)
+        if (not cap or request.num_tokens + cap >= self.s.max_model_len
+                or request.num_computed_tokens != request.num_tokens - 1):
+            return None
+        pages = (request.num_tokens + cap + self.block_size - 1) // self.block_size
+        return max(0, pages - len(cached)), 2 if commit['accepted'] == commit['k'] else 1
+
+    def _bounded_draft_choice(self, requests, *, graph_shape=False):
         """Try one cheaper successor for the final free Draft slot."""
         limit = self._cdb_admit_limit
         if not limit or len(requests) <= limit:
@@ -1373,15 +1389,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if progress in (front_id, successor_id) or not entry or entry.get("choice_bypassed"):
             return requests, None
 
-        front_cost = self._draft_choice_cost(front)
-        successor_cost = self._draft_choice_cost(successor)
-        if (
-            front_cost is None
-            or successor_cost is None
-            or successor_cost == front_cost
-            or any(new > old for new, old in zip(successor_cost, front_cost, strict=True))
-        ):
-            return requests, None
+        if graph_shape:
+            # The full proposed batch becomes single-query. Ranking uses the
+            # cheap certificate lengths; the actual planner still revalidates
+            # token lineage and checks the two pools before materialization.
+            front_cost = self._draft_cached_query_cost(front)
+            successor_cost = self._draft_cached_query_cost(successor)
+            if (front_cost is None or successor_cost is None
+                    or front_cost[1] != 2 or successor_cost[1] != 1
+                    or successor_cost[0] > front_cost[0]
+                    or any(cost is None or cost[1] != 1 for cost in
+                           map(self._draft_cached_query_cost, requests[:limit - 1]))):
+                return requests, None
+        else:
+            front_cost = self._draft_choice_cost(front)
+            successor_cost = self._draft_choice_cost(successor)
+            if (front_cost is None or successor_cost is None or successor_cost == front_cost
+                    or any(new > old for new, old in zip(successor_cost, front_cost, strict=True))):
+                return requests, None
         ordered = list(requests)
         ordered[limit - 1:limit + 1] = [successor, front]
         return ordered, (front_id, successor_id)
@@ -1398,15 +1423,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # reserved throughout this planning call; no pin slot is needed.
             refill_progress = None
         choice_scope = "refill" if getattr(self, "_p3_window_open", False) else "open"
+        choice_mode = os.getenv("CDB_EXPERIMENT_DRAFT_CHOICE")
+        graph_shape = (choice_mode == "graph_shape"
+                       and os.getenv("CDB_AV_DRAFT_DECODE_GRAPH") == "1")
         if (
             fully_reserved
             and getattr(self, "online_phase_enabled", False)
             and getattr(self, "draft_wait_enabled", False)
-            and os.getenv("CDB_EXPERIMENT_DRAFT_CHOICE") == choice_scope
+            and (choice_mode == choice_scope or graph_shape)
             and self.acceptance_replay is None
             and self.request_average is None
         ):
-            requests, choice = self._bounded_draft_choice(requests)
+            requests, choice = self._bounded_draft_choice(requests, graph_shape=graph_shape)
         for req in requests:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
