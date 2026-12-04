@@ -418,6 +418,8 @@ class PersistentDraftQueue:
         self._adaptive_phase = None
         adaptive_mode = os.getenv("CDB_EXPERIMENT_ADAPTIVE_PHASE")
         if self.online_phase_enabled and adaptive_mode in ("shadow", "live"):
+            if os.getenv("CDB_EXPERIMENT_TARGET_PREFLIGHT") in ("shadow", "gate"):
+                raise ValueError("Adaptive phase requires a single phase policy")
             from vllm.v1.spec_decode.cdb_av_adaptive_phase import AdaptivePhase
 
             self._adaptive_phase = AdaptivePhase(adaptive_mode)
@@ -1320,29 +1322,29 @@ class PersistentDraftQueue:
         ready_times.extend(self._online_ready_since.values())
         draft_rows = len(status["active_req_ids"]) + len(admitted)
         capacity = self.s.max_num_running_reqs
-        prefill_due = False
-        if (0 < draft_rows < capacity
-                and now - self._online_last_target >= self._online_prefill_wait):
-            arrivals = [req.arrival_time for req in self.s.running
-                        if not req.num_output_tokens]
-            if self.s.waiting:
-                arrivals.append(self.s.waiting.peek_request().arrival_time)
-            prefill_due = (bool(arrivals)
-                           and time.time() - min(arrivals) >= self._online_prefill_wait
-                           and self.target_refill_demand_allows())
-        reason = target_reason(
-            draft_rows=draft_rows, ready_rows=len(ready_times), capacity=capacity,
-            ready_wait=now - min(ready_times, default=now),
-            ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
-        )
         adaptive = getattr(self, "_adaptive_phase", None)
-        if adaptive is not None and draft_rows:
-            choice = adaptive.choose(self, status, admitted)
-            if choice is not None:
-                emit("p2_adaptive_target" if choice else "p2_adaptive_draft",
-                     window=self.window, step=self._p3_steps, previous_reason=reason)
-                if adaptive.mode == "live":
-                    reason = "adaptive_target" if choice else None
+        choice = adaptive.choose(self, status, admitted) if adaptive is not None and draft_rows else None
+        if choice is not None and adaptive.mode == "live":
+            reason = "adaptive_target" if choice else None
+        else:
+            prefill_due = False
+            if (0 < draft_rows < capacity
+                    and now - self._online_last_target >= self._online_prefill_wait):
+                arrivals = [req.arrival_time for req in self.s.running
+                            if not req.num_output_tokens]
+                if self.s.waiting:
+                    arrivals.append(self.s.waiting.peek_request().arrival_time)
+                prefill_due = (bool(arrivals)
+                               and time.time() - min(arrivals) >= self._online_prefill_wait
+                               and self.target_refill_demand_allows())
+            reason = target_reason(
+                draft_rows=draft_rows, ready_rows=len(ready_times), capacity=capacity,
+                ready_wait=now - min(ready_times, default=now),
+                ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
+            )
+        if choice is not None:
+            emit("p2_adaptive_target" if choice else "p2_adaptive_draft",
+                 window=self.window, step=self._p3_steps, mode=adaptive.mode, reason=reason)
         if reason in ("ready_batch", "ready_wait") and draft_rows:
             mode = os.getenv("CDB_EXPERIMENT_TARGET_PREFLIGHT")
             if mode in ("shadow", "gate"):
