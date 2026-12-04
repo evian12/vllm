@@ -39,6 +39,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_target_coalesce',
     'target_ready_select',
     'p2_defer_prefill_budget',
+    'p2_online_prefill_supply_already_full',
     'p2_window_begin',
     'p2_target_commit',
     'p2_verified',

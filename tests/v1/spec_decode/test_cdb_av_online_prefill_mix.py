@@ -48,6 +48,7 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     queue.leases, queue.inflight, queue.draft_wait = {}, {}, {}
     queue.carry = {"carry": {}} if case in ("next_draft_full", "possible_finish") else {}
     queue.max_k = 8
+    queue.cached_leases = {r.request_id: [object()] for r in rows}
     if queue.carry:
         monkeypatch.setenv("CDB_EXPERIMENT_NEXT_DRAFT_DEMAND", "1")
         for request in rows:

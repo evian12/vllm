@@ -917,19 +917,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def optional_prefill_supplies_draft(self, verify):
         """Account for confirmed work that is already headed to the next Draft."""
-        available = len(self.carry) + len(self.draft_wait)
+        capacity = self.s.max_num_running_reqs
+        # A queued row can consume the packed token budget ahead of any
+        # returned Verify. Extra Ready can form another Target turn first.
+        # Leave both ambiguous cases to the ordinary mixed decision.
+        if (self.draft_wait or len(self.ready) > capacity
+                or any('prefill_cursor' in carry for carry in self.carry.values())):
+            return True
+        returning = 0
         for rid in verify:
             request = self.s.requests[rid]
             sampling = request.sampling_params
             max_delivered = len(self.ready[rid]['tokens']) + 1
-            # Only count known survivors. Any possible stop or model-length
-            # fallback leaves the normal optional Prefill decision in place.
-            if (sampling is not None and sampling.ignore_eos
+            # Only count known survivors with a confirmed Draft cache lease.
+            if (rid in self.cached_leases and sampling is not None and sampling.ignore_eos
                     and not sampling.stop and not sampling.stop_token_ids
                     and request.max_tokens - request.num_output_tokens > max_delivered
                     and request.num_tokens + max_delivered + self.max_k < self.s.max_model_len):
-                available += 1
-        return available < self.s.max_num_running_reqs
+                returning += 1
+        carry_count = len(self.carry)
+        # Reused rows need at most the final proposal and Target bonus;
+        # a normal Carry consumes one query token.
+        return (carry_count + returning < capacity
+                or carry_count + 2 * returning > self.s.max_num_scheduled_tokens)
 
     def online_prefill_fits(self, verify, occupied, token_budget):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
