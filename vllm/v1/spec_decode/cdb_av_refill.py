@@ -195,7 +195,8 @@ class RefillSession:
             validate_ragged_graph_backend(8, self.builder)
         self.block_size = self.builder.kv_cache_spec.block_size
         from vllm.v1.spec_decode.cdb_av_inputs import get_input_stager
-        self._input_stager = get_input_stager(proposer)
+        self._packed_step = os.getenv('CDB_EXPERIMENT_DRAFT_PACKED_STEP') == '1'
+        self._input_stager = None if self._packed_step else get_input_stager(proposer)
         self.policy = os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower()
         self.threshold = float(os.getenv('CDB_AV_HF_THRESHOLD', '0.4'))
         if self.policy not in ('manual', 'hf_confidence', 'replay_acceptance',
@@ -789,6 +790,31 @@ class RefillSession:
                 context_tokens=len(prompt), fingerprint=m['fingerprint'], blocks=blocks,
                 kv_valid_upto=count, next_position=m['next_position'], cap=m['cap'])
 
+    def _audit_packed_step(self, fields, ids, positions, blocks, seqs, qlens, slots, last):
+        if os.getenv('CDB_EXPERIMENT_DRAFT_PACKED_STEP_AUDIT') != '1':
+            return
+        checks = getattr(self.p, '_cdb_packed_step_audits', 0)
+        if checks >= 24:
+            return
+        reference = self._metadata(blocks, seqs, qlens, slots)
+        for name in ('query_start_loc', 'query_start_loc_cpu', 'seq_lens',
+                     'block_table_tensor', 'slot_mapping'):
+            expected = getattr(reference, name)
+            actual = fields[name]
+            if (actual.dtype != expected.dtype or actual.shape != expected.shape
+                    or actual.stride() != expected.stride() or not torch.equal(actual, expected)):
+                raise RuntimeError(f'Packed Draft metadata mismatch for {name}')
+        for name, values, dtype in (('ids', ids, torch.int32),
+                                    ('positions', positions, torch.int64),
+                                    ('last_indices', last, torch.int64)):
+            expected = torch.tensor(values, dtype=dtype, device=self.p.device)
+            if fields[name].dtype != expected.dtype or not torch.equal(fields[name], expected):
+                raise RuntimeError(f'Packed Draft input mismatch for {name}')
+        self.p._cdb_packed_step_audits = checks + 1
+        logger.info('[CDB_PACKED_STEP_AUDIT] %s', json.dumps(dict(
+            check=checks + 1, width=len(blocks), query_lengths=qlens,
+            block_width=fields['block_table_tensor'].shape[1], byte_exact=True)))
+
     def step(self):
         if self.window is None or self.done:
             raise RuntimeError('Refill step outside configured window')
@@ -873,16 +899,20 @@ class RefillSession:
             ids_cpu = [token for part in ids_parts for token in part]
             positions_cpu = [pos for part in pos_parts for pos in part]
             stager = getattr(self, '_input_stager', None)
-            if stager is None:
-                ids = torch.tensor(ids_cpu, dtype=torch.int32, device=self.p.device)
-                positions = torch.tensor(positions_cpu, dtype=torch.int64, device=self.p.device)
-                cad = self._metadata(block_rows, seqs, qlens, slots)
-            else:
+            packed = getattr(self, '_packed_step', False)
+            if packed or stager is not None:
                 profiler = getattr(self, '_draft_stage_profiler', None)
                 tick = (time.perf_counter() if profiler is not None
                         and profiler.has_capacity else None)
-                fields = stager.pack(ids_cpu,positions_cpu,block_rows,seqs,
-                                     qlens,slots,last_indices)
+                if packed:
+                    from vllm.v1.spec_decode.cdb_av_metadata import packed_step_tensors
+                    fields = packed_step_tensors(ids_cpu, positions_cpu, block_rows, seqs,
+                                                 qlens, slots, last_indices, self.p.device)
+                    self._audit_packed_step(fields, ids_cpu, positions_cpu, block_rows,
+                                            seqs, qlens, slots, last_indices)
+                else:
+                    fields = stager.pack(ids_cpu,positions_cpu,block_rows,seqs,
+                                         qlens,slots,last_indices)
                 ids = fields.pop('ids')
                 positions = fields.pop('positions')
                 indices = fields.pop('last_indices')
@@ -892,12 +922,15 @@ class RefillSession:
                     _seq_lens_cpu=None,_num_computed_tokens_cpu=None)
                 if tick is not None:
                     self._draft_stage_metadata_ms = (time.perf_counter()-tick)*1000
+            else:
+                ids = torch.tensor(ids_cpu, dtype=torch.int32, device=self.p.device)
+                positions = torch.tensor(positions_cpu, dtype=torch.int64, device=self.p.device)
+                cad = self._metadata(block_rows, seqs, qlens, slots)
+                indices = torch.tensor(last_indices, dtype=torch.long, device=self.p.device)
             phase = ('mixed_prefill_decode' if pending and decode_ids else
                      'mixed_prefill' if pending else 'decode')
             if len(last_indices) != len(worked):
                 raise RuntimeError('Mixed Batch Logits/request alignment mismatch')
-            if stager is None:
-                indices = torch.tensor(last_indices,dtype=torch.long,device=self.p.device)
             logits = self._forward(ids, positions, cad, indices, worked, phase)
             if decode_assoc:
                 emit('association', window=self.window,

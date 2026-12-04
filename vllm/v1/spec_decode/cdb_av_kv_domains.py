@@ -101,8 +101,12 @@ def validate_domain_ownership(draft_states, target_block_ids, num_blocks):
     # Keep all same-domain uniqueness/null/refcount checks. Equal numbers in
     # different proven physical model domains are deliberately permitted.
     validate_exclusive_kv_ownership(states, ())
-    if any(type(bid) is not int or not 0 < bid < num_blocks
-           for bid in [*(s[0] for s in states), *target_block_ids]):
+    validate_domain_block_ids((state[0] for state in states), num_blocks)
+    validate_domain_block_ids(target_block_ids, num_blocks)
+
+
+def validate_domain_block_ids(block_ids, num_blocks):
+    if any(type(bid) is not int or not 0 < bid < num_blocks for bid in block_ids):
         raise ValueError('KV block ID outside its model domain')
 
 

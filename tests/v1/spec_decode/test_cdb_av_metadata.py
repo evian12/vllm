@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.v1.spec_decode.cdb_av_metadata import packed_metadata_tensors
+from vllm.v1.spec_decode.cdb_av_metadata import packed_metadata_tensors, packed_step_tensors
 from vllm.v1.spec_decode.cdb_av_refill import RefillSession
 
 
@@ -166,3 +166,21 @@ def test_gpu_shadow_stays_cpu_with_cuda_default_device(monkeypatch):
         assert a.device == b.device
         assert a.dtype == b.dtype
         assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize('blocks,seqs,qlens,slots', CASES)
+def test_packed_draft_step_has_exact_aligned_fields(blocks, seqs, qlens, slots):
+    ids = list(range(sum(qlens)))
+    positions = [position + 512 for position in ids]
+    last = [sum(qlens[:i + 1]) - 1 for i in range(len(qlens))]
+    expected = packed_metadata_tensors(blocks, seqs, qlens, slots, 'cpu')
+    expected.update(ids=torch.tensor(ids, dtype=torch.int32),
+                    positions=torch.tensor(positions), last_indices=torch.tensor(last))
+    fields = packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last, 'cpu')
+    for name, reference in expected.items():
+        actual = fields[name]
+        assert (actual.shape, actual.dtype, actual.stride()) == (
+            reference.shape, reference.dtype, reference.stride())
+        assert torch.equal(actual, reference)
+        assert actual.data_ptr() % 16 == 0
+    assert fields['query_start_loc_cpu'].data_ptr() != fields['query_start_loc'].data_ptr()
