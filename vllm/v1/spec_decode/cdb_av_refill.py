@@ -153,6 +153,10 @@ def _pack_greedy_confidence(logits):
     max_logits, tokens = logits_fp32.max(dim=-1)
     log_normalizer = torch.logsumexp(logits_fp32, dim=-1)
     confidence = (max_logits - log_normalizer).exp()
+    if (os.getenv('CDB_EXPERIMENT_DRAFT_FULL_GRAPH') == '1'
+            and logits.shape[-1] <= 2**24 + 1):
+        # The frozen production bundle uses this exact FP32 transport.
+        return torch.stack((tokens.to(torch.float32), confidence), dim=1)
     return torch.stack(
         (tokens.to(torch.float64), confidence.to(torch.float64)), dim=1,
     )
