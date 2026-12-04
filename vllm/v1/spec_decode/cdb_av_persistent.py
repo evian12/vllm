@@ -1323,6 +1323,16 @@ class PersistentDraftQueue:
             ready_wait=now - min(ready_times, default=now),
             ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
         )
+        if reason in ("ready_batch", "ready_wait") and draft_rows:
+            mode = os.getenv("CDB_EXPERIMENT_TARGET_PREFLIGHT")
+            if mode in ("shadow", "gate"):
+                from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
+
+                projected = preview_target(self, status)
+                emit("p2_target_preflight", window=self.window, reason=reason,
+                     known=projected is not None, rows=projected)
+                if mode == "gate" and projected == ():
+                    return None
         if reason is not None:
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
