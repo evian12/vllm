@@ -5,7 +5,8 @@ Residency is bounded by safe growth, not the execution batch width. The caller
 must retain the selected finisher until it leaves, prioritize its Ready work,
 and keep one Draft opportunity when that request is between stages.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from itertools import combinations
 
 from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
 
@@ -78,6 +79,59 @@ def progress_after_growth(target_free, draft_free, claims, request_id, *,
         return None
     return progress_sequence(target_free-target, draft_free-draft, projected,
                              margin=margin, progress=progress)
+
+
+@dataclass(frozen=True)
+class ReadyVerifyGrowth:
+    request_id: str
+    tokens: int
+    target_pages: int
+    remaining_output_tokens: int
+
+
+def blocked_ready_progress_handoff(free, claims, offers, *, margin, progress,
+                                   remaining_output_tokens, token_budget):
+    """Pick a shorter completion witness and a jointly safe Verify batch."""
+    if not offers or progress in {row.request_id for row in offers}:
+        return ()
+    if complete_reservations_fit(*free, claims, margin=margin):
+        return ()
+    by_id = {claim.request_id: claim for claim in claims}
+    pinned = by_id[progress]
+    if any(progress_after_growth(*free, claims, row.request_id, target=row.target_pages,
+                                 margin=margin, progress=progress) is not None
+           for row in offers):
+        return ()
+
+    pinned_demand = (pinned.max_target - pinned.target, pinned.max_draft - pinned.draft)
+    witnesses = []
+    for row in offers:
+        claim = by_id[row.request_id]
+        demand = (claim.max_target - claim.target, claim.max_draft - claim.draft)
+        if (0 < row.remaining_output_tokens < remaining_output_tokens
+                and demand[0] <= pinned_demand[0] and demand[1] <= pinned_demand[1]
+                and demand != pinned_demand):
+            witnesses.append(row)
+    witnesses.sort(key=lambda row: row.remaining_output_tokens)
+
+    for width in range(len(offers), 0, -1):
+        for witness in witnesses:
+            others = [row for row in offers if row != witness]
+            for rest in combinations(others, width - 1):
+                rows = (witness, *rest)
+                if sum(row.tokens for row in rows) > token_budget:
+                    continue
+                target_free = free[0] - sum(row.target_pages for row in rows)
+                if target_free < margin:
+                    continue
+                projected = by_id.copy()
+                for row in rows:
+                    claim = by_id[row.request_id]
+                    projected[row.request_id] = replace(claim, target=claim.target + row.target_pages)
+                if progress_sequence(target_free, free[1], projected.values(), margin=margin,
+                                     progress=witness.request_id) is not None:
+                    return tuple(row.request_id for row in rows)
+    return ()
 
 
 def can_refill_with_progress(capacity, active_ids, planned_ids, candidate, *, progress):
