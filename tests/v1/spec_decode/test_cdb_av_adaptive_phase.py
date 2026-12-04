@@ -88,3 +88,23 @@ def test_target_service_estimate_depends_on_observed_prefill_tokens():
     assert model.estimate_target(4, 160) == pytest.approx(.030)
     assert model.estimate_target(4, 512) == pytest.approx(.036)
     assert model.estimate_target(4, 0) == .019
+
+
+def test_cost_comparison_credits_avoiding_an_extra_target_dispatch(monkeypatch):
+    monkeypatch.setattr(phase, "monotonic", lambda: 10.0)
+    now = (("verify", "ready", 3),)
+    later = (*now, ("verify", "carry", 9))
+    monkeypatch.setattr(phase, "preview_target",
+                        lambda queue, status: later if len(status["ready_req_ids"]) == 2 else now)
+    s = SimpleNamespace(max_num_running_reqs=4, requests={"ready": object(), "carry": object()})
+    q = SimpleNamespace(s=s, max_k=8, ready={"ready": {"ready_at": 10.0}}, _online_ready_since={})
+    status = {"active_req_ids": ["carry"], "ready_req_ids": ["ready"], "progress": {"carry": 7}}
+    model = phase.AdaptivePhase("live", compare_dispatch_orders=True)
+    model.draft_time.add((1, False), .03)
+    model.target_time.add((1, False), .02)
+    model.target_time.add((2, False), .021)
+    model.committed.add(2, 3)
+    model.committed.add(8, 8)
+    assert model.choose(q, status, ()) is False
+    model.draft_time.add((1, False), .20)
+    assert model.choose(q, status, ()) is True

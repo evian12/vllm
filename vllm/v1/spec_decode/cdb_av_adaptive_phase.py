@@ -2,6 +2,7 @@
 """Learn the cost and yield of continuing Draft before the next Target batch."""
 
 from functools import partial
+from math import prod
 from time import monotonic, monotonic_ns, time
 
 from vllm.v1.spec_decode.cdb_av_target_preflight import preview_target
@@ -61,9 +62,16 @@ def prefer_target(now_work, now_time, next_work, next_time, draft_time):
     return now_work * (draft_time + next_time) >= next_work * now_time
 
 
+def prefer_separate_target(now_time, future_time, together_time, holding_cost):
+    """Compare two Target dispatch orders serving the same expected work."""
+    return now_time + future_time <= together_time + holding_cost
+
+
 class AdaptivePhase:
-    def __init__(self, mode, *, match_target_selection=False, learn_prefill_cost=False):
+    def __init__(self, mode, *, match_target_selection=False, learn_prefill_cost=False,
+                 compare_dispatch_orders=False):
         self.mode = mode
+        self.compare_dispatch_orders = compare_dispatch_orders
         self._preview_target = (partial(preview_target, match_selection=True)
                                 if match_target_selection else preview_target)
         self.ready_next = Samples()
@@ -216,6 +224,18 @@ class AdaptivePhase:
                 expected_time += fraction * (
                     self.estimate_target(lower + 1, prefill_tokens) - expected_time
                 )
-            if not prefer_target(now_work, now_time, now_work + extra_work, expected_time, draft_time):
+            if self.compare_dispatch_orders:
+                # These Draft rows remain Carry if Target runs now. Draft
+                # service is common to both plans; delaying today's Target
+                # instead charges time to its already executable work.
+                chance_any = 1.0 - prod(survival[rid] for rid in eligible)
+                if chance_any:
+                    extra_rows = expected_rows - len(now)
+                    future_rows = max(1, round(extra_rows / chance_any))
+                    separate_time = chance_any * self.estimate_target(future_rows, 0)
+                    holding_cost = draft_time * now_work / (now_work + extra_work)
+                    if not prefer_separate_target(now_time, separate_time, expected_time, holding_cost):
+                        return False
+            elif not prefer_target(now_work, now_time, now_work + extra_work, expected_time, draft_time):
                 return False
         return True
