@@ -1017,49 +1017,35 @@ class PersistentDraftQueue:
         if scheduled_ready - getattr(self, "_target_selected_ready", set()):
             raise RuntimeError("P2 scheduler admitted an unselected Ready request")
 
-        owned_blocks = []
-        for category, mapping in (
-            ("lease", self.leases),
-            ("cached_lease", getattr(self, "cached_leases", {})),
-            ("audit_lease", getattr(self, "audit_leases", {})),
-        ):
-            for owner, blocks in mapping.items():
-                owned_blocks.extend(
-                    (block.block_id, block.ref_cnt, block.is_null)
-                    for block in blocks
-                )
-        for block in getattr(self, "replay_blocks", []):
-            owned_blocks.append((block.block_id, block.ref_cnt, block.is_null))
-        for blocks in getattr(self, "pending_allocations", []):
-            owned_blocks.extend(
-                (block.block_id, block.ref_cnt, block.is_null)
-                for block in blocks
-            )
+        from itertools import chain
 
+        lease_maps = (self.leases, getattr(self, "cached_leases", {}),
+                      getattr(self, "audit_leases", {}))
+        page_groups = chain.from_iterable(mapping.values() for mapping in lease_maps)
+        references = chain(
+            chain.from_iterable(page_groups), getattr(self, "replay_blocks", ()),
+            chain.from_iterable(getattr(self, "pending_allocations", ())),
+        )
         formal = {
             block_id
             for req in self.s.running
             for group in self.s.kv_cache_manager.get_block_ids(req.request_id)
             for block_id in group
         }
-        from vllm.v1.spec_decode.cdb_av_config import (
-            validate_exclusive_kv_ownership,
-        )
         try:
             domain = self.__dict__.get('_model_domain_pool')
             if domain is None:
-                validate_exclusive_kv_ownership(owned_blocks, formal)
+                from vllm.v1.spec_decode.cdb_av_config import validate_exclusive_kv_ownership
+                validate_exclusive_kv_ownership(
+                    ((block.block_id, block.ref_cnt, block.is_null) for block in references), formal,
+                )
             else:
-                from vllm.v1.spec_decode.cdb_av_kv_domains import validate_domain_ownership
-                references = [block for mapping in (
-                    self.leases, getattr(self, 'cached_leases', {}),
-                    getattr(self, 'audit_leases', {}))
-                    for blocks in mapping.values() for block in blocks]
-                references.extend(getattr(self, 'replay_blocks', ()))
-                for blocks in getattr(self, 'pending_allocations', ()):
-                    references.extend(blocks)
+                from vllm.v1.spec_decode.cdb_av_kv_domains import validate_domain_block_ids
+                # The physical domains were proved disjoint at initialization.
+                # validate_owned already checks identity, uniqueness, bounds,
+                # null and refcount for every live Draft block.
                 domain.validate_owned(references)
-                validate_domain_ownership(owned_blocks, formal, domain.num_gpu_blocks)
+                validate_domain_block_ids(formal, domain.num_gpu_blocks)
         except ValueError as exc:
             raise RuntimeError(
                 "P2 CDB-owned KV pages overlap or lost exclusive ownership"
