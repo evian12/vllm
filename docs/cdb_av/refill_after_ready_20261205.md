@@ -20,3 +20,9 @@ RTX 4090 GPU2、FA2、BF16、seed 42、四行、16-token KV 页、在线相位�
 Qwen 重复运行时，使用相同候选提交以及 `--prepare-refill-after-ready qwen-full` 生成独立复测目录。候选复测为 255.33 tok/s、TTFT P95 518.53 s、交付 ITL P95 88.20 ms。两次候选均值 256.36，低于两次匹配控制均值 262.70 和 Native 259.90。两次候选都在正式测量内观察到零次延后补位，预热累计分别为 161 和 141。正式轮次都完整完成且零 AR、零抢占。
 
 三组 Llama 在各自的匹配 CDB 对照上同时改善吞吐和交付 ITL。Qwen 两次吞吐均低于 Native，正式测量内多出的 Verify Forward 需要与预热差异及实际 CPU 开销分别归因。此版本保留在独立研究分支。Qwen 复测配对文件为 `REFILL_AFTER_READY_PAIRED_qwen-full-repeat_20261205.json`。
+
+## Qwen 预热消融
+
+沿用运行源码，在两个独立进程中使用相同阶段探针，一组仅在正式测量启用候选，另一组也在预热启用。阶段握手在开始正式负载前完成。按原计划分别为 264.98 和 266.74 tok/s，TTFT P95 为 482.09 和 443.93 s，交付 ITL P95 为 84.56 和 84.63 ms。正式测量原位检查本体共 0.302 和 0.136 s，两轮均观察到零次正式补位推迟，预热累计分别为 0 和 126。两轮各完成 128/128、262,144 token，零 AR、零抢占。先前无探针的回退在同阶段探针配对内没有复现，候选保留在独立研究分支。
+
+启动参数、冻结清单和源文件校验位于 `/home/yypan/CDB-AV/results/cdb_qwen_refill_phase_<tag>_20261205`。先运行 `--prepare-qwen-refill-phase <always|measurement> <full|pressure>`，再通过 `--run` 使用空闲交接。配对摘要为同级 `cdb_scheduler_selection_replay_20261204/QWEN_REFILL_PHASE_PAIRED_20261205.json`。
