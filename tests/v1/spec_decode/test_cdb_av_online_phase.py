@@ -249,3 +249,78 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
     assert (queue.leases, queue.draft_wait, queue.ready) == before
     if blocker not in ("narrow", "prefill"):
         assert queue._online_end_reason == "ready_batch"
+
+
+@pytest.mark.parametrize("invalid_open", [False, True])
+def test_worker_fused_open_prepare_keeps_open_before_prepare(invalid_open):
+    calls = []
+    plans = [{"req_id": "r"}]
+    requests = {"r": object()}
+    opened = {"opened": True, "window": 1}
+
+    def open_window(payload, rows):
+        assert rows is requests
+        calls.append("open")
+        if invalid_open:
+            raise RuntimeError("invalid Carry")
+        return opened.copy()
+
+    def prepare(work, rows):
+        assert work is plans and rows is requests
+        calls.append("prepare")
+        return {"prepared": ["r"]}
+
+    session = SimpleNamespace(open_window=open_window, prepare=prepare)
+    runner = SimpleNamespace(_cdb_persistent_session=session, requests=requests)
+    if invalid_open:
+        with pytest.raises(RuntimeError, match="invalid Carry"):
+            cdb_av_persistent.worker_rpc(runner, "p2_open_prepare", {"plans": plans})
+        assert calls == ["open"]
+    else:
+        assert cdb_av_persistent.worker_rpc(runner, "p2_open_prepare", {"plans": plans}) == {
+            **opened, "prepared": ["r"],
+        }
+        assert calls == ["open", "prepare"]
+
+
+@pytest.mark.parametrize("mode", ["fused", "disabled", "audit", "wrong_open", "wrong_plan"])
+def test_open_prepare_uses_both_acks_before_exposing_window(mode):
+    queue = PersistentDraftQueue.__new__(PersistentDraftQueue)
+    queue.window, queue.target_epoch, queue.horizon, queue.max_k = 0, 2, None, 8
+    queue.s = SimpleNamespace(max_num_running_reqs=4, max_num_scheduled_tokens=128)
+    queue.online_phase_enabled, queue._p3_window_open = True, False
+    queue._fuse_open_prepare = mode != "disabled"
+    queue._uses_mixed_prefill = True
+    queue.audit_leases = {"r": object()} if mode == "audit" else {}
+    queue._online_ready_since = {}
+    queue.leases, queue.carry, queue.inflight = {}, {}, {}
+    queue.draft_wait = {"r": object()}
+    queue.reconcile = lambda: None
+    calls, rollback = [], []
+
+    def plan():
+        queue.leases["r"] = [object()]
+        return [{"req_id": "r"}]
+
+    def rpc(operation, payload):
+        calls.append(operation)
+        assert not queue._p3_window_open
+        ack = dict(opened=True, window=2 if mode == "wrong_open" else 1,
+                   horizon=None, capacity=4, max_k=8)
+        if operation == "open":
+            return ack
+        assert payload["plans"] == [{"req_id": "r"}]
+        prepared = [] if mode == "wrong_plan" else ["r"]
+        return {**ack, "prepared": prepared}
+
+    queue.plans, queue.rpc = plan, rpc
+    queue.rollback_plans = lambda ids, reason: rollback.append((ids, reason))
+    if mode.startswith("wrong"):
+        with pytest.raises(RuntimeError, match="acknowledgement mismatch"):
+            queue.begin_window(False)
+        assert not queue._p3_window_open
+        assert rollback == [(["r"], "window_prepare_failed")]
+    else:
+        assert queue.begin_window(False) and queue._p3_window_open
+        assert rollback == []
+    assert calls == (["open", "prepare"] if mode in ("disabled", "audit") else ["open_prepare"])

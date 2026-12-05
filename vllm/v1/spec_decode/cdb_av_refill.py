@@ -42,6 +42,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_defer_refill_for_ready',
     'p2_defer_prefill_budget',
     'p2_window_begin',
+    'p2_fused_open_prepare',
     'p2_target_commit',
     'p2_verified',
     'k_replay_decision',
