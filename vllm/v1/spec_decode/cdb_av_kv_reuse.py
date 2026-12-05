@@ -10,6 +10,7 @@ import json
 import time
 from vllm.logger import init_logger
 from collections import Counter
+from dataclasses import replace
 import torch
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
@@ -1000,6 +1001,90 @@ class ReuseDraftQueue(PersistentDraftQueue):
             require_complete_reservation=True,
         )
 
+    def online_target_reason(self, status, admitted):
+        reason = super().online_target_reason(status, admitted)
+        timings = getattr(self, '_carry_verify_timings', None)
+        if (timings is None or reason != 'ready_wait' or admitted or self.draft_wait
+                or getattr(self, '_draft_extension_pending', None)
+                or self._carry_verify_deferred_window == self.window):
+            return reason
+        active = status['active_req_ids']
+        existing = {rid: len(row['tokens']) for rid, row in self.ready.items()}
+        existing.update((rid, status['progress'][rid]) for rid in status['ready_req_ids'])
+        # HF may end other rows early. Only this subset is guaranteed to
+        # become Ready without changing the Worker stop rule or its K cap.
+        guaranteed = {rid: self.max_k for rid in active
+                      if status['progress'][rid] == self.max_k - 1}
+        capacity = self.s.max_num_running_reqs
+        if (not guaranteed or len(guaranteed) != len(active)
+                or len(existing) + len(guaranteed) != capacity
+                or not timings.should_widen(len(existing), len(guaranteed), len(active))
+                or not self._carry_verify_batch_fits(existing, guaranteed)):
+            return reason
+        self._carry_verify_deferred_window = self.window
+        emit('p2_carry_verify_widen', window=self.window, ready=len(existing),
+             guaranteed=len(guaranteed), active=len(active))
+        return None
+
+    def _carry_verify_batch_fits(self, existing, guaranteed):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        scheduler = self.s
+        if scheduler.use_pp or scheduler.need_mamba_block_aligned_split or self.inflight:
+            return False
+        combined = existing | guaranteed
+        running = {req.request_id: req for req in scheduler.running}
+        owned = self.leases.keys() | self.ready.keys() | self.draft_wait.keys()
+        if not combined.keys() <= running.keys() <= owned:
+            # An unowned RUNNING row can require continued Prefill or recompute.
+            return False
+        budget = scheduler.max_num_scheduled_tokens
+        work = sum(k + 1 for k in combined.values())
+        if work > budget:
+            return False
+
+        claims = self._safe_kv_claims()
+        by_id = {claim.request_id: claim for claim in claims}
+        target_free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        for rid, k in combined.items():
+            request = running[rid]
+            computed = request.num_computed_tokens
+            expected = self.ready[rid]['tokens'] if rid in self.ready else ()
+            if (request.status != RequestStatus.RUNNING or request.is_finished()
+                    or request.has_encoder_inputs or request.num_output_placeholders
+                    or request.num_computed_tokens != request.num_tokens - 1
+                    or tuple(request.spec_token_ids) != tuple(expected)
+                    or not 1 <= k <= self.max_k
+                    or computed + k + 1 > scheduler.max_model_len - 1):
+                return False
+            length = min(computed + k + 1 + scheduler.num_lookahead_tokens, scheduler.max_model_len)
+            pages = (length + self.block_size - 1) // self.block_size
+            claim = by_id[rid]
+            growth = max(0, pages - claim.target)
+            by_id[rid] = replace(claim, target=claim.target + growth)
+            target_free -= growth
+
+        if scheduler.waiting:
+            request = scheduler.waiting.peek_request()
+            if (request.status != RequestStatus.WAITING or request.num_computed_tokens
+                    or request.has_encoder_inputs or request.lora_request is not None):
+                return False
+            threshold = scheduler.scheduler_config.long_prefill_token_threshold
+            prompt_tokens = min(request.num_tokens, threshold or request.num_tokens)
+            if (self.target_refill_demand_allows() and self.target_allocation_fits_kv(
+                    request, min(prompt_tokens, budget - sum(k + 1 for k in existing.values())),
+                    computed=0, lookahead=0)):
+                return False
+            if self._online_mix_waiting_prefill and self.target_allocation_fits_kv(
+                    request, prompt_tokens, computed=0, lookahead=0, require_complete_reservation=True):
+                return False
+
+        margin = 2 * scheduler.max_num_running_reqs
+        return target_free >= margin and progress_sequence(
+            target_free, self.draft_pool.get_num_free_blocks(), by_id.values(),
+            margin=margin, progress=self._live_progress_id(claims),
+        ) is not None
+
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
         scheduler = self.s
@@ -1267,6 +1352,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
             and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
+        self._carry_verify_timings = None
+        if (self.online_phase_enabled and not self._reclaim_ready_rows
+                and os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() == 'hf_confidence'
+                and is_enabled('CDB_AV_CARRY_VERIFY_WIDEN', default=False)):
+            from vllm.v1.spec_decode.cdb_av_online_phase import CarryVerifyTimings
+            self._carry_verify_timings = CarryVerifyTimings()
+            self._carry_verify_deferred_window = None
+            self._carry_verify_batch = None
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
@@ -1347,6 +1440,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        if getattr(self, '_carry_verify_timings', None) is not None:
+            verify = output.scheduled_spec_decode_tokens
+            self._carry_verify_batch = (
+                (time.monotonic_ns(), len(verify), set(verify))
+                if verify and len(verify) == len(output.num_scheduled_tokens) else None
+            )
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -1362,6 +1461,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        batch = getattr(self, '_carry_verify_batch', None)
+        if batch is not None and req.request_id in batch[2]:
+            started, width, pending = batch
+            pending.remove(req.request_id)
+            if not pending:
+                self._carry_verify_timings.observe_verify(width, time.monotonic_ns() - started)
+                self._carry_verify_batch = None
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(
@@ -1602,7 +1708,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if operation == 'prepare' and self.audit_leases:
             self._audit_staged = False
             self._audit_cleanup_safe = False
-        result=super().rpc(operation,payload)
+        timings = getattr(self, '_carry_verify_timings', None)
+        if timings is not None and operation == 'step' and not payload:
+            started = time.monotonic_ns()
+            result = super().rpc(operation, payload)
+            if 'newly_completed_req_ids' in result:
+                timings.observe_draft(result, time.monotonic_ns() - started)
+        else:
+            result=super().rpc(operation,payload)
         if operation == 'prepare':
             expected = [plan['req_id'] for plan in (payload or {}).get('plans', ())]
             if result.get('prepared') != expected:
