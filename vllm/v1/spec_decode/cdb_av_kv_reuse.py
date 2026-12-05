@@ -886,6 +886,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
+        use_overflow = getattr(self, '_ready_overflow_enabled', False)
+        if use_overflow:
+            self._ready_overflow_offered = ()
         if (getattr(self, '_reclaim_ready_rows', False)
                 and len(ready_ids) > 1
                 and len(set(running_ids).difference(occupied)) > capacity
@@ -912,7 +915,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
+        if use_overflow and len(selected) == capacity and len(ready_ids) > capacity:
+            return self._offer_ready_overflow(selected, ready_ids, occupied, token_budget)
         return selected
+
+    def _offer_ready_overflow(self, selected, ready_ids, occupied, token_budget):
+        scheduler = self.s
+        if (scheduler.use_pp or scheduler.need_mamba_block_aligned_split
+                or token_budget is None or token_budget < len(selected) * (self.max_k + 1)):
+            return selected
+        ready = set(ready_ids)
+        if any(req.request_id not in ready and req.request_id not in occupied
+               for req in scheduler.running):
+            # Continued Prefill or recompute needs its original Target opportunity.
+            return selected
+        selected_set = set(selected)
+        overflow = tuple(rid for rid in ready_ids if rid not in selected_set and rid not in occupied)
+        if not overflow:
+            return selected
+        overflow_rank = {rid: index + 1 for index, rid in enumerate(overflow)}
+        # Stable sort leaves the original four in completion-proof order.
+        # Published overflow rows are only attempted when a real slot remains.
+        scheduler.running.sort(key=lambda req: (
+            0 if req.request_id in selected_set else overflow_rank.get(req.request_id, len(overflow) + 1)
+        ))
+        self._ready_overflow_offered = overflow
+        return (*selected, *overflow)
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -1267,6 +1295,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
             and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
+        self._ready_overflow_enabled = (
+            self.online_phase_enabled and self.progress_kv_enabled
+            and not self._reclaim_ready_rows
+            and is_enabled('CDB_AV_READY_OVERFLOW', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
@@ -1347,6 +1379,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        overflow = getattr(self, '_ready_overflow_offered', ())
+        if overflow:
+            rows = [rid for rid in overflow if rid in output.scheduled_spec_decode_tokens]
+            if rows:
+                emit('p2_ready_overflow_verify', window=self.window, selected=rows)
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
