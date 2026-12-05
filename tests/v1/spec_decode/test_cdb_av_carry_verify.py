@@ -26,6 +26,7 @@ def test_joint_widen_compares_the_same_rows_and_requires_samples():
 @pytest.mark.parametrize('case, defer', [
     ('valid', True), ('token', False), ('pages', False), ('prefill', False),
     ('not_at_cap', False), ('draft_wait', False), ('extension', False),
+    ('cap_subset', True), ('cap_subset_union_pages', False),
 ])
 def test_only_jointly_feasible_carry_and_ready_defer_target(monkeypatch, case, defer):
     monkeypatch.setattr(PersistentDraftQueue, 'online_target_reason', lambda *args: 'ready_wait')
@@ -35,20 +36,22 @@ def test_only_jointly_feasible_carry_and_ready_defer_target(monkeypatch, case, d
     queue.block_size = 16
     queue._carry_verify_deferred_window = None
     queue._carry_verify_timings = CarryVerifyTimings()
-    queue._carry_verify_timings.draft[1] = (4, 1)
+    queue._carry_verify_timings.draft = {1: (4, 1), 2: (4, 1)}
     queue._carry_verify_timings.verify = {1: (18, 1), 3: (21, 1), 4: (22, 1)}
     queue._online_mix_waiting_prefill = False
     queue.ready = {'a': {'tokens': [1, 2]}}
-    queue.leases = {rid: [] for rid in ('b', 'c', 'd')}
+    active = ['d', 'e'] if case.startswith('cap_subset') else ['d']
+    queue.leases = {rid: [] for rid in ('b', 'c', *active)}
     queue.draft_wait = {'e': None} if case == 'draft_wait' else {}
     queue._draft_extension_pending = object() if case == 'extension' else None
     queue.inflight = {}
-    pool = SimpleNamespace(get_num_free_blocks=lambda: 8 if case == 'pages' else 50)
+    target_free = {'pages': 8, 'cap_subset_union_pages': 12}.get(case, 50)
+    pool = SimpleNamespace(get_num_free_blocks=lambda: target_free)
     requests = [SimpleNamespace(
         request_id=rid, status=RequestStatus.RUNNING, is_finished=lambda: False,
         has_encoder_inputs=False, num_output_placeholders=0, num_computed_tokens=15,
         num_tokens=16, spec_token_ids=[1, 2] if rid == 'a' else [],
-    ) for rid in ('a', 'b', 'c', 'd')]
+    ) for rid in ('a', 'b', 'c', *active)]
     new = SimpleNamespace(status=RequestStatus.WAITING, num_computed_tokens=0, num_tokens=32,
                           has_encoder_inputs=False, lora_request=None)
     queue.s = SimpleNamespace(
@@ -63,8 +66,8 @@ def test_only_jointly_feasible_carry_and_ready_defer_target(monkeypatch, case, d
     queue._safe_kv_claims = lambda: [KVClaim(req.request_id, 1, 2, 4, 4) for req in requests]
     queue.target_refill_demand_allows = lambda: True
     queue.target_allocation_fits_kv = lambda *args, **kwargs: True
-    status = {'active_req_ids': ['d'], 'ready_req_ids': ['b', 'c'],
-              'progress': {'b': 2, 'c': 4, 'd': 6 if case == 'not_at_cap' else 7}}
+    status = {'active_req_ids': active, 'ready_req_ids': ['b', 'c'],
+              'progress': {'b': 2, 'c': 4, 'd': 6 if case == 'not_at_cap' else 7, 'e': 5}}
     assert (queue.online_target_reason(status, []) is None) is defer
     assert queue.online_target_reason(status, []) == 'ready_wait'
-    assert set(queue.ready) == {'a'} and set(queue.leases) == {'b', 'c', 'd'}
+    assert set(queue.ready) == {'a'} and set(queue.leases) == {'b', 'c', *active}

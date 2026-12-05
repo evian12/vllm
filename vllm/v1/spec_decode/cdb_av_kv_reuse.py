@@ -1016,31 +1016,34 @@ class ReuseDraftQueue(PersistentDraftQueue):
         guaranteed = {rid: self.max_k for rid in active
                       if status['progress'][rid] == self.max_k - 1}
         capacity = self.s.max_num_running_reqs
-        if (not guaranteed or len(guaranteed) != len(active)
-                or len(existing) + len(guaranteed) != capacity
-                or not timings.should_widen(len(existing), len(guaranteed), len(active))
-                or not self._carry_verify_batch_fits(existing, guaranteed)):
+        missing = capacity - len(existing)
+        if (not 0 < missing <= len(guaranteed)
+                or not timings.should_widen(len(existing), missing, len(active))
+                or not self._carry_verify_batch_fits(existing, active, missing)):
             return reason
         self._carry_verify_deferred_window = self.window
         emit('p2_carry_verify_widen', window=self.window, ready=len(existing),
              guaranteed=len(guaranteed), active=len(active))
         return None
 
-    def _carry_verify_batch_fits(self, existing, guaranteed):
+    def _carry_verify_batch_fits(self, existing, active, missing):
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         scheduler = self.s
         if scheduler.use_pp or scheduler.need_mamba_block_aligned_split or self.inflight:
             return False
-        combined = existing | guaranteed
+        # Other active rows can also finish on the next HF observation. Hold
+        # page headroom for the union of possible completions so any subset
+        # chosen by the normal Ready order remains feasible.
+        combined = existing | dict.fromkeys(active, self.max_k)
         running = {req.request_id: req for req in scheduler.running}
         owned = self.leases.keys() | self.ready.keys() | self.draft_wait.keys()
         if not combined.keys() <= running.keys() <= owned:
             # An unowned RUNNING row can require continued Prefill or recompute.
             return False
         budget = scheduler.max_num_scheduled_tokens
-        work = sum(k + 1 for k in combined.values())
-        if work > budget:
+        current_work = sum(k + 1 for k in existing.values())
+        if current_work + missing * (self.max_k + 1) > budget:
             return False
 
         claims = self._safe_kv_claims()
@@ -1072,7 +1075,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             threshold = scheduler.scheduler_config.long_prefill_token_threshold
             prompt_tokens = min(request.num_tokens, threshold or request.num_tokens)
             if (self.target_refill_demand_allows() and self.target_allocation_fits_kv(
-                    request, min(prompt_tokens, budget - sum(k + 1 for k in existing.values())),
+                    request, min(prompt_tokens, budget - current_work),
                     computed=0, lookahead=0)):
                 return False
             if self._online_mix_waiting_prefill and self.target_allocation_fits_kv(
