@@ -81,6 +81,23 @@ def progress_after_growth(target_free, draft_free, claims, request_id, *,
                              margin=margin, progress=progress)
 
 
+def classify_rejected_growth(target_free, draft_free, claims, request_id, *,
+                             target=0, draft=0, margin, progress):
+    """Explain a failed pinned proof without making any allocation."""
+    if target > target_free or draft > draft_free:
+        return "immediate_shortage"
+    options = dict(target=target, draft=draft)
+    if progress is not None and progress_after_growth(
+            target_free, draft_free, claims, request_id,
+            margin=margin, progress=None, **options) is not None:
+        return "alternate_safe_order"
+    if margin and progress_after_growth(
+            target_free, draft_free, claims, request_id,
+            margin=0, progress=None, **options) is not None:
+        return "depends_on_reserved_margin"
+    return "no_finish_order"
+
+
 @dataclass(frozen=True)
 class ReadyVerifyGrowth:
     request_id: str

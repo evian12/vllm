@@ -1097,6 +1097,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
         return True
 
+    def _record_kv_denial(self, stage, target_free, draft_free, claims,
+                          request_id, *, target=0, draft=0, margin, progress):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import classify_rejected_growth
+        reason = classify_rejected_growth(
+            target_free, draft_free, claims, request_id,
+            target=target, draft=draft, margin=margin, progress=progress)
+        emit(f'p2_kv_denied_{stage}_{reason}')
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1121,17 +1129,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # resident and the new Prefill fully reserved in both domains.
             if require_complete_reservation:
                 if not complete_reservations_fit(target_free, draft_free, claims, margin=margin):
+                    if getattr(self, '_kv_rejection_audit', False):
+                        emit('p2_kv_denied_mixed_prefill_complete_reservation')
                     return False
             elif (waiting_admission and self.s.running
                     and getattr(self, '_preserve_prefill_kv_headroom', False)
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
                     and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
+                if getattr(self, '_kv_rejection_audit', False):
+                    emit('p2_kv_denied_waiting_prefill_cohort')
                 return False
+            target_growth = max(0, pages - claim.target)
+            progress = self._live_progress_id(claims)
             order = progress_after_growth(
                 target_free, draft_free, claims, request.request_id,
-                target=max(0, pages-claim.target), margin=margin,
-                progress=self._live_progress_id(claims))
+                target=target_growth, margin=margin, progress=progress)
+            if order is None and getattr(self, '_kv_rejection_audit', False):
+                stage = 'prefill' if not request.num_output_tokens else 'target_running'
+                if request.request_id in self.ready:
+                    stage = 'ready'
+                self._record_kv_denial(
+                    stage, target_free, draft_free, claims, request.request_id,
+                    target=target_growth, margin=margin, progress=progress)
         elif self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
             order = domain_sequence_after_growth(
@@ -1153,11 +1173,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
             claims = self._safe_kv_claims()
-            return progress_after_growth(
-                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                self.draft_pool.get_num_free_blocks(), claims, request.request_id,
-                draft=extra, margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims)) is not None
+            target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+            draft_free = self.draft_pool.get_num_free_blocks()
+            margin = 2 * self.s.max_num_running_reqs
+            progress = self._live_progress_id(claims)
+            order = progress_after_growth(
+                target_free, draft_free, claims, request.request_id,
+                draft=extra, margin=margin, progress=progress)
+            if order is None and getattr(self, '_kv_rejection_audit', False):
+                self._record_kv_denial(
+                    'draft', target_free, draft_free, claims, request.request_id,
+                    draft=extra, margin=margin, progress=progress)
+            return order is not None
         if self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
             return domain_sequence_after_growth(
@@ -1263,6 +1290,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        self._kv_rejection_audit = is_enabled('CDB_AV_KV_REJECTION_AUDIT', default=False)
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
@@ -1526,8 +1554,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             n=(req.num_tokens+cap+self.block_size-1)//self.block_size
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
-            if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
-                self.discard_cached([rid] if cached else [],'capacity_fallback');continue
+            draft_free = pool.get_num_free_blocks()
+            pages_needed = extra + (n if audit else 0)
+            if draft_free < pages_needed + 2 * self.s.max_num_running_reqs:
+                if getattr(self, '_kv_rejection_audit', False):
+                    reason = 'immediate_shortage' if draft_free < pages_needed else 'reserved_margin'
+                    emit(f'p2_kv_denied_draft_before_proof_{reason}')
+                self.discard_cached([rid] if cached else [], 'capacity_fallback')
+                continue
 
             if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
                 continue

@@ -67,9 +67,11 @@ def emit(event, **data):
     # The opt-in performance mode retains cumulative Worker evidence while
     # avoiding one JSON log record per Target/Draft step. Detailed mode is
     # unchanged and remains the default for correctness audits.
+    summary_event = (event in _REFILL_SUMMARY_EVENTS
+                     or event.startswith('p2_kv_denied_'))
     if (os.getenv('CDB_AV_LOW_LOG', '0') == '1'
             and os.getenv('CDB_AV_REFILL_TRACE', '0') != '1'):
-        if event in _REFILL_SUMMARY_EVENTS:
+        if summary_event:
             _LOW_LOG_COUNTS[event] += 1
             _LOW_LOG_COUNTS['__total__'] += 1
             if event == 'ready':
@@ -98,7 +100,7 @@ def emit(event, **data):
     # serializing every intermediate GPU step into the server log.
     if (
         os.getenv('CDB_AV_REFILL_TRACE', '0') == '1'
-        or event in _REFILL_SUMMARY_EVENTS
+        or summary_event
     ):
         logger.info('[CDB_REFILL] %s', json.dumps(dict(event=event, **data)))
 

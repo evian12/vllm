@@ -11,6 +11,7 @@ from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_safe_sequence
 from vllm.v1.spec_decode.cdb_av_kv_progress import (
     progress_sequence, progress_after_growth, can_refill_with_progress,
     select_progress_ready, complete_reservations_fit, has_refill_demand,
+    classify_rejected_growth,
 )
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
@@ -66,6 +67,21 @@ def test_unknown_pin_and_overclaim_rejected():
     claims=[KVClaim('pin',1,1,4,4)]
     with pytest.raises(ValueError):progress_sequence(4,4,claims,margin=0,progress='missing')
     with pytest.raises(ValueError):progress_after_growth(4,4,claims,'pin',target=4,margin=0,progress='pin')
+
+
+@pytest.mark.parametrize(("free", "target", "margin", "reason"), [
+    ((0, 3), 1, 0, "immediate_shortage"),
+    ((3, 3), 1, 0, "alternate_safe_order"),
+    ((3, 3), 1, 3, "depends_on_reserved_margin"),
+    ((1, 0), 1, 0, "no_finish_order"),
+])
+def test_classifies_denied_growth_without_changing_claims(free, target, margin, reason):
+    claims = (KVClaim('pin', 1, 1, 4, 4), KVClaim('other', 3, 3, 4, 4))
+    assert progress_after_growth(*free, claims, 'other', target=target,
+                                 margin=margin, progress='pin') is None
+    assert classify_rejected_growth(*free, claims, 'other', target=target,
+                                    margin=margin, progress='pin') == reason
+    assert claims[1].target == 3
 
 
 def test_refill_retains_finisher_opportunity_without_global_residency_bound():
