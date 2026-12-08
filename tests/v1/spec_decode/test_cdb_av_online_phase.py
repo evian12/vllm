@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from transformers import OPTConfig
@@ -10,7 +11,8 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
-from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
 from vllm.v1.spec_decode.cdb_av_persistent import (
     PersistentDraftQueue,
@@ -191,3 +193,86 @@ def test_engine_skips_empty_target_dispatch_while_draft_owns_phase(monkeypatch):
     )
     assert EngineCore.step(engine) == ({}, False)
     assert calls == ["reconcile", "aborts"]
+
+
+
+@pytest.mark.parametrize("worker_ready", [False, True])
+@pytest.mark.parametrize(
+    ("target_pages", "waiting", "carry", "enabled", "shadow", "expected"),
+    [
+        (9, False, True, True, False, None),
+        (10, False, True, True, False, "ready_wait"),
+        (9, True, True, True, False, "ready_wait"),
+        (9, False, False, True, False, "draft_drained"),
+        (9, False, True, False, False, "ready_wait"),
+        (9, False, True, False, True, "ready_wait"),
+    ],
+)
+def test_online_phase_only_skips_target_with_no_offer_and_real_draft(
+    monkeypatch, target_pages, waiting, carry, enabled, shadow, expected, worker_ready,
+):
+    monkeypatch.setattr(cdb_av_persistent.time, "monotonic", lambda: 2.0)
+    rows = [SimpleNamespace(
+        request_id=rid, status=RequestStatus.RUNNING, is_finished=lambda: False,
+        has_encoder_inputs=False, num_output_placeholders=0, num_computed_tokens=29,
+        num_tokens=30, spec_token_ids=[1, 2, 3] if rid == "ready" and not worker_ready else [],
+        num_output_tokens=8,
+    ) for rid in (("ready", "carry") if carry else ("ready",))]
+    claims = [KVClaim(row.request_id, 2, 2, 4, 4) for row in rows]
+    manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: target_pages),
+        allocate_slots=Mock(side_effect=AssertionError("phase preview allocated KV")),
+    )
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = SimpleNamespace(
+        use_pp=False, need_mamba_block_aligned_split=False, running=rows, waiting=["prefill"] if waiting else [],
+        max_num_running_reqs=4, max_num_scheduled_tokens=64, max_model_len=512,
+        num_lookahead_tokens=8, kv_cache_manager=manager,
+    )
+    queue._kv_reservation_policy = "domain_refill"
+    queue._target_work_gate, queue._target_work_shadow = enabled, shadow
+    queue.max_k, queue.block_size = 8, 16
+    queue._online_ready_since, queue._online_ready_wait = {"ready": 1.0}, .05
+    queue._online_last_target, queue._online_prefill_wait = 2.0, .1
+    queue._model_domain_pool = SimpleNamespace(get_num_free_blocks=lambda: 10)
+    queue._safe_kv_claims = lambda: claims
+    queue.ready = {"ready": {"tokens": [1, 2, 3], "ready_at": 1.0}}
+    queue.leases = {"carry": []} if carry else {}
+    queue.inflight, queue.draft_wait, queue.window, queue._p3_steps = {}, {}, 1, 1
+    status = {"ready_req_ids": (), "active_req_ids": ("carry",) if carry else ()}
+    if worker_ready:
+        queue.ready.clear()
+        queue.leases["ready"] = []
+        status.update(ready_req_ids=("ready",), progress={"ready": 3})
+    assert queue.online_target_reason(status, ()) == expected
+    if shadow:
+        assert queue._target_work_pending == ("ready_wait", "verify_blocked")
+    assert [claim.target for claim in claims] == [2] * len(rows)
+    assert rows[0].spec_token_ids == ([] if worker_ready else [1, 2, 3])
+    manager.allocate_slots.assert_not_called()
+
+
+
+def test_target_work_prefill_proof_matches_waiting_head_guard():
+    from vllm.v1.spec_decode.cdb_av_online_phase import waiting_prefill_is_blocked
+
+    request = SimpleNamespace(
+        request_id="waiting", status=RequestStatus.WAITING, is_finished=lambda: False,
+        num_computed_tokens=0, num_output_tokens=0, has_encoder_inputs=False,
+        lora_request=None,
+    )
+    claims = [KVClaim("waiting", 0, 0, 6, 6)]
+    queue = SimpleNamespace(
+        _preserve_prefill_kv_headroom=True,
+        _safe_kv_claims=Mock(return_value=claims),
+        _prefill_cohort_fits=Mock(side_effect=[False, True]),
+        s=SimpleNamespace(
+            connector=None, ec_connector=None, running=[],
+            kv_cache_manager=SimpleNamespace(enable_caching=False),
+            scheduler_config=SimpleNamespace(policy="fcfs"),
+            waiting=SimpleNamespace(peek_request=lambda: request),
+        ),
+    )
+    assert waiting_prefill_is_blocked(queue, (10, 10))
+    queue._prefill_cohort_fits.assert_called_once_with(request, claims, 10, 10)
+    assert not waiting_prefill_is_blocked(queue, (20, 20))

@@ -39,6 +39,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_target_coalesce',
     'target_ready_select',
     'p2_ready_progress_handoff',
+    'p2_phase_empty_target_avoided',
     'p2_defer_prefill_budget',
     'p2_window_begin',
     'p2_target_commit',
@@ -69,8 +70,11 @@ def emit(event, **data):
     # unchanged and remains the default for correctness audits.
     if (os.getenv('CDB_AV_LOW_LOG', '0') == '1'
             and os.getenv('CDB_AV_REFILL_TRACE', '0') != '1'):
-        if event in _REFILL_SUMMARY_EVENTS:
-            _LOW_LOG_COUNTS[event] += 1
+        if event in _REFILL_SUMMARY_EVENTS or event == "p2_target_work_shadow":
+            key = event
+            if event == "p2_target_work_shadow":
+                key = f"{event}:{data['reason']}:{data['offer']}:{data['outcome']}"
+            _LOW_LOG_COUNTS[key] += 1
             _LOW_LOG_COUNTS['__total__'] += 1
             if event == 'ready':
                 _LOW_LOG_K[data['k_actual']] += 1

@@ -415,6 +415,8 @@ class PersistentDraftQueue:
             self._online_last_target = -float("inf")
             self._online_target_verify_rows = 0
             self._online_ready_since = {}
+            self._target_work_gate = is_enabled("CDB_AV_TARGET_WORK_GATE", default=False)
+            self._target_work_shadow = is_enabled("CDB_AV_TARGET_WORK_SHADOW", default=False)
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -793,6 +795,7 @@ class PersistentDraftQueue:
 
     def reset(self):
         """Reset persistent Draft state with ownership-safe cleanup."""
+        self.__dict__.pop("_target_work_pending", None)
 
         pool = self.draft_pool
 
@@ -1054,6 +1057,13 @@ class PersistentDraftQueue:
             raise RuntimeError("P2 scheduled a frozen Draft/Ready request")
 
         if getattr(self, "online_phase_enabled", False):
+            if getattr(self, "_target_work_shadow", False):
+                prediction = self.__dict__.pop("_target_work_pending", None)
+                if prediction is not None:
+                    reason, opportunity = prediction
+                    outcome = ("verify" if scheduled_ready else
+                               "other" if output.num_scheduled_tokens else "empty")
+                    emit("p2_target_work_shadow", reason=reason, offer=opportunity, outcome=outcome)
             self._online_last_target = time.monotonic()
             self._online_target_verify_rows = len(scheduled_ready)
             emit("p2_online_target", window=self.window, verify=len(scheduled_ready),
@@ -1309,6 +1319,17 @@ class PersistentDraftQueue:
             ready_wait=now - min(ready_times, default=now),
             ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
         )
+        shadow = getattr(self, "_target_work_shadow", False)
+        if reason and draft_rows and (shadow or getattr(self, "_target_work_gate", False)):
+            from vllm.v1.spec_decode.cdb_av_online_phase import target_opportunity
+
+            opportunity = target_opportunity(self, status, admitted)
+            if shadow:
+                self._target_work_pending = (reason, opportunity)
+            elif opportunity in ("no_ready", "verify_blocked"):
+                emit("p2_phase_empty_target_avoided", reason=reason, opportunity=opportunity,
+                     window=self.window, draft_rows=draft_rows, ready_rows=len(ready_times))
+                return None
         if reason is not None:
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
