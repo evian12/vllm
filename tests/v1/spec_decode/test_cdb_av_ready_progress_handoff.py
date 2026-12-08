@@ -22,11 +22,22 @@ def test_handoff_proves_combined_pages_and_token_budget():
     assert blocked_ready_progress_handoff((6, 7), claims, offers, token_budget=7, **kwargs) == ('a',)
     assert blocked_ready_progress_handoff((6, 7), claims, offers, token_budget=5, **kwargs) == ()
     assert blocked_ready_progress_handoff((7, 7), claims, offers, token_budget=13, **kwargs) == ()
+    assert blocked_ready_progress_handoff(
+        (6, 7), claims, offers, token_budget=13, margin=2, progress='pin',
+        remaining_output_tokens=12,
+    ) == ()
     assert [claim.target for claim in claims] == [5, 5, 5]
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path, enabled):
+@pytest.mark.parametrize(('enabled', 'live_handoff'), [
+    (False, False), (True, False), (True, True),
+])
+def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(
+    tmp_path, monkeypatch, enabled, live_handoff,
+):
+    events = []
+    monkeypatch.setattr('vllm.v1.spec_decode.cdb_av_kv_reuse.emit',
+                        lambda event, **_: events.append(event))
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
     scheduler = create_scheduler(
         model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
@@ -49,6 +60,8 @@ def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path,
     pin, = create_requests(num_requests=1, num_tokens=16, max_tokens=96, req_ids=['pin'])
     ready = create_requests(num_requests=3, num_tokens=16, max_tokens=48, req_ids=['a', 'b', 'c'])
     queue._kv_progress_request_id = pin.request_id
+    if live_handoff:
+        queue._ready_progress_handoff = pin.request_id
     for request in (pin, *ready):
         scheduler.kv_cache_manager.allocate_slots(request, 32)
         draft_blocks = queue.draft_pool.get_new_blocks(2)
@@ -73,3 +86,4 @@ def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path,
     assert len(queue.leases[pin.request_id]) == 2 and not batch.preempted_req_ids
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (11 if enabled else 14)
     assert queue.draft_pool.get_num_free_blocks() == 14
+    assert events.count('p2_ready_progress_repeat_handoff') == int(live_handoff)

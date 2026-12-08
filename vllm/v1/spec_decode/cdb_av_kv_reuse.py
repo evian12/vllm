@@ -924,8 +924,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return ()
         scheduler = self.s
         running = {request.request_id: request for request in scheduler.running}
-        if (progress not in running or getattr(self, '_ready_progress_handoff', None) in running
-                or scheduler.use_pp or scheduler.need_mamba_block_aligned_split):
+        if (progress not in running or scheduler.use_pp
+                or scheduler.need_mamba_block_aligned_split):
             return ()
         claims = self._safe_kv_claims()
         by_id = {claim.request_id: claim for claim in claims}
@@ -967,11 +967,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         winner = handoff[0]
         # No placement or ownership changes before the Scheduler's allocation.
-        # Retain this completion witness until it leaves the resident set.
+        # Each handoff strictly decreases the live witness's remaining output.
+        # Actual progress only decreases it further, bounding the number of
+        # handoffs before a witness leaves the resident set.
+        repeat = getattr(self, '_ready_progress_handoff', None) == progress
         self._kv_progress_request_id = self._ready_progress_handoff = winner
         scheduler.running.sort(key=lambda request: request.request_id != winner)
         emit('p2_ready_progress_handoff', window=self.window, previous=progress,
              winner=winner, selected=handoff)
+        if repeat:
+            emit('p2_ready_progress_repeat_handoff', window=self.window, previous=progress,
+                 winner=winner, selected=handoff)
         return handoff
 
     def online_prefill_fits(self, verify, occupied, token_budget):
