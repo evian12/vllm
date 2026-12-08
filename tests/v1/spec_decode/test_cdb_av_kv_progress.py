@@ -46,6 +46,29 @@ def test_pinned_sequence_matches_independent_permutation_oracle():
         assert (progress_sequence(*free,claims,margin=margin,progress=pin) is not None)==oracle(free,claims,margin,pin)
 
 
+def test_growth_matches_materialized_claims_and_permutation_oracle():
+    rng = random.Random(4213)
+    for _ in range(2000):
+        claims = [KVClaim(str(i), rng.randrange(5), rng.randrange(5), 4, 4)
+                  for i in range(rng.randrange(1, 6))]
+        first = rng.choice(claims)
+        grown = rng.choice(claims)
+        free = (rng.randrange(12), rng.randrange(12))
+        margin = rng.randrange(4)
+        for target, draft in ((0, 0), (4-grown.target, 4-grown.draft)):
+            order = progress_after_growth(*free, claims, grown.request_id,
+                                          target=target, draft=draft,
+                                          margin=margin, progress=first.request_id)
+            projected = [replace(claim, target=claim.target+target, draft=claim.draft+draft)
+                         if claim is grown else claim for claim in claims]
+            after = (free[0]-target, free[1]-draft)
+            feasible = min(after) >= 0 and oracle(after, projected, margin, first.request_id)
+            assert (order is not None) == feasible
+            if order is not None:
+                assert order == progress_sequence(*after, projected, margin=margin,
+                                                  progress=first.request_id)
+
+
 def test_ordinary_banker_may_change_finisher_but_pinned_growth_cannot():
     claims=[KVClaim('pin',1,1,4,4),KVClaim('other',3,3,4,4)]
     assert progress_sequence(3,3,claims,margin=0,progress='pin')==('pin','other')

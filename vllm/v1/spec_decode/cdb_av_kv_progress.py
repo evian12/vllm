@@ -48,14 +48,16 @@ def progress_sequence(target_free, draft_free, claims, *, margin, progress=None)
         if progress not in order:
             raise ValueError('Progress request requires exactly one live claim')
         return (progress, *[rid for rid in order if rid != progress])
-    # Validate resources and identities even if a pinned request cannot finish.
-    ordinary = domain_safe_sequence(target_free, draft_free, claims, margin=margin)
-    if progress is None or ordinary is None:
-        return ordinary
-    selected = [c for c in claims if c.request_id == progress]
-    if len(selected) != 1:
+    if progress is None:
+        return domain_safe_sequence(target_free, draft_free, claims, margin=margin)
+    first = next((c for c in claims if c.request_id == progress), None)
+    if first is None:
+        # Preserve the old result for a stale pin on an infeasible ledger.
+        if domain_safe_sequence(target_free, draft_free, claims, margin=margin) is None:
+            return None
         raise ValueError('Progress request requires exactly one live claim')
-    first = selected[0]
+    # A feasible pin only adds its held pages to each pool. The completion
+    # proof for the resulting state also proves the full pinned sequence.
     if (first.max_target-first.target > target_free-margin
             or first.max_draft-first.draft > draft_free-margin):
         return None
@@ -73,6 +75,9 @@ def progress_after_growth(target_free, draft_free, claims, request_id, *,
     claims = list(claims)
     if sum(c.request_id == request_id for c in claims) != 1:
         raise ValueError('Progress growth requires one known claim')
+    if not target and not draft:
+        return progress_sequence(target_free, draft_free, claims,
+                                 margin=margin, progress=progress)
     projected = [replace(c, target=c.target+target, draft=c.draft+draft)
                  if c.request_id == request_id else c for c in claims]
     if target > target_free or draft > draft_free:
