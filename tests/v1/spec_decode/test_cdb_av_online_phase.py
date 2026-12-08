@@ -10,7 +10,7 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
-from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
 from vllm.v1.spec_decode.cdb_av_persistent import (
     PersistentDraftQueue,
@@ -191,3 +191,61 @@ def test_engine_skips_empty_target_dispatch_while_draft_owns_phase(monkeypatch):
     )
     assert EngineCore.step(engine) == ({}, False)
     assert calls == ["reconcile", "aborts"]
+
+
+@pytest.mark.parametrize("blocker", [None, "disabled", "narrow", "budget", "kv", "prefill"])
+def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, blocker):
+    monkeypatch.setenv("CDB_AV_INTRA_WINDOW", "1")
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._kv_reservation_policy = "domain_refill"
+    queue._defer_refill_for_ready = blocker != "disabled"
+    queue.online_phase_enabled = queue._p3_window_open = True
+    queue._uses_mixed_prefill = True
+    queue._p3_steps = 0
+    queue.horizon = None
+    queue.window, queue.max_k = 1, 8
+    queue._online_last_target = 0.0
+    queue._online_prefill_wait = queue._online_ready_wait = 60.0
+    queue._online_ready_since = {}
+    queue.inflight, queue.carry = {}, {}
+    queue.draft_wait = {"waiting": object()}
+    queue._complete_domain_reservations_fit = lambda: blocker != "kv"
+    queue.reconcile = lambda: None
+
+    ready = ["r1", "r2", "r3"]
+    active = ["carry"]
+    if blocker == "narrow":
+        active.append(ready.pop())
+    queue.leases = dict.fromkeys(active + ready, (1,))
+    queue.ready = {"published": {"tokens": [7], "ready_at": cdb_av_persistent.time.monotonic()}}
+    running = [
+        SimpleNamespace(request_id=rid, status=RequestStatus.RUNNING,
+                        is_finished=lambda: False, num_tokens=17, num_output_tokens=1,
+                        num_computed_tokens=16, has_encoder_inputs=False,
+                        num_output_placeholders=0, spec_token_ids=[7] if rid == "published" else [])
+        for rid in ("published", "r1", "r2", "r3", "carry", "waiting")
+    ]
+    if blocker == "prefill":
+        running.append(SimpleNamespace(request_id="continued", num_output_tokens=0, arrival_time=0))
+    queue.s = SimpleNamespace(running=running, waiting=[], use_pp=False, max_model_len=512,
+                              need_mamba_block_aligned_split=False, max_num_running_reqs=4,
+                              max_num_scheduled_tokens=35 if blocker == "budget" else 1024)
+    calls = []
+
+    def rpc(operation):
+        assert operation == "step"
+        return dict(window=1, steps_completed=1, remaining_steps=None, pending=True, done=False,
+                    active_req_ids=active, ready_req_ids=ready,
+                    progress=dict.fromkeys(queue.leases, 2), slots=4 - len(active))
+
+    def plans():
+        calls.append("plans")
+        return []
+
+    queue.rpc, queue.plans = rpc, plans
+    before = queue.leases.copy(), queue.draft_wait.copy(), queue.ready.copy()
+    assert queue.advance_one_step()
+    assert calls == ([] if blocker is None else ["plans"])
+    assert (queue.leases, queue.draft_wait, queue.ready) == before
+    if blocker not in ("narrow", "prefill"):
+        assert queue._online_end_reason == "ready_batch"
