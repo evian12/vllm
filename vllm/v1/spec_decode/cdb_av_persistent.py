@@ -415,6 +415,7 @@ class PersistentDraftQueue:
             self._online_last_target = -float("inf")
             self._online_target_verify_rows = 0
             self._online_ready_since = {}
+            self._phase_offer_shadow = is_enabled("CDB_AV_PHASE_OFFER_SHADOW", default=False)
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
@@ -793,6 +794,7 @@ class PersistentDraftQueue:
 
     def reset(self):
         """Reset persistent Draft state with ownership-safe cleanup."""
+        self.__dict__.pop("_phase_offer_pending", None)
 
         pool = self.draft_pool
 
@@ -1054,6 +1056,12 @@ class PersistentDraftQueue:
             raise RuntimeError("P2 scheduled a frozen Draft/Ready request")
 
         if getattr(self, "online_phase_enabled", False):
+            phase_offer = self.__dict__.pop("_phase_offer_pending", None)
+            if phase_offer is not None:
+                reason, offer = phase_offer
+                outcome = ("verify" if scheduled_ready else
+                           "other" if output.num_scheduled_tokens else "empty")
+                emit("p2_phase_offer_shadow", reason=reason, offer=offer, outcome=outcome)
             self._online_last_target = time.monotonic()
             self._online_target_verify_rows = len(scheduled_ready)
             emit("p2_online_target", window=self.window, verify=len(scheduled_ready),
@@ -1310,10 +1318,16 @@ class PersistentDraftQueue:
             ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
         )
         if reason is not None:
+            if getattr(self, "_phase_offer_shadow", False):
+                self.observe_target_opportunity(reason, status)
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
                  queued_prefill=len(self.s.waiting), queued_draft=len(self.draft_wait))
         return reason
+
+    def observe_target_opportunity(self, reason, status=None):
+        from vllm.v1.spec_decode.cdb_av_online_phase import shadow_target_opportunity
+        self._phase_offer_pending = (reason, shadow_target_opportunity(self, status))
 
     def online_continue_target(self):
         if not self._online_target_verify_rows or not self.ready:
@@ -1710,6 +1724,8 @@ class PersistentDraftQueue:
                 if online:
                     self.reconcile()
                     if model_executed and self.online_continue_target():
+                        if getattr(self, "_phase_offer_shadow", False):
+                            self.observe_target_opportunity("continue_target")
                         return
                 if not self.begin_window(model_executed):
                     return

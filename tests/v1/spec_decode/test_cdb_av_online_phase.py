@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from transformers import OPTConfig
@@ -11,7 +12,11 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
-from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_online_phase import (
+    shadow_target_opportunity,
+    target_reason,
+)
 from vllm.v1.spec_decode.cdb_av_persistent import (
     PersistentDraftQueue,
     PersistentDraftSession,
@@ -249,3 +254,40 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
     assert (queue.leases, queue.draft_wait, queue.ready) == before
     if blocker not in ("narrow", "prefill"):
         assert queue._online_end_reason == "ready_batch"
+
+
+@pytest.mark.parametrize("published", [True, False])
+@pytest.mark.parametrize(
+    ("target_pages", "waiting", "budget", "expected"),
+    [(10, False, 64, "verify_offer"), (9, False, 64, "verify_blocked"),
+     (9, True, 64, "unknown"), (10, False, 3, "verify_blocked")],
+)
+def test_phase_shadow_uses_current_tokens_and_pages_without_allocation(
+    published, target_pages, waiting, budget, expected,
+):
+    request = SimpleNamespace(
+        request_id="row", status=RequestStatus.RUNNING, is_finished=lambda: False,
+        has_encoder_inputs=False, num_output_placeholders=0, num_computed_tokens=29,
+        num_tokens=30, spec_token_ids=[1, 2, 3] if published else [],
+    )
+    ready = {"row": {"tokens": [1, 2, 3]}} if published else {}
+    status = None if published else {"ready_req_ids": ["row"], "progress": {"row": 3}}
+    manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: target_pages),
+        allocate_slots=Mock(side_effect=AssertionError("shadow allocated a block")),
+    )
+    scheduler = SimpleNamespace(
+        use_pp=False, need_mamba_block_aligned_split=False, running=[request], waiting=waiting,
+        max_num_running_reqs=4, max_num_scheduled_tokens=budget, max_model_len=512,
+        num_lookahead_tokens=8, kv_cache_manager=manager,
+    )
+    claims = (KVClaim("row", 2, 2, 4, 4),)
+    queue = SimpleNamespace(
+        s=scheduler, progress_kv_enabled=True, inflight={}, ready=ready,
+        leases={} if published else {"row": []}, draft_wait={}, max_k=8, block_size=16,
+        draft_pool=SimpleNamespace(get_num_free_blocks=lambda: 10), _safe_kv_claims=lambda: claims,
+    )
+    assert shadow_target_opportunity(queue, status) == expected
+    assert request.spec_token_ids == ([1, 2, 3] if published else [])
+    assert claims[0].target == 2
+    manager.allocate_slots.assert_not_called()
