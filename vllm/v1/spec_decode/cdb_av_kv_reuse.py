@@ -770,10 +770,11 @@ class ReuseDraftSession(PersistentDraftSession):
             status['draft_extension_offers'] = self._fresh_extension_offers
         return status
 
-    def boundary(self, *, online_window=None, online_step=None):
+    def boundary(self, *, online_window=None, online_step=None, carry_verify=None):
+        promoted = carry_verify[0] if carry_verify is not None else None
         done = {
             rid: m for rid, m in self.members.items()
-            if m['ready']
+            if m['ready'] or rid == promoted
         }
 
         # Validate all ready entries before parent removes them.
@@ -784,11 +785,19 @@ class ReuseDraftSession(PersistentDraftSession):
             if m['kv_inputs'] != m['prefix'] + m['tokens'][:-1]:
                 raise RuntimeError('Wrong KV input lineage')
 
-        result = (super().boundary() if online_step is None
-                  else super().boundary(online_window=online_window,
-                                        online_step=online_step))
+        if carry_verify is not None:
+            result = super().boundary(online_window=online_window, online_step=online_step,
+                                      carry_verify=carry_verify)
+        elif online_step is not None:
+            result = super().boundary(online_window=online_window, online_step=online_step)
+        else:
+            result = super().boundary()
 
         # Transfer cache ownership only after successful parent boundary.
+        if promoted is not None:
+            record = next(row for row in result["records"] if row["req_id"] == promoted)
+            done[promoted]["ready"] = True
+            done[promoted]["ready_at"] = record["ready_at"]
         self.cached.update(done)
         return result
 
@@ -879,6 +888,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=self._complete_domain_reservations_fit())
 
+    def choose_carry_to_verify(self, status):
+        from vllm.v1.spec_decode.cdb_av_online_phase import waiting_prefill_is_blocked
+
+        scheduler = self.s
+        if scheduler.waiting and not waiting_prefill_is_blocked(self, (
+                scheduler.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks())):
+            return None
+        progress = getattr(self, "_kv_progress_request_id", None)
+        active = set(status["active_req_ids"])
+        for request in sorted(scheduler.running, key=lambda row: row.request_id != progress):
+            rid = request.request_id
+            count = status["progress"].get(rid, 0)
+            if (rid in active and rid in self.leases and 0 < count < self.max_k
+                    and self._carry_verify_fits(request, count)):
+                return rid, count
+        return None
+
+    def _carry_verify_fits(self, request, count):
+        tokens = count + 1
+        return (request.status == RequestStatus.RUNNING and not request.is_finished()
+                and not request.has_encoder_inputs and not request.num_output_placeholders
+                and request.num_computed_tokens == request.num_tokens - 1
+                and request.num_computed_tokens + tokens < self.s.max_model_len
+                and tokens <= self.s.max_num_scheduled_tokens
+                and self.target_allocation_fits_kv(request, tokens))
+
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
@@ -908,6 +944,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             handoff = self._blocked_ready_progress_handoff(selected, occupied, token_budget)
             if handoff:
                 return handoff
+        fallback = getattr(self, "_carry_verify_target", None)
+        if fallback in self.ready and fallback not in selected:
+            if any(self._carry_verify_fits(self.s.requests[rid], len(self.ready[rid]["tokens"]))
+                   for rid in selected):
+                return selected
+            count = len(self.ready[fallback]["tokens"])
+            if (token_budget is not None and count+1 <= token_budget
+                    and self._carry_verify_fits(self.s.requests[fallback], count)):
+                return (fallback,)
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):

@@ -7,10 +7,13 @@ import pytest
 from transformers import OPTConfig
 
 from tests.v1.core.utils import create_requests, create_scheduler
+from vllm import SamplingParams
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
+from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
@@ -276,3 +279,102 @@ def test_target_work_prefill_proof_matches_waiting_head_guard():
     assert waiting_prefill_is_blocked(queue, (10, 10))
     queue._prefill_cohort_fits.assert_called_once_with(request, claims, 10, 10)
     assert not waiting_prefill_is_blocked(queue, (20, 20))
+
+
+
+def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(tmp_path, monkeypatch):
+    monkeypatch.setenv("CDB_AV_CARRY_VALIDATE", "0")
+    monkeypatch.setattr(cdb_av_persistent.torch.cuda, "synchronize", lambda device: None)
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+        max_model_len=512, num_blocks=23, skip_tokenizer_init=True,
+    )
+    scheduler.num_lookahead_tokens = 8
+    scheduler.num_spec_tokens = 8
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    scheduler._cdb_p2 = queue
+    queue.window, queue.target_epoch, queue._p3_steps, queue.horizon = 1, 0, 3, None
+    queue.max_k, queue.block_size = 8, 16
+    queue._kv_reservation_policy = "domain_refill"
+    queue.online_phase_enabled, queue._p3_window_open = True, True
+    queue._carry_verify_fallback, queue.draft_wait_enabled = True, True
+    queue._online_ready_since, queue._online_ready_wait = {}, .05
+    queue._online_last_target, queue._online_prefill_wait = 0, .1
+    queue._model_domain_pool = DraftDomainBlockPool(23, False, 16)
+    queue.leases, queue.inflight, queue.draft_wait, queue.contexts = {}, {}, {}, {}
+    queue.cached_leases, queue.ready, queue.carry, queue.commits = {}, {}, {}, {}
+    queue.audit_leases, queue.replay_blocks, queue.pending_allocations = {}, [], []
+    queue.acceptance_replay, queue.request_average = None, None
+    queue._uses_mixed_prefill, queue._draft_wait_fallbacks = True, {}
+
+    pin, = create_requests(num_requests=1, num_tokens=16, max_tokens=96, req_ids=["carry"])
+    blocked = create_requests(num_requests=3, num_tokens=16, max_tokens=128, req_ids=["a", "b", "c"])
+    queue._kv_progress_request_id = pin.request_id
+    drafts = [5, 6]
+    for req in (pin, *blocked):
+        req.sampling_params = SamplingParams(temperature=0, max_tokens=req.max_tokens)
+        scheduler.kv_cache_manager.allocate_slots(req, 32)
+        blocks = queue.draft_pool.get_new_blocks(2)
+        req.append_output_token_ids([42] * (1 if req is pin else 16))
+        req.num_computed_tokens = req.num_tokens - 1
+        req.status = RequestStatus.RUNNING
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+        if req is pin:
+            queue.leases[req.request_id] = blocks
+            queue.contexts[req.request_id] = {
+                "context": {"context_tokens": len(prefix), "fingerprint": token_fingerprint(prefix)},
+                "computed": req.num_computed_tokens,
+            }
+        else:
+            req.spec_token_ids = drafts.copy()
+            queue.ready[req.request_id] = {"tokens": drafts.copy(), "ready_at": 0.0}
+            queue.cached_leases[req.request_id] = blocks
+
+    prefix = list(pin.prompt_token_ids) + list(pin.output_token_ids)
+    session = ReuseDraftSession.__new__(ReuseDraftSession)
+    session.initialized, session.done, session.horizon = True, False, None
+    session.window, session.target_epoch, session.steps_completed = 1, 0, 3
+    session.cached, session.kv_snapshots, session.pending_prefill = {}, {}, []
+    session.active = [pin.request_id]
+    session.p = SimpleNamespace(device="cpu")
+    session.members = {pin.request_id: {
+        "ready": False, "cap": 8, "progress": 2, "tokens": drafts,
+        "prefix": prefix, "kv_inputs": prefix + drafts[:-1],
+        "context_tokens": len(prefix), "fingerprint": token_fingerprint(prefix),
+        "origin_window": 1,
+    }}
+    queue.rpc = lambda op, payload: session.boundary(**payload) if op == "boundary" else None
+
+    status = {"active_req_ids": (pin.request_id,), "ready_req_ids": (),
+              "progress": {pin.request_id: len(drafts)}}
+    queue._online_end_reason = queue.online_target_reason(status, ())
+    assert queue._online_end_reason == "ready_wait"
+    assert queue._carry_verify_pending[0] == (pin.request_id, 2)
+    queue.finish_window()
+    assert not session.active and not queue.carry and not queue.leases
+    assert session.cached[pin.request_id]["kv_inputs"] == prefix + drafts[:-1]
+    assert queue.ready[pin.request_id]["tokens"] == drafts
+
+    output = scheduler.schedule()
+    assert output.scheduled_spec_decode_tokens == {pin.request_id: drafts}
+    assert not output.preempted_req_ids
+    queue.before_target(output)
+    assert pin.request_id in queue.inflight and pin.request_id not in queue.ready
+    scheduler.update_from_output(output, ModelRunnerOutput(
+        req_ids=[pin.request_id], req_id_to_index={pin.request_id: 0},
+        sampled_token_ids=[[drafts[0], 9]], logprobs=None,
+        prompt_logprobs_dict={}, pooler_output=[],
+    ))
+    queue.refresh_draft_wait()
+    assert queue.draft_wait[pin.request_id]["context"] == {
+        "context_tokens": len(prefix) + 2,
+        "fingerprint": token_fingerprint(prefix + [drafts[0], 9]),
+    }
+    assert pin.request_id not in queue.inflight and pin.request_id not in queue.carry
+    assert queue.commits[pin.request_id]["generated"] == [drafts[0], 9]
+    assert queue.commits[pin.request_id]["accepted"] == 1
+    assert list(pin.output_token_ids) == [42, drafts[0], 9]

@@ -213,7 +213,7 @@ class PersistentDraftSession(RefillSession):
             result.append(kv.index_select(1, ids).contiguous().view(torch.uint8).clone())
         return result
 
-    def boundary(self, *, online_window=None, online_step=None):
+    def boundary(self, *, online_window=None, online_step=None, carry_verify=None):
         if not self.initialized or self.done:
             raise RuntimeError("P2 Worker boundary requires an active Draft window")
         if self.horizon is None:
@@ -226,6 +226,16 @@ class PersistentDraftSession(RefillSession):
                 f"P2 Worker boundary requires exactly H={self.horizon} steps "
                 f"(completed {self.steps_completed})"
             )
+        promoted = None
+        if carry_verify is not None:
+            promoted, count = carry_verify
+            member = self.members.get(promoted)
+            if (online_step is None or member is None or promoted not in self.active
+                    or member['ready'] or 'prefill_cursor' in member
+                    or type(count) is not int or not 0 < count < member['cap']
+                    or member['progress'] != count or len(member['tokens']) != count):
+                raise RuntimeError("P2 invalid Carry Verify ticket")
+
         # Synchronize before mutating live Member ownership.
         torch.cuda.synchronize(self.p.device)
 
@@ -234,8 +244,9 @@ class PersistentDraftSession(RefillSession):
         ready_ids = set()
 
         for rid, m in self.members.items():
-            if m['ready']:
+            if m['ready'] or rid == promoted:
                 ready_ids.add(rid)
+                ready_at = now if rid == promoted else m['ready_at']
                 records.append(dict(
                     req_id=rid,
                     tokens=list(m['tokens']),
@@ -243,8 +254,8 @@ class PersistentDraftSession(RefillSession):
                     fingerprint=m['fingerprint'],
                     window=self.window,
                     origin_window=m['origin_window'],
-                    ready_at=m['ready_at'],
-                    ready_wait=now-m['ready_at'],
+                    ready_at=ready_at,
+                    ready_wait=now-ready_at,
                 ))
 
         # Stage snapshots before changing the live dictionaries.
@@ -257,7 +268,8 @@ class PersistentDraftSession(RefillSession):
             rid: snapshot(m)
             for rid, m in next_members.items()
         }
-        if set(self.active_member_ids()) != set(next_members):
+        next_active = [rid for rid in self.active if rid != promoted]
+        if set(self.active_member_ids()) - {promoted} != set(next_members):
             raise RuntimeError("P2 Worker Active/Carry boundary mismatch")
 
         next_kv_snapshots = self.kv_snapshots
@@ -269,6 +281,7 @@ class PersistentDraftSession(RefillSession):
 
         # Commit only after synchronization and snapshot creation succeed.
         self.members = next_members
+        self.active = next_active
         self.suspended = next_suspended
         self.kv_snapshots = next_kv_snapshots
 
@@ -291,6 +304,8 @@ class PersistentDraftSession(RefillSession):
         result = {'records': records, 'carry': self.suspended}
         if online_step is not None:
             result.update(online_window=self.window, online_step=online_step)
+        if carry_verify is not None:
+            result["carry_verify"] = carry_verify
         return result
 
     def drop(self, ids):
@@ -371,6 +386,10 @@ def worker_rpc(runner, operation, payload):
         return session.step()
     if operation == 'p2_boundary':
         if 'online_step' in payload:
+            if 'carry_verify' in payload:
+                return session.boundary(online_window=payload['online_window'],
+                                        online_step=payload['online_step'],
+                                        carry_verify=payload['carry_verify'])
             return session.boundary(online_window=payload['online_window'],
                                     online_step=payload['online_step'])
         return session.boundary()
@@ -416,6 +435,7 @@ class PersistentDraftQueue:
             self._online_target_verify_rows = 0
             self._online_ready_since = {}
             self._target_work_gate = is_enabled("CDB_AV_TARGET_WORK_GATE", default=False)
+            self._carry_verify_fallback = is_enabled("CDB_AV_CARRY_VERIFY_FALLBACK", default=False)
             self._target_work_shadow = is_enabled("CDB_AV_TARGET_WORK_SHADOW", default=False)
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
@@ -796,6 +816,8 @@ class PersistentDraftQueue:
     def reset(self):
         """Reset persistent Draft state with ownership-safe cleanup."""
         self.__dict__.pop("_target_work_pending", None)
+        self.__dict__.pop("_carry_verify_pending", None)
+        self.__dict__.pop("_carry_verify_target", None)
 
         pool = self.draft_pool
 
@@ -1009,6 +1031,8 @@ class PersistentDraftQueue:
                     if spec_token_ids is not None:
                         spec_token_ids.clear()
                 self.ready.pop(rid)
+                if rid == getattr(self, "_carry_verify_target", None):
+                    self.__dict__.pop("_carry_verify_target", None)
                 emit('p2_ready_invalidated', window=self.window, req_id=rid)
 
     def before_target(self, output):
@@ -1078,6 +1102,9 @@ class PersistentDraftQueue:
             record = self.ready.pop(rid, None)
             if record is None or record["tokens"] != drafts:
                 raise RuntimeError("P2 missing/duplicate Ready handoff")
+            if rid == getattr(self, "_carry_verify_target", None):
+                emit("p2_carry_verify_scheduled", request=rid, proposals=len(drafts))
+                self.__dict__.pop("_carry_verify_target", None)
             if RefillQueue.context(self.s.requests[rid]) != {
                 "context_tokens": record["context_tokens"],
                 "fingerprint": record["fingerprint"],
@@ -1132,6 +1159,9 @@ class PersistentDraftQueue:
                     window=None if record is None else record["window"],
                 )
             return
+        if record.get("carry_verify"):
+            emit("p2_carry_verify_committed", request=req.request_id,
+                 proposals=len(drafts), accepted=accepted)
         emit('p2_verified', target_epoch=self.target_epoch, req_id=req.request_id,
              window=record['window'], drafts=drafts, generated=generated,
              accepted=accepted, fingerprint=record['fingerprint'],
@@ -1320,16 +1350,22 @@ class PersistentDraftQueue:
             ready_wait_limit=self._online_ready_wait, prefill_due=prefill_due,
         )
         shadow = getattr(self, "_target_work_shadow", False)
-        if reason and draft_rows and (shadow or getattr(self, "_target_work_gate", False)):
+        gate = getattr(self, "_target_work_gate", False)
+        carry_verify = getattr(self, "_carry_verify_fallback", False)
+        if reason and draft_rows and (shadow or gate or carry_verify):
             from vllm.v1.spec_decode.cdb_av_online_phase import target_opportunity
 
             opportunity = target_opportunity(self, status, admitted)
             if shadow:
                 self._target_work_pending = (reason, opportunity)
             elif opportunity in ("no_ready", "verify_blocked"):
-                emit("p2_phase_empty_target_avoided", reason=reason, opportunity=opportunity,
-                     window=self.window, draft_rows=draft_rows, ready_rows=len(ready_times))
-                return None
+                ticket = self.choose_carry_to_verify(status) if carry_verify else None
+                if ticket is not None:
+                    self._carry_verify_pending = (ticket, status, tuple(admitted))
+                elif gate or carry_verify:
+                    emit("p2_phase_empty_target_avoided", reason=reason, opportunity=opportunity,
+                         window=self.window, draft_rows=draft_rows, ready_rows=len(ready_times))
+                    return None
         if reason is not None:
             emit("p2_online_draft_to_target", window=self.window, steps=self._p3_steps,
                  reason=reason, draft_rows=draft_rows, ready_rows=len(ready_times),
@@ -1612,10 +1648,23 @@ class PersistentDraftQueue:
         # Reconcile aborts/preemptions and re-check frozen context provenance
         # immediately before the Worker commits its H-boundary partition.
         self.reconcile()
-        result = (self.rpc("boundary", {"online_window": self.window,
-                                        "online_step": self._p3_steps})
-                  if online else self.rpc("boundary"))
+        payload = {"online_window": self.window, "online_step": self._p3_steps} if online else {}
+        pending = self.__dict__.pop("_carry_verify_pending", None)
+        if pending is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import target_opportunity
+
+            ticket, status, admitted = pending
+            if (target_opportunity(self, status, admitted) in ("no_ready", "verify_blocked")
+                    and self.choose_carry_to_verify(status) == ticket):
+                payload["carry_verify"] = ticket
+        result = self.rpc("boundary", payload) if online else self.rpc("boundary")
         records = result["records"]
+        ticket = payload.get("carry_verify")
+        if ticket is not None:
+            if (tuple(result.get("carry_verify", ())) != ticket
+                    or not any(record["req_id"] == ticket[0] and len(record["tokens"]) == ticket[1]
+                               for record in records)):
+                raise RuntimeError("P2 Carry Verify boundary acknowledgement mismatch")
         self._worker_boundary_ready_ids = {
             record["req_id"]
             for record in records
@@ -1689,7 +1738,12 @@ class PersistentDraftQueue:
         for record in records:
             self.ready[record["req_id"]] = record
         for record in records:
-            self.release(record["req_id"], "ready_acknowledged")
+            rid = record["req_id"]
+            self.release(rid, "ready_acknowledged")
+            if ticket is not None and rid == ticket[0]:
+                record["carry_verify"] = True
+                self._carry_verify_target = rid
+                emit("p2_carry_verify_prepared", request=rid, proposals=ticket[1])
             emit("p2_handoff", **record)
 
         if set(self.carry) != set(self.leases):
