@@ -1039,16 +1039,59 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                   pages(end+self.max_k)))
         return claims
 
+    def _prefer_natural_finisher(self, free, claims, order, margin):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            complete_reservations_fit, progress_sequence,
+        )
+
+        if (len(order) < 2 or not self.s.waiting
+                or complete_reservations_fit(*free, claims, margin=margin)):
+            return order
+
+        original = order[0]
+        running = {request.request_id: request for request in self.s.running}
+        by_id = {claim.request_id: claim for claim in claims}
+        old = running[original]
+        old_remaining = old.max_tokens - old.num_output_tokens
+        continuing = self.ready.keys() | self.carry.keys()
+        choices = []
+        for rid in continuing & running.keys():
+            request = running[rid]
+            claim = by_id[rid]
+            remaining = request.max_tokens - request.num_output_tokens
+            if (request.status == RequestStatus.RUNNING
+                    and 0 < remaining < old_remaining
+                    and claim.target >= by_id[original].target):
+                choices.append((remaining, -claim.target, rid))
+
+        # This is the first proof for a new finisher. The selected request
+        # must still admit a complete finish order at the current balances.
+        for remaining, negative_target, rid in sorted(choices):
+            alternative = progress_sequence(*free, claims, margin=margin, progress=rid)
+            if alternative is not None:
+                active = self._natural_finisher_choice == 'on'
+                logger.info('[CDB_NATURAL_KV_FINISHER] %s', json.dumps(dict(
+                    committed=active, previous_choice=original, choice=rid,
+                    previous_remaining=old_remaining, remaining=remaining,
+                    previous_target_pages=by_id[original].target,
+                    target_pages=-negative_target, window=self.window,
+                    at_ns=time.monotonic_ns())))
+                return alternative if active else order
+        return order
+
     def _safe_kv_order(self):
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
             claims = self._safe_kv_claims()
-            order = progress_sequence(
-                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims))
+            free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    self.draft_pool.get_num_free_blocks())
+            margin = 2 * self.s.max_num_running_reqs
+            progress = self._live_progress_id(claims)
+            order = progress_sequence(*free, claims, margin=margin, progress=progress)
+            if (order and progress is None
+                    and getattr(self, '_natural_finisher_choice', 'off') != 'off'):
+                order = self._prefer_natural_finisher(free, claims, order, margin)
             if order is not None:
                 self._kv_progress_request_id = order[0] if order else None
         elif self.model_domains_enabled:
@@ -1263,6 +1306,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
+        if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
+            raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows

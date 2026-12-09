@@ -73,3 +73,57 @@ def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path,
     assert len(queue.leases[pin.request_id]) == 2 and not batch.preempted_req_ids
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (11 if enabled else 14)
     assert queue.draft_pool.get_num_free_blocks() == 14
+
+
+@pytest.mark.parametrize(('mode', 'prior', 'waiting', 'approved', 'expected'), [
+    ('off', 'gone', True, True, 'long'),
+    ('shadow', 'gone', True, True, 'long'),
+    ('on', 'gone', True, True, 'short'),
+    ('on', 'long', True, True, 'long'),
+    ('on', 'gone', False, True, 'long'),
+    ('on', 'gone', True, False, 'long'),
+])
+def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior,
+                                                 waiting, approved, expected):
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+        max_model_len=512, num_blocks=23, skip_tokenizer_init=True,
+    )
+    scheduler.num_lookahead_tokens = 8
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    queue.window = 1
+    queue.block_size = 16
+    queue.max_k = 8
+    queue._kv_reservation_policy = 'domain_refill'
+    queue._natural_finisher_choice = mode
+    queue._kv_progress_request_id = prior
+    queue._model_domain_pool = DraftDomainBlockPool(23, False, 16)
+    queue.leases, queue.cached_leases, queue.ready, queue.carry = {}, {}, {}, {}
+
+    long, = create_requests(num_requests=1, num_tokens=16, max_tokens=96, req_ids=['long'])
+    other = create_requests(num_requests=3, num_tokens=16, max_tokens=48, req_ids=['short', 'b', 'c'])
+    for request in (long, *other):
+        scheduler.kv_cache_manager.allocate_slots(request, 32)
+        blocks = queue.draft_pool.get_new_blocks(2)
+        request.append_output_token_ids([42] * (1 if request is long else 16))
+        request.num_computed_tokens = request.num_tokens - 1
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+        queue.leases[request.request_id] = blocks
+    if approved:
+        queue.carry['short'] = {'progress': 1}
+    if waiting:
+        fresh, = create_requests(num_requests=1, num_tokens=16, max_tokens=16, req_ids=['waiting'])
+        scheduler.add_request(fresh)
+
+    claims = queue._safe_kv_claims()
+    assert queue._safe_kv_order()[expected] == 0
+    assert queue._kv_progress_request_id == expected
+    assert queue._safe_kv_claims() == claims
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 14
+    assert queue.draft_pool.get_num_free_blocks() == 14
+    queue.carry['b'] = {'progress': 1}
+    assert queue._safe_kv_order()[expected] == 0
