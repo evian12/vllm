@@ -169,14 +169,23 @@ def test_gpu_shadow_stays_cpu_with_cuda_default_device(monkeypatch):
 
 
 @pytest.mark.parametrize('blocks,seqs,qlens,slots', CASES)
-def test_packed_draft_step_has_exact_aligned_fields(blocks, seqs, qlens, slots):
+@pytest.mark.parametrize('staged', [False, True])
+def test_packed_draft_step_has_exact_aligned_fields(blocks, seqs, qlens, slots, staged):
     ids = list(range(sum(qlens)))
     positions = [position + 512 for position in ids]
     last = [sum(qlens[:i + 1]) - 1 for i in range(len(qlens))]
     expected = packed_metadata_tensors(blocks, seqs, qlens, slots, 'cpu')
     expected.update(ids=torch.tensor(ids, dtype=torch.int32),
                     positions=torch.tensor(positions), last_indices=torch.tensor(last))
-    fields = packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last, 'cpu')
+    uploads = []
+
+    def upload(payload):
+        uploads.append(len(payload))
+        return torch.frombuffer(payload, dtype=torch.int64).clone()
+
+    fields = packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last, 'cpu',
+                                 upload=upload if staged else None)
+    assert len(uploads) == int(staged)
     for name, reference in expected.items():
         actual = fields[name]
         assert (actual.shape, actual.dtype, actual.stride()) == (

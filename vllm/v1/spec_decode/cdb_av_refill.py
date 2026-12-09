@@ -195,9 +195,10 @@ class RefillSession:
             # A larger bound is verified only for the existing FA2 builder.
             validate_ragged_graph_backend(8, self.builder)
         self.block_size = self.builder.kv_cache_spec.block_size
-        from vllm.v1.spec_decode.cdb_av_inputs import get_input_stager
+        from vllm.v1.spec_decode.cdb_av_inputs import get_input_stager, get_packed_step_stager
         self._packed_step = os.getenv('CDB_EXPERIMENT_DRAFT_PACKED_STEP') == '1'
         self._input_stager = None if self._packed_step else get_input_stager(proposer)
+        self._packed_step_stager = get_packed_step_stager(proposer) if self._packed_step else None
         self.policy = os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower()
         self.threshold = float(os.getenv('CDB_AV_HF_THRESHOLD', '0.4'))
         if self.policy not in ('manual', 'hf_confidence', 'replay_acceptance',
@@ -791,7 +792,8 @@ class RefillSession:
                 context_tokens=len(prompt), fingerprint=m['fingerprint'], blocks=blocks,
                 kv_valid_upto=count, next_position=m['next_position'], cap=m['cap'])
 
-    def _audit_packed_step(self, fields, ids, positions, blocks, seqs, qlens, slots, last):
+    def _audit_packed_step(self, fields, ids, positions, blocks, seqs, qlens, slots, last,
+                           *, asynchronous_upload=False):
         if os.getenv('CDB_EXPERIMENT_DRAFT_PACKED_STEP_AUDIT') != '1':
             return
         checks = getattr(self.p, '_cdb_packed_step_audits', 0)
@@ -814,7 +816,8 @@ class RefillSession:
         self.p._cdb_packed_step_audits = checks + 1
         logger.info('[CDB_PACKED_STEP_AUDIT] %s', json.dumps(dict(
             check=checks + 1, width=len(blocks), query_lengths=qlens,
-            block_width=fields['block_table_tensor'].shape[1], byte_exact=True)))
+            block_width=fields['block_table_tensor'].shape[1], byte_exact=True,
+            asynchronous_upload=asynchronous_upload)))
 
     def step(self):
         if self.window is None or self.done:
@@ -907,10 +910,14 @@ class RefillSession:
                         and profiler.has_capacity else None)
                 if packed:
                     from vllm.v1.spec_decode.cdb_av_metadata import packed_step_tensors
+                    transfer = getattr(self, '_packed_step_stager', None)
+                    upload = transfer.upload_packed_step if transfer is not None and not pending else None
                     fields = packed_step_tensors(ids_cpu, positions_cpu, block_rows, seqs,
-                                                 qlens, slots, last_indices, self.p.device)
+                                                 qlens, slots, last_indices, self.p.device,
+                                                 upload=upload)
                     self._audit_packed_step(fields, ids_cpu, positions_cpu, block_rows,
-                                            seqs, qlens, slots, last_indices)
+                                            seqs, qlens, slots, last_indices,
+                                            asynchronous_upload=upload is not None)
                 else:
                     fields = stager.pack(ids_cpu,positions_cpu,block_rows,seqs,
                                          qlens,slots,last_indices)

@@ -119,6 +119,57 @@ def test_cpu_device_stager_rejected_without_cuda():
     with pytest.raises(ValueError):PinnedDraftInputStager('cpu')
 
 
+def test_packed_upload_keeps_first_source_until_its_copy_event(monkeypatch):
+    pending = []
+    empty = torch.empty
+    copy = torch.Tensor.copy_
+
+    class CopyEvent:
+        def __init__(self, **kwargs):
+            self.copy = None
+
+        def record(self, stream):
+            assert self.copy is None
+            self.copy = pending.pop()
+
+        def query(self):
+            return self.copy is None
+
+        def synchronize(self):
+            dst, src = self.copy
+            copy(dst, src)
+            self.copy = None
+
+    def cpu_empty(size, *, dtype, device, **kwargs):
+        return empty(size, dtype=dtype, device='cpu')
+
+    def postpone(dst, src, *, non_blocking):
+        assert non_blocking
+        pending.append((dst, src))
+        return dst
+
+    monkeypatch.setattr(torch.cuda, 'Event', CopyEvent)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: object())
+    monkeypatch.setattr(torch, 'empty', cpu_empty)
+    monkeypatch.setattr(torch.Tensor, 'copy_', postpone)
+    stager = PinnedDraftInputStager('cuda:0', max_context=4096)
+    first = stager.upload_packed_step(bytearray(struct.pack('=q', 17)))
+    second = stager.upload_packed_step(bytearray(struct.pack('=2q', 81, 79)))
+    assert first.tolist() == [17]
+    assert stager.calls == 2 and stager.source_waits == 1 and stager.growths == 1
+    stager.event.synchronize()
+    assert second.tolist() == [81, 79]
+    assert first.data_ptr() != second.data_ptr()
+    with pytest.raises(ValueError):
+        stager.upload_packed_step(bytearray(7))
+    stager.event.record = lambda stream: pytest.fail('lost DMA completion fence')
+    with pytest.raises(pytest.fail.Exception):
+        stager.upload_packed_step(bytearray(8))
+    with pytest.raises(RuntimeError, match='poisoned'):
+        stager.upload_packed_step(bytearray(8))
+
+
 GPU = pytest.mark.skipif(os.getenv('CDB_PINNED_GPU_TEST')!='1',
                         reason='explicit isolated CUDA reservation required')
 

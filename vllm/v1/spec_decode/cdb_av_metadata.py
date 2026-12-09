@@ -50,7 +50,8 @@ def packed_metadata_tensors(blocks, seqs, qlens, slots, device):
     )
 
 
-def packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last_indices, device):
+def packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last_indices,
+                        device, *, upload=None):
     """Upload the exact mixed Draft inputs and FA2 metadata in one transfer."""
     nr, n = len(blocks), len(ids)
     if not nr or not n or len(seqs) != nr or len(qlens) != nr or any(not row for row in blocks):
@@ -88,8 +89,8 @@ def packed_step_tensors(ids, positions, blocks, seqs, qlens, slots, last_indices
     payload = bytearray(pack(f"={len(ints)}i", *ints))
     payload.extend(pack(f"={len(longs)}q", *longs))
     host = torch.frombuffer(payload, dtype=torch.int64)
-    # The blocking copy protects fresh CPU storage without a DMA reuse fence.
-    gpu = host.to(device, copy=True)
+    # The shadow always retains per-call bytes, even when the CUDA source is reused.
+    gpu = host.to(device, copy=True) if upload is None else upload(payload)
     int_words = len(ints) // 2
     fields32 = gpu[:int_words].view(torch.int32)
     fields64 = gpu[int_words:]

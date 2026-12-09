@@ -90,13 +90,13 @@ def encode_input_plan(plan, destination, *, clear=True):
         struct.pack_into(f"={len(f.values)}{f.code}",view,f.offset,*f.values)
 
 
-def validate_staging_scope(cfg):
+def validate_staging_scope(cfg, *, max_context=1024):
     pc = cfg.parallel_config
     if (not cfg.model_config.enforce_eager
             or cfg.model_config.dtype != torch.bfloat16
             or cfg.scheduler_config.async_scheduling
             or cfg.scheduler_config.max_num_seqs != 4
-            or not 1 <= cfg.model_config.max_model_len <= 1024
+            or not 1 <= cfg.model_config.max_model_len <= max_context
             or cfg.lora_config is not None
             or getattr(cfg.model_config, "enable_sleep_mode", False)
             or any(type(x) is not int or x != 1 for x in (pc.tensor_parallel_size,
@@ -134,55 +134,75 @@ class PinnedDraftInputStager:
         self.failed = False
         self.calls = self.source_waits = self.growths = self.bytes_copied = 0
 
-    def pack(self, ids, positions, blocks, seqs, qlens, slots, last_indices):
+    def _check_source(self):
         if self.failed:
             raise RuntimeError("Pinned input stager poisoned by failed CUDA copy")
         if threading.get_ident() != self.owner:
             raise RuntimeError("Pinned input stager used by another thread")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Host input staging cannot run inside CUDA capture")
-        plan = make_input_plan(ids,positions,blocks,seqs,qlens,slots,last_indices,
-            max_requests=self.max_requests,max_tokens=self.max_tokens,
-            max_context=self.max_context)
-        if plan.nbytes > self.max_bytes:
+
+    def _reserve_source(self, size):
+        if not 0 < size <= self.max_bytes:
             raise ValueError("Pinned input payload exceeds bounded allocation")
         if self.pending and not self.event.query():
             self.source_waits += 1
             self.event.synchronize()
-        if self.host is None or self.host.numel() < plan.nbytes:
-            capacity = max(1024,1 << (plan.nbytes-1).bit_length())
-            capacity = min(capacity,self.max_bytes)
-            # Normal CPUstorage remains reusable across inference-mode scopes.
+        if self.host is None or self.host.numel() < size:
+            capacity = max(1024, 1 << (size - 1).bit_length())
+            capacity = min(capacity, self.max_bytes)
+            # Reusable CPU storage can outlive an inference-mode scope.
             with torch.inference_mode(False):
-                self.host = torch.empty(capacity,dtype=torch.uint8,
-                                        device="cpu",pin_memory=True)
+                self.host = torch.empty(capacity, dtype=torch.uint8,
+                                        device="cpu", pin_memory=True)
             self.host_view = memoryview(self.host.numpy()).cast("B")
             self.zero_view = memoryview(bytes(capacity))
             self.growths += 1
-        self.host_view[:plan.nbytes] = self.zero_view[:plan.nbytes]
-        encode_input_plan(plan,self.host_view,clear=False)
-        payload = torch.empty(plan.nbytes,dtype=torch.uint8,device=self.device)
+
+    def _enqueue_source(self, size, *, layout):
+        payload = torch.empty(size, dtype=torch.uint8, device=self.device)
         try:
-            payload.copy_(self.host[:plan.nbytes],non_blocking=True)
+            payload.copy_(self.host[:size], non_blocking=True)
             self.event.record(torch.cuda.current_stream(self.device))
         except BaseException:
-            # No recovery can reuse an unacknowledged DMA source.
+            # A failed copy/fence cannot authorize further writes to this source.
             self.failed = True
             raise
         self.pending = True
+        self.calls += 1
+        self.bytes_copied += size
+        if self.calls == 1 or self.calls % 1024 == 0:
+            logger.info("[CDB_INPUT_STAGING] %s", json.dumps(dict(
+                source=__file__, calls=self.calls, h2d_enqueues=self.calls,
+                bytes_copied=self.bytes_copied, source_waits=self.source_waits,
+                capacity=self.host.numel(), growths=self.growths,
+                pinned=True, non_blocking=True, fresh_device_payload=True,
+                fresh_cpu_query_shadow=True, device=str(self.device), layout=layout)))
+        return payload
+
+    def upload_packed_step(self, packed):
+        """Enqueue the existing packed Decode ABI without a host-side H2D wait."""
+        self._check_source()
+        size = len(packed)
+        if size % 8:
+            raise ValueError("Packed Draft bytes must be int64-aligned")
+        self._reserve_source(size)
+        self.host_view[:size] = packed
+        return self._enqueue_source(size, layout="packed_step").view(torch.int64)
+
+    def pack(self, ids, positions, blocks, seqs, qlens, slots, last_indices):
+        self._check_source()
+        plan = make_input_plan(ids,positions,blocks,seqs,qlens,slots,last_indices,
+            max_requests=self.max_requests,max_tokens=self.max_tokens,
+            max_context=self.max_context)
+        self._reserve_source(plan.nbytes)
+        self.host_view[:plan.nbytes] = self.zero_view[:plan.nbytes]
+        encode_input_plan(plan, self.host_view, clear=False)
+        payload = self._enqueue_source(plan.nbytes, layout="staged_fields")
         fields = {f.name:payload[f.offset:f.offset+f.nbytes].view(f.dtype).view(f.shape)
                   for f in plan.fields}
         fields["query_start_loc_cpu"] = torch.tensor(
             plan.starts,dtype=torch.int32,device="cpu")
-        self.calls += 1
-        self.bytes_copied += plan.nbytes
-        if self.calls == 1 or self.calls % 1024 == 0:
-            logger.info("[CDB_INPUT_STAGING] %s",json.dumps(dict(
-                source=__file__,calls=self.calls,h2d_enqueues=self.calls,
-                bytes_copied=self.bytes_copied,source_waits=self.source_waits,
-                capacity=self.host.numel(),growths=self.growths,
-                pinned=True,non_blocking=True,fresh_device_payload=True,
-                fresh_cpu_query_shadow=True,device=str(self.device))))
         if self.validation_enabled and self.validation_samples < self.validation_limit:
             checks = []
             for f in plan.fields:
@@ -209,19 +229,29 @@ class PinnedDraftInputStager:
         return fields
 
 
-def get_input_stager(proposer):
-    flag = os.getenv("CDB_AV_PINNED_INPUTS","0")
+def _get_input_stager(proposer, *, key, attribute, max_context):
+    flag = os.getenv(key, "0")
     if flag not in ("0","1"):
-        raise ValueError("CDB_AV_PINNED_INPUTS must be0or1")
+        raise ValueError(f"{key} must be 0 or 1")
     if flag == "0":
         return None
     if any(os.getenv(k,"0") != "1" for k in ("CDB_AV_REFILL","CDB_AV_PERSISTENT")):
         raise ValueError("Pinned input experiment requires persistent refill")
-    validate_staging_scope(proposer.vllm_config)
-    current = getattr(proposer,"_cdb_input_stager",None)
+    validate_staging_scope(proposer.vllm_config, max_context=max_context)
+    current = getattr(proposer, attribute, None)
     if current is None:
         current = PinnedDraftInputStager(proposer.device,
             max_tokens=4*proposer.max_model_len,
             max_context=proposer.max_model_len)
-        proposer._cdb_input_stager = current
+        setattr(proposer, attribute, current)
     return current
+
+
+def get_input_stager(proposer):
+    return _get_input_stager(proposer, key="CDB_AV_PINNED_INPUTS",
+                             attribute="_cdb_input_stager", max_context=1024)
+
+
+def get_packed_step_stager(proposer):
+    return _get_input_stager(proposer, key="CDB_EXPERIMENT_DRAFT_ASYNC_PACKED_H2D",
+                             attribute="_cdb_packed_step_stager", max_context=4096)
