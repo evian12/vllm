@@ -72,8 +72,9 @@ class DraftQueryWorker:
         self.clear(session, self.pending.slots_to_discard(live))
         self.pending = None
         self.owners = ()
-        self.trace('draft_query_discarded', window=session.window, step=session.steps_completed,
-                   at_ns=monotonic_ns())
+        if self.trace is not None:
+            self.trace('draft_query_discarded', window=session.window, step=session.steps_completed,
+                       at_ns=monotonic_ns())
 
     def forward(self, session, base_forward, ids, cad, req_ids, phase):
         if not self.stepping:
@@ -92,8 +93,9 @@ class DraftQueryWorker:
                 self.pending = None
                 self.owners = ()
                 session.counters['draft_query_redeemed'] += 1
-                self.trace('draft_query_redeemed', window=session.window, step=session.steps_completed + 1,
-                           request_ids=list(req_ids), real_forward=False, at_ns=monotonic_ns())
+                if self.trace is not None:
+                    self.trace('draft_query_redeemed', window=session.window, step=session.steps_completed + 1,
+                               request_ids=list(req_ids), real_forward=False, at_ns=monotonic_ns())
                 return DraftQueryPayload(tuple((proposal.token, proposal.confidence) for proposal in outputs))
             self.cancel(session)
         if (2 * len(req_ids) > session.p.input_ids.shape[0]
@@ -128,7 +130,8 @@ class DraftQueryWorker:
         if self.pending is not None:
             self.owners = tuple(session.members[rid] for rid in req_ids)
         session.counters['draft_query_wide_forwards'] += 1
-        self.trace('draft_query_wide_forward', window=session.window, step=session.steps_completed + 1,
-                   request_ids=list(req_ids), real_forward=True, reusable_second=self.pending is not None,
-                   at_ns=monotonic_ns())
+        if self.trace is not None:
+            self.trace('draft_query_wide_forward', window=session.window, step=session.steps_completed + 1,
+                       request_ids=list(req_ids), real_forward=True, reusable_second=self.pending is not None,
+                       at_ns=monotonic_ns())
         return DraftQueryPayload(tuple((proposal.token, proposal.confidence) for proposal in resolved.proposals))

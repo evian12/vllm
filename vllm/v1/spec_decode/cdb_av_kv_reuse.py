@@ -94,9 +94,15 @@ class ReuseDraftSession(PersistentDraftSession):
                     or os.getenv('CDB_AV_REUSE_REPLAY', '0') == '1'):
                 raise ValueError('Draft query lookahead requires HF confidence and unprofiled execution')
             config = proposer.draft_model_config
+            trace = os.getenv('CDB_AV_DRAFT_QUERY_TRACE', '0') == '1'
             self._draft_query_worker = DraftQueryWorker(
-                config.get_vocab_size(), config.max_model_len, _pack_greedy_confidence, emit)
+                config.get_vocab_size(), config.max_model_len, _pack_greedy_confidence,
+                self._log_draft_query if trace else None)
             logger.info('[CDB_DRAFT_QUERY_LOOKAHEAD] %s', __file__)
+
+    @staticmethod
+    def _log_draft_query(event, **details):
+        logger.info('[CDB_DRAFT_QUERY] %s', json.dumps(dict(event=event, **details)))
 
     def _cancel_draft_query(self):
         worker = getattr(self, '_draft_query_worker', None)
