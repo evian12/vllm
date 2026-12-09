@@ -386,3 +386,68 @@ def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(
     assert queue.commits[pin.request_id]["generated"] == [drafts[0], 9]
     assert queue.commits[pin.request_id]["accepted"] == 1
     assert list(pin.output_token_ids) == [42, drafts[0], 9]
+
+
+@pytest.mark.parametrize(
+    ("budget", "fresh_limit", "fresh_rows"),
+    [(14, 64, []), (24, 64, [8]), (64, 64, [16, 16]), (24, 480, [])],
+)
+def test_joint_target_forecast_matches_real_scheduler(
+    tmp_path, monkeypatch, budget, fresh_limit, fresh_rows,
+):
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=budget,
+        max_model_len=512, num_blocks=64, skip_tokenizer_init=True,
+    )
+    verify, continued = create_requests(num_requests=2, num_tokens=16, max_tokens=32)
+    fresh = create_requests(num_requests=2, num_tokens=16, max_tokens=fresh_limit,
+                            req_ids=["fresh-0", "fresh-1"])
+    for request, computed in ((verify, 16), (continued, 4)):
+        scheduler.kv_cache_manager.allocate_slots(request, computed)
+        request.num_computed_tokens = computed
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+    verify.append_output_token_ids([42])
+    verify.spec_token_ids = [7, 8, 9]
+    for request in fresh:
+        scheduler.add_request(request)
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    queue.window = 1
+    queue.block_size, queue.max_k = 16, 8
+    queue.online_phase_enabled = True
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = DraftDomainBlockPool(26, False, 16)
+    queue.leases, queue.cached_leases, queue.inflight, queue.draft_wait = {}, {}, {}, {}
+    queue.ready = {verify.request_id: {"tokens": [7, 8, 9], "ready_at": 1.0}}
+    queue._joint_target_shadow = queue._preserve_prefill_kv_headroom = True
+    scheduler._cdb_p2 = queue
+
+    def assert_read_only(real_forecast):
+        def check(q, remaining):
+            before = (q._safe_kv_claims(), tuple(q.s.waiting), tuple(verify.spec_token_ids))
+            forecast = real_forecast(q, remaining)
+            assert before == (q._safe_kv_claims(), tuple(q.s.waiting), tuple(verify.spec_token_ids))
+            return forecast
+        return check
+
+    from vllm.v1.spec_decode import cdb_av_joint_kv
+    monkeypatch.setattr(cdb_av_joint_kv, "forecast_target",
+                        assert_read_only(cdb_av_joint_kv.forecast_target))
+    events = []
+    monkeypatch.setattr(cdb_av_kv_reuse, "emit", lambda event, **data: events.append(event))
+
+    output = scheduler.schedule()
+    assert output.scheduled_spec_decode_tokens == {verify.request_id: [7, 8, 9]}
+    assert output.num_scheduled_tokens == {
+        verify.request_id: 4, continued.request_id: min(12, budget - 4),
+        **{req.request_id: tokens for req, tokens in zip(fresh, fresh_rows)},
+    }
+    assert [req.req_id for req in output.scheduled_new_reqs] == [
+        req.request_id for req in fresh[:len(fresh_rows)]
+    ]
+    assert "p2_joint_target_mixed_match" in events
+    assert "p2_joint_target_mismatch" not in events

@@ -364,6 +364,15 @@ class Scheduler(SchedulerInterface):
         )
         return num_new_tokens
 
+    def bound_waiting_target_tokens(self, requested: int, budget: int) -> int | None:
+        """Apply the waiting pass's prefill chunk and per-tick token budget."""
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        if 0 < threshold < requested:
+            requested = threshold
+        if not self.scheduler_config.enable_chunked_prefill and requested > budget:
+            return None
+        return min(requested, budget)
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -759,21 +768,11 @@ class Scheduler(SchedulerInterface):
                         num_new_tokens += len(request.spec_token_ids)
                         if num_new_tokens > token_budget:
                             break
-                    threshold = self.scheduler_config.long_prefill_token_threshold
-                    if 0 < threshold < num_new_tokens:
-                        num_new_tokens = threshold
-
-                    # chunked prefill has to be enabled explicitly to allow
-                    # pooling requests to be chunked
-                    if (
-                        not self.scheduler_config.enable_chunked_prefill
-                        and num_new_tokens > token_budget
-                    ):
-                        # If chunked_prefill is disabled,
-                        # we can stop the scheduling here.
+                    num_new_tokens = self.bound_waiting_target_tokens(
+                        num_new_tokens, token_budget
+                    )
+                    if num_new_tokens is None:
                         break
-
-                    num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
 
                     # Schedule encoder inputs.
@@ -933,6 +932,12 @@ class Scheduler(SchedulerInterface):
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
+
+        if getattr(p2, "_joint_target_shadow", False) is True:
+            p2.observe_target_batch(
+                num_scheduled_tokens, scheduled_spec_decode_tokens,
+                scheduled_new_reqs,
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())

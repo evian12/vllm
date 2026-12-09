@@ -1109,7 +1109,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise RuntimeError('Safe KV sequence invariant lost')
         return {rid: i for i, rid in enumerate(order)}
 
-    def _prefill_cohort_fits(self, candidate, claims, target_free, draft_free):
+    def _prefill_cohort_fits(self, candidate, claims, target_free, draft_free,
+                             *, residents=None):
         """Leave each resident room for equal progress to the next completion.
 
         This admission check counts the candidate's Draft prefix before its
@@ -1122,7 +1123,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
             return True
 
-        members = (*self.s.running, candidate)
+        residents = self.s.running if residents is None else residents
+        members = (*residents, candidate)
         remaining = [max(0, req.max_tokens - req.num_output_tokens)
                      for req in members]
         horizon = min((tokens for tokens in remaining if tokens), default=0)
@@ -1223,6 +1225,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = self._safe_kv_order()
             self.s.running.sort(key=lambda request: order[request.request_id])
         super().begin_target_schedule(token_budget)
+        if getattr(self, "_joint_target_shadow", False):
+            from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_target
+
+            self._joint_target_forecast = forecast_target(self, token_budget)
         if getattr(self, "_joint_kv_shadow", False):
             from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_verify
 
@@ -1243,6 +1249,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
         else:
             emit("p2_joint_kv_shadow_mismatch", predicted=sorted(forecast),
                  actual=sorted(actual), window=self.window)
+
+    def observe_target_batch(self, scheduled, verified, new_requests):
+        plan = self.__dict__.pop("_joint_target_forecast", None)
+        if plan is None:
+            emit("p2_joint_target_unsupported")
+        elif (plan.scheduled != scheduled or plan.verify != set(verified)
+              or plan.fresh != {request.request_id for request in new_requests}):
+            if not getattr(self, "_joint_target_mismatch_reported", False):
+                logger.warning(
+                    "[CDB_JOINT_TARGET_MISMATCH] planned=%s actual=%s "
+                    "planned_verify=%s actual_verify=%s",
+                    plan.scheduled, scheduled, sorted(plan.verify), sorted(verified),
+                )
+                self._joint_target_mismatch_reported = True
+            emit("p2_joint_target_mismatch")
+        elif len(plan.verify) == len(scheduled) and scheduled:
+            emit("p2_joint_target_verify_match")
+        elif plan.verify:
+            emit("p2_joint_target_mixed_match")
+        elif scheduled:
+            emit("p2_joint_target_prefill_match")
+        else:
+            emit("p2_joint_target_empty_match")
 
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()
@@ -1319,6 +1348,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_config import is_enabled
         self._reuse_parent_ownership_check = is_enabled(
             "CDB_AV_KV_CHECK_REUSE", default=False)
+        self._joint_target_shadow = is_enabled(
+            "CDB_AV_JOINT_TARGET_SHADOW", default=False)
         super().__init__(engine)
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
