@@ -886,6 +886,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
+        use_alternate = getattr(self, '_empty_target_ready_alternate', False)
+        if use_alternate:
+            self._alternate_ready_row = None
         if (getattr(self, '_reclaim_ready_rows', False)
                 and len(ready_ids) > 1
                 and len(set(running_ids).difference(occupied)) > capacity
@@ -912,7 +915,78 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
+        if use_alternate and len(selected) == capacity and len(ready_ids) > capacity:
+            alternate = self._find_empty_target_ready_alternate(
+                selected, ready_ids, occupied, token_budget)
+            if alternate is not None:
+                self._alternate_ready_row = alternate
+                return (alternate,)
         return selected
+
+    def _find_empty_target_ready_alternate(self, selected, ready_ids, occupied, token_budget):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        scheduler = self.s
+        if (token_budget is None or scheduler.use_pp or scheduler.need_mamba_block_aligned_split
+                or any(req.request_id not in self.ready and req.request_id not in occupied
+                       for req in scheduler.running)):
+            return None
+        running = {request.request_id: request for request in scheduler.running}
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        target_free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        progress = self._live_progress_id(claims.values())
+        margin = 2 * scheduler.max_num_running_reqs
+
+        def runnable(rid):
+            request = running.get(rid)
+            expected = list(self.ready[rid]['tokens'])
+            if (request is None or request.status != RequestStatus.RUNNING or request.is_finished()
+                    or request.has_encoder_inputs or request.num_output_placeholders or not expected
+                    or request.num_computed_tokens != request.num_tokens - 1
+                    or list(request.spec_token_ids) != expected):
+                return None
+            tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
+            if tokens != len(expected) + 1:
+                return False
+            length = min(request.num_computed_tokens + tokens + scheduler.num_lookahead_tokens,
+                         scheduler.max_model_len)
+            pages = (length + self.block_size - 1) // self.block_size
+            return progress_after_growth(
+                target_free, draft_free, claims.values(), rid,
+                target=max(0, pages - claims[rid].target), margin=margin, progress=progress) is not None
+
+        # Only replace an entirely unusable Ready selection. The actual
+        # running pass remains responsible for allocation and Verify.
+        if any(runnable(rid) is not False for rid in selected):
+            return None
+        alternate = next((rid for rid in ready_ids
+                          if rid not in selected and rid not in occupied and runnable(rid)), None)
+        if alternate is None or not self._no_waiting_target_work(token_budget):
+            return None
+        return alternate
+
+    def _no_waiting_target_work(self, token_budget):
+        scheduler = self.s
+        if not scheduler.waiting:
+            return True
+        request = scheduler.waiting.peek_request()
+        if (scheduler.connector is not None or scheduler.ec_connector is not None
+                or scheduler.kv_cache_manager.enable_caching or scheduler.scheduler_config.policy != 'fcfs'
+                or request.status != RequestStatus.WAITING or request.is_finished()
+                or request.has_encoder_inputs or request.lora_request is not None or request.num_output_tokens
+                or request.num_computed_tokens or request.num_output_placeholders):
+            return False
+        if not self.target_refill_demand_allows():
+            return True
+        tokens = request.num_tokens
+        chunk = scheduler.scheduler_config.long_prefill_token_threshold
+        if 0 < chunk < tokens:
+            tokens = chunk
+        if tokens > token_budget and not scheduler.scheduler_config.enable_chunked_prefill:
+            return True
+        return not self.target_allocation_fits_kv(
+            request, min(tokens, token_budget), computed=0, lookahead=0)
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -1313,6 +1387,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
             and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
+        self._empty_target_ready_alternate = (
+            self.online_phase_enabled and not self._reclaim_ready_rows
+            and is_enabled('CDB_AV_EMPTY_TARGET_READY_ALTERNATE', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
@@ -1393,6 +1470,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        alternate = getattr(self, '_alternate_ready_row', None)
+        if alternate is not None and alternate in output.scheduled_spec_decode_tokens:
+            emit('p2_empty_target_ready_alternate', window=self.window, request=alternate)
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
