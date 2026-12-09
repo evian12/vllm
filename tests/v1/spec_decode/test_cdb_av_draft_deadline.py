@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode import cdb_av_kv_reuse
+from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+
+def test_compare_predicted_misses_and_keep_ties():
+    deadline = DraftDeadline("active", 0.04)
+    deadline.observe_step(0.005)
+    deadline.begin_target(0.940)
+    deadline.observe_commit("a", 0.960, 6)
+    deadline.begin_target(0.955)
+    deadline.observe_commit("b", 0.975, 2)
+    assert deadline.prefer_swap("a", "b", 0.980)
+    assert not deadline.prefer_swap("b", "a", 0.980)
+    assert not deadline.prefer_swap("a", "b", 1.010)
+    assert not deadline.prefer_swap("known", "unknown", 0.980)
+
+
+def example_queue(mode):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    deadline = DraftDeadline(mode, 0.04)
+    deadline.last_commit = {"a": (0.96, 6), "b": (0.975, 2)}
+    deadline.draft_step_s = 0.005
+    deadline.target_s = 0.020
+    deadline.target_cycle_s = 0.015
+    queue._draft_deadline = deadline
+    queue._cdb_admit_limit = 1
+    queue._cdb_admit_token_limit = 3
+    queue.max_k = 8
+    queue.block_size = 16
+    queue._model_domain_pool = SimpleNamespace(get_num_free_blocks=lambda: 16)
+    queue.s = SimpleNamespace(max_model_len=1024, max_num_running_reqs=4, max_num_scheduled_tokens=1024)
+    queue.leases, queue.ready, queue.inflight, queue.carry = {}, {}, {}, {}
+    queue.unsupported_reason = lambda _: None
+    requests = [
+        SimpleNamespace(request_id=rid, status=RequestStatus.RUNNING,
+                        is_finished=lambda: False, num_tokens=24, max_tokens=200,
+                        num_output_tokens=8, output_token_ids=[9] * 8,
+                        spec_token_ids=[], num_computed_tokens=23)
+        for rid in ("a", "b")
+    ]
+    queue.cached_leases = {r.request_id: [object(), object()] for r in requests}
+    queue.commits = {
+        r.request_id: {"old_prefix": [1] * 22, "generated": [9, 9],
+                       "accepted": 1, "drafts": [9, 8, 7]}
+        for r in requests
+    }
+    return queue, requests
+
+
+@pytest.mark.parametrize("mode, expectation", [("shadow", ["a", "b"]), ("active", ["b", "a"])])
+def test_changes_only_the_earliest_service_order(monkeypatch, mode, expectation):
+    monkeypatch.setattr(cdb_av_kv_reuse, "time", SimpleNamespace(monotonic=lambda: 0.980))
+    queue, requests = example_queue(mode)
+    result = queue._deadline_draft_order(requests, None)
+    assert [r.request_id for r in result] == expectation
+    assert queue.cached_leases.keys() == {"a", "b"}
+
+
+@pytest.mark.parametrize("constraint", ["pin", "growth", "query", "token", "proof"])
+def test_baseline_remains_when_swap_changes_an_execution_constraint(monkeypatch, constraint):
+    monkeypatch.setattr(cdb_av_kv_reuse, "time", SimpleNamespace(monotonic=lambda: 0.980))
+    queue, requests = example_queue("active")
+    if constraint == "pin":
+        queue._kv_progress_request_id = "a"
+    elif constraint == "growth":
+        queue.cached_leases["b"].pop()
+    elif constraint == "query":
+        queue.commits["b"].update(accepted=1, drafts=[9])
+    elif constraint == "token":
+        queue._cdb_admit_token_limit = 0
+    else:
+        queue.s.max_num_running_reqs = 1
+    witness = "a" if constraint == "proof" else None
+    result = queue._deadline_draft_order(requests, witness)
+    assert [r.request_id for r in result] == ["a", "b"]
+
+
+def test_uses_a_configured_service_objective(monkeypatch):
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MS", "nan")
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MODE", "shadow")
+    with pytest.raises(ValueError, match="finite and positive"):
+        DraftDeadline.from_env()
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MS", "40")
+    assert DraftDeadline.from_env().budget_s == 0.04

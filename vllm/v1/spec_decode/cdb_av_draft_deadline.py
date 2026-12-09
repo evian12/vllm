@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Deadline-aware comparison of interchangeable Draft admissions."""
+
+from dataclasses import dataclass, field
+import math
+import os
+
+
+@dataclass
+class DraftDeadline:
+    mode: str
+    budget_s: float
+    last_commit: dict[str, tuple[float, int]] = field(default_factory=dict)
+    draft_step_s: float | None = None
+    target_s: float | None = None
+    target_cycle_s: float | None = None
+    _target_started: float | None = None
+    _last_verified: float | None = None
+
+    @staticmethod
+    def from_env():
+        mode = os.getenv("CDB_AV_DRAFT_DEADLINE_MODE", "off")
+        if mode == "off":
+            return None
+        if mode not in ("shadow", "active"):
+            raise ValueError("CDB_AV_DRAFT_DEADLINE_MODE must be off, shadow or active")
+        try:
+            budget = float(os.environ["CDB_AV_DRAFT_DEADLINE_MS"]) / 1000
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Draft deadlines require CDB_AV_DRAFT_DEADLINE_MS") from exc
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError("CDB_AV_DRAFT_DEADLINE_MS must be finite and positive")
+        return DraftDeadline(mode, budget)
+
+    @staticmethod
+    def _mean(previous, observed):
+        if observed <= 0:
+            return previous
+        return observed if previous is None else previous + (observed - previous) / 16
+
+    def observe_step(self, elapsed):
+        self.draft_step_s = self._mean(self.draft_step_s, elapsed)
+
+    def begin_target(self, at):
+        self._target_started = at
+
+    def observe_commit(self, rid, at, proposed):
+        self.last_commit[rid] = (at, proposed)
+        if proposed and self._target_started is not None:
+            self.target_s = self._mean(self.target_s, at - self._target_started)
+            self._target_started = None
+            if self._last_verified is not None:
+                self.target_cycle_s = self._mean(self.target_cycle_s, at - self._last_verified)
+            self._last_verified = at
+
+    def prefer_swap(self, first, second, now):
+        if (self.draft_step_s is None or self.target_s is None
+                or self.target_cycle_s is None or first not in self.last_commit
+                or second not in self.last_commit):
+            return False
+        first_at, first_k = self.last_commit[first]
+        second_at, second_k = self.last_commit[second]
+        if first_k < 1 or second_k < 1:
+            return False
+
+        def lateness(commit_at, k, wait=0.0):
+            return now + wait + self.draft_step_s * k + self.target_s - commit_at - self.budget_s
+
+        first_now = lateness(first_at, first_k)
+        second_now = lateness(second_at, second_k)
+        old_misses = int(first_now > 0) + int(second_now + self.target_cycle_s > 0)
+        new_misses = int(second_now > 0) + int(first_now + self.target_cycle_s > 0)
+        # Keep baseline order on ties, including two already late rows.
+        return new_misses < old_misses
