@@ -40,6 +40,8 @@ _REFILL_SUMMARY_EVENTS = {
     'target_ready_select',
     'p2_ready_progress_handoff',
     'p2_defer_prefill_budget',
+    'p2_carry_prefill_open_join',
+    'p2_carry_prefill_open_forward',
     'p2_window_begin',
     'p2_target_commit',
     'p2_verified',

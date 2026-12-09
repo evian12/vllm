@@ -541,7 +541,13 @@ class ReuseDraftSession(PersistentDraftSession):
             raise RuntimeError("P2 active capacity exceeded")
         if not hasattr(self, 'pending_prefill'):
             raise RuntimeError("Mixed Prefill queue is not initialized")
-        if self.pending_prefill:
+        joining_carry = bool(self.pending_prefill)
+        if joining_carry and (
+            os.getenv("CDB_AV_JOIN_CARRY_PREFILL") != "1"
+            or self.horizon is not None
+            or self.steps_completed != 0
+            or self.suspended
+        ):
             raise RuntimeError("Previous Prefill rows have not been executed")
 
         staged = []
@@ -597,6 +603,21 @@ class ReuseDraftSession(PersistentDraftSession):
             used.difference_update(own_old_blocks)
             used.update(blocks)
 
+        if joining_carry:
+            budget = self.p.vllm_config.scheduler_config.max_num_batched_tokens
+            old_queries = len(self.active) + sum(
+                end - start for _, start, end, _, _, _ in self.pending_prefill
+            )
+            new_queries = sum(item["end"] - item["start"] for item in staged)
+            if old_queries + new_queries > budget:
+                raise RuntimeError("Draft opening exceeds the Carry Prefill query budget")
+            if staged:
+                self._joined_carry_prefill = (
+                    {row[4] for row in self.pending_prefill},
+                    {item["rid"] for item in staged},
+                )
+                emit("p2_carry_prefill_open_join", rows=len(staged), query_tokens=new_queries)
+
         # Publish only after all plans have passed validation. The actual Prefill
         # rows are deferred to RefillSession.step(), where they join Decode rows.
         for item in staged:
@@ -642,6 +663,8 @@ class ReuseDraftSession(PersistentDraftSession):
         # Keep the byte-level independent audit path unchanged. Production
         # requests without audit leases use the mixed Prefill+Decode path.
         if any(plan.get('audit_blocks') for plan in plans):
+            if os.getenv("CDB_AV_JOIN_CARRY_PREFILL") == "1" and self.pending_prefill:
+                raise RuntimeError("Audited Prefill cannot join earlier pending rows")
             return self._prepare_legacy(plans, requests)
         return self._prepare_mixed(plans, requests)
 
@@ -726,6 +749,12 @@ class ReuseDraftSession(PersistentDraftSession):
 
         # Parent executes one packed forward and updates token/progress state.
         status = super().step()
+        joined = self.__dict__.pop("_joined_carry_prefill", None)
+        if joined is not None:
+            ran = {row[4] for row in pending}
+            old, added = joined
+            if old & ran and added & ran:
+                emit("p2_carry_prefill_open_forward", rows=len(added & ran))
 
         # The old worker cache remains visible during Prepare/Forward so its
         # KV can be reused. Retire its metadata only after the mixed Forward
@@ -1255,6 +1284,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._reuse_parent_ownership_check = is_enabled(
             "CDB_AV_KV_CHECK_REUSE", default=False)
         super().__init__(engine)
+        self._join_carry_prefill = (
+            self.online_phase_enabled and is_enabled("CDB_AV_JOIN_CARRY_PREFILL")
+            and not is_enabled("CDB_AV_REUSE_VALIDATE")
+        )
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
             ownership_parent_only=self._reuse_parent_ownership_check)))
@@ -1398,6 +1431,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
+        joining_carry = getattr(self, "_cdb_pending_carry_open", False)
         refill_progress = getattr(self, '_kv_progress_request_id', None)
         if self.progress_kv_enabled and self._complete_domain_reservations_fit():
             # For a fixed resident set, actual growth decreases free and total
@@ -1487,7 +1521,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             token_limit = self._cdb_admit_token_limit
             budget = self.s.max_num_scheduled_tokens
             charge = prefill_cost
-            if (os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') == '1'
+            if joining_carry:
+                if prefill_cost > token_limit - planned_prefill_tokens:
+                    # Keep the existing cache and let a later window consider
+                    # this row with its full query budget.
+                    continue
+            elif (os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') == '1'
                     and token_limit and prefill_cost > token_limit):
                 if plans:
                     continue

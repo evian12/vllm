@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from transformers import OPTConfig
 
 from tests.v1.core.utils import create_requests, create_scheduler
@@ -10,7 +11,7 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode import cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
-from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_online_phase import target_reason
 from vllm.v1.spec_decode.cdb_av_persistent import (
     PersistentDraftQueue,
@@ -91,7 +92,12 @@ def test_online_worker_carries_unfinished_request_across_target(monkeypatch):
     assert snapshot(session.members["carry"]) == old
 
 
-def test_online_prepared_prefill_resumes_before_reopening_admission(monkeypatch):
+@pytest.mark.parametrize(("join", "budget", "cursor"), [
+    (False, 9, 0), (True, 9, 0), (True, 3, 0), (True, 6, 1),
+])
+def test_online_prepared_prefill_resumes_before_reopening_admission(monkeypatch, join, budget, cursor):
+    monkeypatch.setenv("CDB_AV_JOIN_CARRY_PREFILL", "1" if join else "0")
+    monkeypatch.setenv("CDB_AV_INITIAL_ADMIT", "4")
     monkeypatch.setenv("CDB_AV_CARRY_VALIDATE", "0")
     monkeypatch.setattr(cdb_av_persistent.torch.cuda, "synchronize", lambda device: None)
     prefix = [1, 2, 3]
@@ -111,37 +117,135 @@ def test_online_prepared_prefill_resumes_before_reopening_admission(monkeypatch)
     session.cached = {}
     session.kv_snapshots = {}
     session.counters = {"reused_kv_tokens": 0, "full_prefill_tokens": 0, "full_prefill_count": 0}
-    session.p = SimpleNamespace(device="cpu", num_speculative_tokens=8)
+    session.p = SimpleNamespace(
+        device="cpu", num_speculative_tokens=8,
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=budget)),
+    )
     plan = dict(req_id="r", prefix=prefix, blocks=[1], cap=8, fingerprint=token_fingerprint(prefix))
     assert session._prepare_mixed([plan], {"r": request})["prepared"] == ["r"]
+    if cursor:
+        old = session.pending_prefill[0]
+        session.pending_prefill[0] = (old[0], cursor, *old[2:])
+        session.members["r"]["kv_inputs"] = prefix[:cursor]
+        session.members["r"]["prefill_cursor"] = cursor
     result = session.boundary(online_window=1, online_step=1)
-    assert result["carry"]["r"]["prefill_cursor"] == 0
+    assert result["carry"]["r"]["prefill_cursor"] == cursor
 
     queue = PersistentDraftQueue.__new__(PersistentDraftQueue)
     queue.online_phase_enabled = True
     queue._online_ready_since = {}
     queue._p3_window_open = False
     queue._uses_mixed_prefill = True
+    queue._join_carry_prefill = join
     queue.horizon, queue.max_k = None, 8
     queue.window, queue.target_epoch = 1, 2
-    queue.s = SimpleNamespace(max_num_running_reqs=4, max_num_scheduled_tokens=1024)
+    queue.s = SimpleNamespace(max_num_running_reqs=4, max_num_scheduled_tokens=budget)
     queue.carry = result["carry"]
     queue.leases = {"r": [1]}
     queue.inflight = {}
     queue.reconcile = lambda: None
+    new_prefix = [7, 8, 9, 10]
+    fresh = dict(req_id="fresh", prefix=new_prefix, blocks=[2], cap=8,
+                 fingerprint=token_fingerprint(new_prefix))
+    fresh_request = SimpleNamespace(
+        prompt_token_ids=new_prefix[:-1], output_token_ids=new_prefix[-1:])
+    residual = budget - (len(prefix) - cursor)
+    packed = join and residual >= len(new_prefix)
 
     def plans():
-        assert queue._cdb_admit_limit == 0
+        assert queue._cdb_admit_limit == (3 if join and residual else 0)
+        if join:
+            assert queue._cdb_admit_token_limit == residual
+        if packed:
+            queue.leases["fresh"] = [2]
+            return [fresh]
         return []
 
     def rpc(operation, payload):
-        assert operation == "open"
-        return session.open_window(payload, {"r": request})
+        requests = {"r": request, "fresh": fresh_request}
+        if operation == "open":
+            return session.open_window(payload, requests)
+        assert operation == "prepare"
+        return session.prepare(payload["plans"], requests)
 
     queue.plans, queue.rpc = plans, rpc
     assert queue.begin_window(False)
-    assert session.pending_prefill[0][1] == 0
-    assert session.active_member_ids() == ["r"]
+    assert not queue._cdb_pending_carry_open
+    assert session.pending_prefill[0][1] == cursor
+    assert session.active_member_ids() == (["r", "fresh"] if packed else ["r"])
+    if join and residual < len(new_prefix):
+        with pytest.raises(RuntimeError, match="Carry Prefill query budget"):
+            session.prepare([fresh], {"fresh": fresh_request})
+        assert session.active_member_ids() == ["r"]
+    if packed:
+        session.ready_records = []
+        session._draft_stage_pending = None
+        session.policy = "fixed"
+        session._metadata = lambda block_rows, seqs, qlens, slots: (seqs, qlens, slots)
+        session._forward = lambda ids, positions, metadata, indices, request_ids, phase: (
+            check_joined_prefill_forward(ids, positions, metadata, indices, request_ids,
+                                         phase, prefix, new_prefix, cursor)
+        )
+        status = session.step()
+        assert status["progress"] == {"r": 1, "fresh": 1}
+        assert session.members["r"]["kv_inputs"] == prefix
+        assert session.members["fresh"]["kv_inputs"] == new_prefix
+        assert all("prefill_cursor" not in member for member in session.members.values())
+
+
+def check_joined_prefill_forward(ids, positions, metadata, indices, request_ids, phase,
+                                 old, new, cursor):
+    assert phase == "mixed_prefill"
+    assert request_ids == ["r", "fresh"]
+    assert ids.tolist() == old[cursor:] + new
+    assert positions.tolist() == list(range(cursor, len(old))) + list(range(len(new)))
+    assert metadata == (
+        [len(old), len(new)], [len(old) - cursor, len(new)],
+        list(range(16 + cursor, 16 + len(old))) + list(range(32, 32 + len(new))),
+    )
+    assert indices.tolist() == [len(old) - cursor - 1, len(ids) - 1]
+    return torch.tensor([[0., 1.], [1., 0.]])
+
+
+def test_pending_carry_admission_skips_oversized_row_without_discarding_its_cache(monkeypatch):
+    monkeypatch.setenv("CDB_AV_CHUNKED_DRAFT_PREFILL", "1")
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = SimpleNamespace(
+        max_num_running_reqs=4, max_num_scheduled_tokens=16, max_model_len=64)
+    queue.window, queue.block_size = 4, 16
+    queue._kv_reservation_policy = "domain_refill"
+    queue._cdb_pending_carry_open = True
+    queue._cdb_admit_limit, queue._cdb_admit_token_limit = 1, 4
+    queue.acceptance_replay = None
+    queue._complete_domain_reservations_fit = lambda: True
+    queue.carry = {"pending": {}}
+    queue.leases = {"pending": []}
+    queue.ready, queue.inflight, queue.commits, queue.contexts = {}, {}, {}, {}
+    block = SimpleNamespace(block_id=2, ref_cnt=1, is_null=False)
+    cached = SimpleNamespace(block_id=3, ref_cnt=1, is_null=False)
+    queue.cached_leases = {"large": [cached]}
+    queue.history_pages = set()
+    queue._model_domain_pool = SimpleNamespace(
+        get_num_free_blocks=lambda: 64, get_new_blocks=lambda n: [block])
+    queue.unsupported_reason = lambda request: None
+    queue.resolve_k_cap = lambda request, ctx: (8, "hf")
+    checked = []
+    queue.draft_allocation_fits_kv = lambda request, extra: not checked.append((request.request_id, extra))
+
+    def request(rid, count):
+        return SimpleNamespace(
+            request_id=rid, status=RequestStatus.RUNNING, is_finished=lambda: False,
+            num_output_tokens=1, spec_token_ids=[], num_computed_tokens=count - 1,
+            num_tokens=count, prompt_token_ids=[7] * (count - 1), output_token_ids=[8],
+        )
+
+    queue.draft_plan_requests = lambda: [request("large", 10), request("small", 3)]
+    plans = queue.plans()
+    assert [plan["req_id"] for plan in plans] == ["small"]
+    assert queue.cached_leases == {"large": [cached]}
+    assert queue.leases["small"] == [block]
+    assert checked == [("small", 1)]
 
 
 @pytest.mark.parametrize("budget", [16, 28])

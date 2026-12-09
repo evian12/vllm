@@ -1366,8 +1366,20 @@ class PersistentDraftQueue:
             if self._uses_mixed_prefill
             else None
         )
-        if any('prefill_cursor' in carry for carry in self.carry.values()):
-            self._cdb_admit_limit = 0
+        prefill_carry = any("prefill_cursor" in state for state in self.carry.values())
+        self._cdb_pending_carry_open = False
+        if prefill_carry:
+            if getattr(self, "_join_carry_prefill", False) and self._uses_mixed_prefill:
+                query_tokens = sum(
+                    state["context_tokens"] - state["prefill_cursor"]
+                    if "prefill_cursor" in state else 1
+                    for state in self.carry.values()
+                )
+                remaining = self.s.max_num_scheduled_tokens - query_tokens
+                self._cdb_admit_token_limit = max(0, remaining)
+                self._cdb_pending_carry_open = remaining > 0
+            if not self._cdb_pending_carry_open:
+                self._cdb_admit_limit = 0
         previous_leases = set(self.leases)
         try:
             plans = self.plans()
@@ -1384,6 +1396,7 @@ class PersistentDraftQueue:
         finally:
             self._cdb_admit_limit = None
             self._cdb_admit_token_limit = None
+            self._cdb_pending_carry_open = False
 
         # Do not create an empty Worker window. A Ready-only queue can continue
         # to be serviced by Target when there is no Draft Carry or new work.
