@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace as State
 
+import pytest
 import torch
 
 from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -48,3 +49,38 @@ def test_kv_progress_reservation_boundaries():
     else:
         raise AssertionError('An unsupported KV allocation profile was accepted')
     print('KV reservation accepts the exact free-page boundary and waits one page below it')
+
+
+def test_domain_progress_headroom_is_used_by_both_growth_paths(monkeypatch):
+    req = State(request_id="id", num_prompt_tokens=8, max_tokens=8,
+                num_computed_tokens=14, num_output_tokens=7)
+    manager = State(block_pool=State(get_num_free_blocks=lambda: 7),
+                    get_blocks=lambda rid: State(blocks=([1],)))
+    scheduler = State(kv_cache_manager=manager, running=[req], max_model_len=64,
+                      num_lookahead_tokens=8, max_num_running_reqs=4)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s, queue.block_size, queue.max_k = scheduler, 16, 8
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = State(get_num_free_blocks=lambda: 7)
+    queue.leases, queue.cached_leases = {"id": [1]}, {}
+    assert queue.progress_headroom == 8
+    assert not queue.target_allocation_fits_kv(req, 2)
+    assert not queue.draft_allocation_fits_kv(req, 1)
+
+    monkeypatch.setenv("CDB_AV_PROGRESS_HEADROOM", "6")
+    queue._configure_progress_headroom()
+    assert queue.progress_headroom == 6
+    assert queue._safe_kv_order() == {"id": 0}
+    assert queue.target_allocation_fits_kv(req, 2)
+    assert queue.draft_allocation_fits_kv(req, 1)
+    assert queue.leases == {"id": [1]}
+
+
+@pytest.mark.parametrize("value", ["0", "9", "invalid"])
+def test_domain_progress_headroom_rejects_invalid_overrides(monkeypatch, value):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = State(max_num_running_reqs=4)
+    queue._kv_reservation_policy = "domain_refill"
+    monkeypatch.setenv("CDB_AV_PROGRESS_HEADROOM", value)
+    with pytest.raises(ValueError, match="CDB_AV_PROGRESS_HEADROOM"):
+        queue._configure_progress_headroom()

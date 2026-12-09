@@ -814,6 +814,25 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
 
     @property
+    def progress_headroom(self):
+        return getattr(self, "_progress_headroom", 2 * self.s.max_num_running_reqs)
+
+    def _configure_progress_headroom(self):
+        value = os.getenv("CDB_AV_PROGRESS_HEADROOM")
+        if value is None:
+            return
+        if not self.progress_kv_enabled:
+            raise ValueError("CDB_AV_PROGRESS_HEADROOM requires domain_refill")
+        try:
+            pages = int(value)
+        except ValueError as exc:
+            raise ValueError("CDB_AV_PROGRESS_HEADROOM requires an integer page count") from exc
+        if not 1 <= pages <= 2 * self.s.max_num_running_reqs:
+            raise ValueError("CDB_AV_PROGRESS_HEADROOM must be between one page and the default reserve")
+        self._progress_headroom = pages
+        logger.info("[CDB_KV_PROGRESS_HEADROOM] pages_per_domain=%d", pages)
+
+    @property
     def preempt_protected(self):
         protected = super().preempt_protected
         progress = getattr(self, '_kv_progress_request_id', None)
@@ -866,7 +885,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return complete_reservations_fit(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
-            margin=2*self.s.max_num_running_reqs)
+            margin=self.progress_headroom)
 
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
@@ -950,7 +969,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.draft_pool.get_num_free_blocks())
         pinned = running[progress]
         handoff = blocked_ready_progress_handoff(
-            free, claims, offers, margin=2 * scheduler.max_num_running_reqs, progress=progress,
+            free, claims, offers, margin=self.progress_headroom, progress=progress,
             remaining_output_tokens=pinned.max_tokens - pinned.num_output_tokens,
             token_budget=token_budget)
         if not handoff:
@@ -1047,7 +1066,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = progress_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
+                margin=self.progress_headroom,
                 progress=self._live_progress_id(claims))
             if order is not None:
                 self._kv_progress_request_id = order[0] if order else None
@@ -1056,10 +1075,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = domain_safe_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self.progress_headroom)
         else:
             order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                                  self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
+                                  self._safe_kv_claims(), margin=self.progress_headroom)
         if order is None:
             raise RuntimeError('Safe KV sequence invariant lost')
         return {rid: i for i, rid in enumerate(order)}
@@ -1073,7 +1092,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
 
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self.progress_headroom
         if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
             return True
 
@@ -1116,7 +1135,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             )
             target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
             draft_free = self.draft_pool.get_num_free_blocks()
-            margin = 2 * self.s.max_num_running_reqs
+            margin = self.progress_headroom
             # A speculative replacement of Ready work must leave every
             # resident and the new Prefill fully reserved in both domains.
             if require_complete_reservation:
@@ -1138,12 +1157,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims, request.request_id,
                 target=max(0, pages-claim.target),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self.progress_headroom)
         else:
             order = sequence_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
                 request.request_id, target=max(0, pages-claim.target),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self.progress_headroom)
         if order is None and not self.s.running:
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
@@ -1156,7 +1175,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return progress_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims, request.request_id,
-                draft=extra, margin=2*self.s.max_num_running_reqs,
+                draft=extra, margin=self.progress_headroom,
                 progress=self._live_progress_id(claims)) is not None
         if self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
@@ -1164,11 +1183,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
                 request.request_id, draft=extra,
-                margin=2*self.s.max_num_running_reqs) is not None
+                margin=self.progress_headroom) is not None
         return sequence_after_growth(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
             self._safe_kv_claims(), request.request_id, draft=extra,
-            margin=2*self.s.max_num_running_reqs) is not None
+            margin=self.progress_headroom) is not None
 
     def begin_target_schedule(self, token_budget=None):
         if self.safe_kv_enabled:
@@ -1229,7 +1248,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             required += target - len(target_blocks) + draft - len(draft_blocks)
 
         if self.model_domains_enabled:
-            target_required = draft_required = 2 * scheduler.max_num_running_reqs
+            target_required = draft_required = self.progress_headroom
             for request in (*scheduler.running, candidate):
                 rid = request.request_id
                 end = request.num_prompt_tokens + request.max_tokens
@@ -1263,6 +1282,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        self._configure_progress_headroom()
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
@@ -1526,7 +1546,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             n=(req.num_tokens+cap+self.block_size-1)//self.block_size
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
-            if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
+            if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.progress_headroom:
                 self.discard_cached([rid] if cached else [],'capacity_fallback');continue
 
             if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
