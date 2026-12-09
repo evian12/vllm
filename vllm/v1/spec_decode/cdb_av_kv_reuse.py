@@ -1026,17 +1026,34 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if any(r.request_id == candidate.request_id for r in requests):
                 raise RuntimeError('KV candidate request identity mismatch')
             requests.append(candidate)
+        model_len, block_size = self.s.max_model_len, self.block_size
+        max_k, lookahead = self.max_k, self.s.num_lookahead_tokens
+        geometry = (model_len, block_size, max_k, lookahead)
+        last_geometry, previous = getattr(self, "_safe_kv_claim_cache", (None, {}))
+        if geometry != last_geometry:
+            previous = {}
+
+        def pages(tokens):
+            return (min(tokens, model_len) + block_size - 1) // block_size
+
+        current = {}
         claims = []
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
-            def pages(tokens):
-                return (min(tokens, self.s.max_model_len) + self.block_size - 1) // self.block_size
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
-            claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
-                                  pages(end+self.max_k)))
+            target, draft = len(target_blocks), len(draft_blocks)
+            entry = previous.get(rid)
+            # Read the actual holdings on every call. Only the immutable
+            # count/limit value can be reused, never a proof or an ownership.
+            if (entry is None or entry[0] != end
+                    or entry[1].target != target or entry[1].draft != draft):
+                entry = (end, KVClaim(rid, target, draft,
+                                      pages(end+max_k+lookahead), pages(end+max_k)))
+            current[rid] = entry
+            claims.append(entry[1])
+        self._safe_kv_claim_cache = (geometry, current)
         return claims
 
     def _safe_kv_order(self):

@@ -147,6 +147,31 @@ def queue():
     return q,target,draft,held
 
 
+
+def test_kv_claim_reuse_rereads_holdings_and_limits(queue):
+    q, target, draft, held = queue
+    first = q._safe_kv_claims()
+    assert all(old is new for old, new in zip(first, q._safe_kv_claims(), strict=True))
+
+    held["a"].extend(target.get_new_blocks(1))
+    q.cached_leases["b"].extend(draft.get_new_blocks(1))
+    changed = q._safe_kv_claims()
+    assert changed[0].target == first[0].target + 1
+    assert changed[1].draft == first[1].draft + 1
+    assert changed[2] is first[2]
+
+    q.s.running[2].max_tokens += 16
+    assert q._safe_kv_claims()[2].max_target == changed[2].max_target + 1
+    q.s.num_lookahead_tokens += 16
+    assert q._safe_kv_claims()[0].max_target == changed[0].max_target + 1
+
+    q.s.running.pop(0)
+    newcomer = State(request_id="d", num_prompt_tokens=32, max_tokens=16)
+    assert [claim.request_id for claim in q._safe_kv_claims(newcomer)] == ["b", "c", "d"]
+    assert [claim.request_id for claim in q._safe_kv_claims()] == ["b", "c"]
+    assert set(q._safe_kv_claim_cache[1]) == {"b", "c"}
+
+
 def test_real_scheduler_can_prefill_fifth_long_resident_with_four_frozen(tmp_path):
     from tests.v1.core.utils import create_scheduler,create_requests
     from vllm.v1.request import RequestStatus
