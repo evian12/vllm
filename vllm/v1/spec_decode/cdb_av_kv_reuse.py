@@ -908,7 +908,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or request.num_computed_tokens + length + 1 > scheduler.max_model_len - 1
                     or tuple(request.spec_token_ids) != tuple(tokens)):
                 return False
-        if not self._complete_domain_reservations_fit():
+        fully_reserved = self._complete_domain_reservations_fit()
+        if not fully_reserved and (
+                not getattr(self, '_defer_refill_joint_verify', False)
+                or not self._ready_batch_fits_progress(lengths, running)):
             return False
         if getattr(self, '_protect_first_draft_refill', False) and any(
                 rid in self.draft_wait and request.num_output_tokens == 1
@@ -918,9 +921,41 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # full Ready batch can postpone that opportunity.
             emit('p2_protect_first_draft_refill', window=self.window)
             return False
+        if not fully_reserved:
+            emit('p2_defer_refill_joint_verify', window=self.window, ready=list(lengths))
         emit('p2_defer_refill_for_ready', window=self.window, ready=len(lengths),
              waiting=len(self.draft_wait))
         return True
+
+    def _ready_batch_fits_progress(self, lengths, running):
+        """Reserve the exact next Verify together under the current finisher."""
+        from dataclasses import replace
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        scheduler = self.s
+        if len(lengths) != scheduler.max_num_running_reqs:
+            return False
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        progress = self._live_progress_id(claims.values())
+        if progress is None or not lengths.keys() <= claims.keys():
+            return False
+        growth = 0
+        for rid, count in lengths.items():
+            claim = claims[rid]
+            end = min(running[rid].num_computed_tokens + count + 1
+                      + scheduler.num_lookahead_tokens, scheduler.max_model_len)
+            required = (end + self.block_size - 1) // self.block_size
+            if required > claim.max_target:
+                return False
+            if required > claim.target:
+                growth += required - claim.target
+                claims[rid] = replace(claim, target=required)
+        free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        if growth > free:
+            return False
+        return progress_sequence(
+            free - growth, self.draft_pool.get_num_free_blocks(), claims.values(),
+            margin=self.progress_headroom, progress=progress) is not None
 
     def _complete_domain_reservations_fit(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
@@ -1332,6 +1367,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._defer_refill_for_ready = (
             self.online_phase_enabled and self.progress_kv_enabled
             and is_enabled('CDB_AV_DEFER_REFILL_FOR_READY', default=False))
+        self._defer_refill_joint_verify = (
+            self._defer_refill_for_ready
+            and is_enabled('CDB_AV_DEFER_REFILL_JOINT_VERIFY', default=False))
         self._protect_first_draft_refill = (
             self._defer_refill_for_ready
             and is_enabled('CDB_AV_PROTECT_FIRST_DRAFT_REFILL', default=False))

@@ -41,6 +41,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_ready_progress_handoff',
     'p2_defer_refill_for_ready',
     'p2_protect_first_draft_refill',
+    'p2_defer_refill_joint_verify',
     'p2_defer_prefill_budget',
     'p2_window_begin',
     'p2_target_commit',

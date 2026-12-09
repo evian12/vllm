@@ -196,13 +196,16 @@ def test_engine_skips_empty_target_dispatch_while_draft_owns_phase(monkeypatch):
 
 @pytest.mark.parametrize("blocker", [None, "disabled", "narrow", "budget", "kv_target",
                                       "kv_draft", "default_reserve", "prefill", "first_draft",
-                                      "first_draft_cached", "later_draft"])
+                                      "first_draft_cached", "later_draft", "joint_safe",
+                                      "joint_blocks", "joint_first_draft"])
 def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, blocker):
     monkeypatch.setenv("CDB_AV_INTRA_WINDOW", "1")
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
     queue._kv_reservation_policy = "domain_refill"
     queue._defer_refill_for_ready = blocker != "disabled"
-    queue._protect_first_draft_refill = blocker in ("first_draft", "first_draft_cached", "later_draft")
+    queue._protect_first_draft_refill = blocker in (
+        "first_draft", "first_draft_cached", "later_draft", "joint_first_draft")
+    queue._defer_refill_joint_verify = blocker in ("joint_safe", "joint_blocks", "joint_first_draft")
     queue.cached_leases = {"waiting": (2,)} if blocker == "first_draft_cached" else {}
     queue.online_phase_enabled = queue._p3_window_open = True
     queue._uses_mixed_prefill = True
@@ -216,7 +219,9 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
     queue.draft_wait = {"waiting": object()}
     queue._progress_headroom = 8 if blocker == "default_reserve" else 6
     queue._safe_kv_claims = lambda: [KVClaim("carry", 1, 1, 2, 2)]
-    target_pool = SimpleNamespace(get_num_free_blocks=lambda: 6 if blocker == "kv_target" else 7)
+    target_pool = SimpleNamespace(get_num_free_blocks=lambda: (
+        6 if blocker == "kv_target" or queue._defer_refill_joint_verify else 7))
+    queue._ready_batch_fits_progress = lambda lengths, running: blocker != "joint_blocks"
     queue._model_domain_pool = SimpleNamespace(
         get_num_free_blocks=lambda: 6 if blocker == "kv_draft" else 7)
     queue.reconcile = lambda: None
@@ -257,8 +262,36 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
     queue.rpc, queue.plans = rpc, plans
     before = queue.leases.copy(), queue.draft_wait.copy(), queue.ready.copy()
     assert queue.advance_one_step()
-    deferred = blocker in (None, "first_draft_cached", "later_draft")
+    deferred = blocker in (None, "first_draft_cached", "later_draft", "joint_safe")
     assert calls == ([] if deferred else ["plans"])
     assert (queue.leases, queue.draft_wait, queue.ready) == before
     if blocker not in ("narrow", "prefill"):
         assert queue._online_end_reason == "ready_batch"
+
+
+@pytest.mark.parametrize("free,finisher,width,expected", [
+    (12, "pin", 4, False),
+    (13, "pin", 4, True),
+    (13, None, 4, False),
+    (13, "pin", 3, False),
+])
+def test_joint_refill_requires_every_ready_row_under_the_same_finisher(free, finisher, width, expected):
+    from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+    ids = [f"r{i}" for i in range(width)]
+    claims = [KVClaim("pin", 5, 5, 8, 8), *[KVClaim(rid, 1, 1, 3, 2) for rid in ids]]
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.block_size = 16
+    queue._progress_headroom = 6
+    queue._kv_progress_request_id = finisher
+    queue._safe_kv_claims = lambda: claims
+    queue._model_domain_pool = SimpleNamespace(get_num_free_blocks=lambda: 10)
+    queue.s = SimpleNamespace(max_num_running_reqs=4, max_model_len=128, num_lookahead_tokens=8,
+                              kv_cache_manager=SimpleNamespace(block_pool=SimpleNamespace(
+                                  get_num_free_blocks=lambda: free)))
+    running = {rid: SimpleNamespace(num_computed_tokens=15) for rid in ids}
+    before = tuple(claims)
+    assert all(progress_after_growth(free, 10, claims, rid, target=1, margin=6,
+                                    progress=finisher) is not None for rid in ids)
+    assert queue._ready_batch_fits_progress(dict.fromkeys(ids, 1), running) is expected
+    assert tuple(claims) == before and queue._kv_progress_request_id == finisher
