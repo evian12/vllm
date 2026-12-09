@@ -910,6 +910,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
         if not self._complete_domain_reservations_fit():
             return False
+        if getattr(self, '_protect_first_draft_refill', False) and any(
+                rid in self.draft_wait and request.num_output_tokens == 1
+                and rid not in self.cached_leases for rid, request in running.items()):
+            # The first Target token already started this stream. Let the
+            # ordinary planner serve its first Draft context before another
+            # full Ready batch can postpone that opportunity.
+            emit('p2_protect_first_draft_refill', window=self.window)
+            return False
         emit('p2_defer_refill_for_ready', window=self.window, ready=len(lengths),
              waiting=len(self.draft_wait))
         return True
@@ -1324,6 +1332,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._defer_refill_for_ready = (
             self.online_phase_enabled and self.progress_kv_enabled
             and is_enabled('CDB_AV_DEFER_REFILL_FOR_READY', default=False))
+        self._protect_first_draft_refill = (
+            self._defer_refill_for_ready
+            and is_enabled('CDB_AV_PROTECT_FIRST_DRAFT_REFILL', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(

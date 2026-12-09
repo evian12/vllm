@@ -195,12 +195,15 @@ def test_engine_skips_empty_target_dispatch_while_draft_owns_phase(monkeypatch):
 
 
 @pytest.mark.parametrize("blocker", [None, "disabled", "narrow", "budget", "kv_target",
-                                      "kv_draft", "default_reserve", "prefill"])
+                                      "kv_draft", "default_reserve", "prefill", "first_draft",
+                                      "first_draft_cached", "later_draft"])
 def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, blocker):
     monkeypatch.setenv("CDB_AV_INTRA_WINDOW", "1")
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
     queue._kv_reservation_policy = "domain_refill"
     queue._defer_refill_for_ready = blocker != "disabled"
+    queue._protect_first_draft_refill = blocker in ("first_draft", "first_draft_cached", "later_draft")
+    queue.cached_leases = {"waiting": (2,)} if blocker == "first_draft_cached" else {}
     queue.online_phase_enabled = queue._p3_window_open = True
     queue._uses_mixed_prefill = True
     queue._p3_steps = 0
@@ -231,6 +234,8 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
                         num_output_placeholders=0, spec_token_ids=[7] if rid == "published" else [])
         for rid in ("published", "r1", "r2", "r3", "carry", "waiting")
     ]
+    if blocker == "later_draft":
+        running[-1].num_output_tokens = 2
     if blocker == "prefill":
         running.append(SimpleNamespace(request_id="continued", num_output_tokens=0, arrival_time=0))
     queue.s = SimpleNamespace(running=running, waiting=[], use_pp=False, max_model_len=512,
@@ -252,7 +257,8 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
     queue.rpc, queue.plans = rpc, plans
     before = queue.leases.copy(), queue.draft_wait.copy(), queue.ready.copy()
     assert queue.advance_one_step()
-    assert calls == ([] if blocker is None else ["plans"])
+    deferred = blocker in (None, "first_draft_cached", "later_draft")
+    assert calls == ([] if deferred else ["plans"])
     assert (queue.leases, queue.draft_wait, queue.ready) == before
     if blocker not in ("narrow", "prefill"):
         assert queue._online_end_reason == "ready_batch"
