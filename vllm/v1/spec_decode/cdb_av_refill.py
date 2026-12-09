@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 
 _REFILL_SUMMARY_EVENTS = {
+    'p2_target_empty_row_reused',
     'k_policy_config',
     'window_begin',
     'window_end',

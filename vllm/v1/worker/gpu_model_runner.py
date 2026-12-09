@@ -434,6 +434,19 @@ class GPUModelRunner(
 
         # Async scheduling
         self.use_async_scheduling = self.scheduler_config.async_scheduling
+        self._cdb_keep_empty_target_row = (
+            os.getenv("CDB_AV_KEEP_EMPTY_TARGET_ROW") == "1"
+            and os.getenv("CDB_AV_PERSISTENT") == "1"
+            and os.getenv("CDB_AV_ONLINE_PHASE") == "1"
+            and not self.use_async_scheduling
+            and not self.supports_mm_inputs
+            and not self.is_pooling_model
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.data_parallel_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.ec_transfer_config is None
+        )
+        self._cdb_empty_target_row = None
 
         # Sampler
         self.sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
@@ -892,6 +905,40 @@ class GPUModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        rebuild_empty_row = None
+        if getattr(self, "_cdb_keep_empty_target_row", False):
+            cached_rows = self.input_batch.req_id_to_index
+            if (
+                not scheduler_output.total_num_scheduled_tokens
+                and not scheduler_output.finished_req_ids
+                and not scheduler_output.preempted_req_ids
+                and not scheduler_output.free_encoder_mm_hashes
+                and len(cached_rows) == 1
+            ):
+                self._cdb_empty_target_row = next(iter(cached_rows))
+                return
+
+            retained = self._cdb_empty_target_row
+            self._cdb_empty_target_row = None
+            if retained is not None:
+                # Reuse only a single greedy Verify in the original row. Every
+                # other layout follows the normal removal/rebuild path.
+                if (
+                    len(scheduler_output.num_scheduled_tokens) == 1
+                    and retained in scheduler_output.scheduled_spec_decode_tokens
+                    and retained in self.input_batch.greedy_reqs
+                    and retained not in scheduler_output.finished_req_ids
+                    and not scheduler_output.preempted_req_ids
+                    and not scheduler_output.scheduled_new_reqs
+                    and scheduler_output.scheduled_cached_reqs.req_ids == [retained]
+                    and not scheduler_output.scheduled_cached_reqs.resumed_req_ids
+                ):
+                    from vllm.v1.spec_decode.cdb_av_refill import emit
+
+                    emit("p2_target_empty_row_reused")
+                else:
+                    rebuild_empty_row = retained
+
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
@@ -928,6 +975,8 @@ class GPUModelRunner(
         # consecutive batches contain mostly the same requests. If batches
         # have low request overlap (e.g., alternating between two distinct
         # sets of requests), this optimization becomes very inefficient.
+        if rebuild_empty_row is not None and rebuild_empty_row in cached_req_ids:
+            unscheduled_req_ids.add(rebuild_empty_row)
         for req_id in unscheduled_req_ids:
             self.input_batch.remove_request(req_id)
 
