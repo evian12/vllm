@@ -57,15 +57,12 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
-    common = 0
-    for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
-        if cached_token != current_token:
-            break
-        common += 1
-
-    # The final candidate and Target bonus token are not cached Draft inputs.
+    # The checks above prove that both sequences agree through the old
+    # prefix and accepted candidates, limited to materialized Draft inputs.
+    # The Target commit also includes its replacement or bonus token, so
+    # the proven span ends no later than the last forwarded Target input.
     bound = len(old_prefix) + accepted
-    return min(common, bound), None, None
+    return min(len(cached_inputs), bound), None, None
 
 
 def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
@@ -1462,15 +1459,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             reuse_start=0
             reuse_reason="no_cached_lease"
             if commit is not None:
-                expected_cached_inputs = (
-                    list(commit["old_prefix"]) + list(commit["drafts"][:-1])
-                )
+                old_prefix = commit["old_prefix"]
+                prior_drafts = commit["drafts"]
+                expected_cached_inputs = old_prefix + prior_drafts[:-1]
                 reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
-                    expected_cached_inputs,
-                    prefix,
-                    list(commit["old_prefix"]),
-                    list(commit["drafts"]),
-                    commit,
+                    expected_cached_inputs, prefix, old_prefix, prior_drafts, commit,
                 )
             else:
                 reuse_detail = "no_prior_commit"

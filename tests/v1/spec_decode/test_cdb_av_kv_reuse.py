@@ -89,6 +89,19 @@ def test_reuse_full_acceptance_is_bounded_by_materialized_inputs():
     ) == (len(old_prefix) + len(drafts) - 1, None)
 
 
+def test_reuse_does_not_count_matching_tokens_past_verified_acceptance():
+    old_prefix = [1, 2, 3]
+    drafts = [10, 11, 12, 13]
+    generated = [10, 11]
+    prefix = old_prefix + generated + [12, 99]
+    # The replacement and later Target token happen to match cached
+    # candidates. Reuse still stops at the one certified accepted token.
+    assert reuse_span_diagnostic(
+        old_prefix + drafts[:-1], prefix, old_prefix, drafts,
+        make_certificate(old_prefix, drafts, generated),
+    ) == (len(old_prefix) + 1, None, None)
+
+
 def test_divergence_inside_certified_commit_falls_back():
     old_prefix = [1, 2, 3]
     drafts = [10, 11, 12]
