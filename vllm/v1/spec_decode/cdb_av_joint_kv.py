@@ -136,7 +136,7 @@ class TargetPlan:
     fresh: frozenset[str]
 
 
-def forecast_target(queue, token_budget):
+def forecast_target(queue, token_budget, *, selected=None):
     """Project the complete synchronous text Target pass without allocation."""
     from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
@@ -156,11 +156,21 @@ def forecast_target(queue, token_budget):
     free = (manager.block_pool.get_num_free_blocks(), queue.draft_pool.get_num_free_blocks())
     progress = queue._live_progress_id(claims)
     by_id = {claim.request_id: claim for claim in claims}
-    frozen = queue.frozen
+    running = scheduler.running
+    if selected is None:
+        frozen = queue.frozen
+    else:
+        from vllm.v1.spec_decode.cdb_av_config import get_frozen_request_ids
+
+        selected = frozenset(selected)
+        frozen = set(queue.draft_wait) | get_frozen_request_ids(
+            queue.leases, queue.ready, selected
+        )
+        running = sorted(running, key=lambda request: request.request_id not in selected)
     verified = set()
     scheduled = []
     remaining = token_budget
-    for request in scheduler.running:
+    for request in running:
         if not remaining or len(scheduled) == capacity:
             break
         rid = request.request_id
@@ -235,6 +245,33 @@ def forecast_target(queue, token_budget):
 
     return TargetPlan({row.request_id: row.query_tokens for row in scheduled},
                       frozenset(verified), frozenset(fresh))
+
+
+def compare_optional_prefill(queue, selected, token_budget):
+    """Prove both dispatches and check whether pure Verify can feed Draft."""
+    full = forecast_target(queue, token_budget, selected=selected)
+    mixed = forecast_target(queue, token_budget, selected=selected[:-1])
+    head = queue.s.waiting.peek_request().request_id
+    if (full is None or mixed is None or full.verify != set(selected)
+            or mixed.verify != set(selected[:-1]) or mixed.fresh != {head}
+            or full.fresh or len(full.scheduled) != len(mixed.scheduled)):
+        return None
+    less_target_work = sum(full.scheduled.values()) < sum(mixed.scheduled.values())
+    cheap_draft = (2 * len(full.verify) <= queue.s.max_num_scheduled_tokens
+                   and all(_cached_continuation(queue, rid) for rid in full.verify))
+    return full, mixed, less_target_work and cheap_draft
+
+
+def _cached_continuation(queue, rid):
+    request = queue.s.requests[rid]
+    params = request.sampling_params
+    query_tokens = len(queue.ready[rid]["tokens"]) + 1
+    # A verified continuation doesn't consume another full Draft prefill.
+    # Early stopping and insufficient remaining context make supply uncertain.
+    return (rid in queue.cached_leases and params is not None and params.ignore_eos
+            and not params.stop and not params.stop_token_ids
+            and request.max_tokens - request.num_output_tokens > query_tokens
+            and request.num_tokens + query_tokens + queue.max_k < queue.s.max_model_len)
 
 
 def _target_row(queue, request, tokens, claim, lookahead):

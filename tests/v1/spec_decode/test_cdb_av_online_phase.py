@@ -451,3 +451,64 @@ def test_joint_target_forecast_matches_real_scheduler(
     ]
     assert "p2_joint_target_mixed_match" in events
     assert "p2_joint_target_mismatch" not in events
+
+
+@pytest.mark.parametrize(
+    ("mode", "already_deferred", "head_tokens", "expect_defer"),
+    [("shadow", False, 16, False), ("bounded", False, 16, True),
+     ("bounded", True, 16, False), ("bounded", False, 2, False)],
+)
+def test_joint_prefill_policy_reaches_real_scheduler_and_bounds_head_wait(
+    tmp_path, monkeypatch, mode, already_deferred, head_tokens, expect_defer,
+):
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+        max_model_len=512, num_blocks=64, skip_tokenizer_init=True,
+    )
+    verify = create_requests(num_requests=4, num_tokens=16, max_tokens=32)
+    fresh, = create_requests(num_requests=1, num_tokens=head_tokens, max_tokens=32,
+                             req_ids=["fresh"])
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = scheduler
+    queue.window = 1
+    queue.block_size, queue.max_k = 16, 8
+    queue.online_phase_enabled = True
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = DraftDomainBlockPool(64, False, 16)
+    queue.leases, queue.cached_leases, queue.inflight, queue.draft_wait = {}, {}, {}, {}
+    queue.ready = {}
+    queue._online_mix_waiting_prefill = queue._preserve_prefill_kv_headroom = True
+    queue._online_prefill_wait = 0
+    queue._joint_prefill_policy = mode
+    queue._joint_prefill_deferred = fresh.request_id if already_deferred else None
+    scheduler._cdb_p2 = queue
+
+    for request in verify:
+        scheduler.kv_cache_manager.allocate_slots(request, 16)
+        request.num_computed_tokens = 16
+        request.append_output_token_ids([42])
+        request.spec_token_ids = [7, 8, 9]
+        request.sampling_params.ignore_eos = True
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+        queue.ready[request.request_id] = {"tokens": [7, 8, 9], "ready_at": 1.0}
+        queue.cached_leases[request.request_id] = queue.draft_pool.get_new_blocks(2)
+    scheduler.add_request(fresh)
+
+    events = []
+    monkeypatch.setattr(cdb_av_kv_reuse, "emit", lambda event, **data: events.append(event))
+    monkeypatch.setattr(PersistentDraftQueue, "before_target", lambda *args: None)
+
+    output = scheduler.schedule()
+    queue.before_target(output)
+    assert len(output.scheduled_spec_decode_tokens) == (4 if expect_defer else 3)
+    assert (fresh.request_id in output.num_scheduled_tokens) is not expect_defer
+    assert (queue._joint_prefill_deferred == fresh.request_id) == expect_defer
+    assert ("p2_joint_prefill_favors_verify" in events) == (head_tokens > 4)
+    assert ("p2_joint_prefill_deferred" in events) == expect_defer
+    assert ("p2_joint_prefill_deferred_head_admitted" in events) == already_deferred
+    assert "p2_joint_prefill_matched" in events
+    assert "p2_joint_prefill_mismatch" not in events

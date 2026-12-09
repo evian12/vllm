@@ -956,8 +956,31 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
+            if getattr(self, "_joint_prefill_policy", None):
+                return self._choose_optional_prefill(selected, token_budget)
             return selected[:-1]
         return selected
+
+    def _choose_optional_prefill(self, selected, token_budget):
+        from vllm.v1.spec_decode.cdb_av_joint_kv import compare_optional_prefill
+
+        alternatives = compare_optional_prefill(self, selected, token_budget)
+        if alternatives is None:
+            emit("p2_joint_prefill_unproven")
+            return selected[:-1]
+        full, mixed, prefer_verify = alternatives
+        emit("p2_joint_prefill_compared")
+        head = self.s.waiting.peek_request().request_id
+        if prefer_verify:
+            emit("p2_joint_prefill_favors_verify")
+        if (prefer_verify and self._joint_prefill_policy == "bounded"
+                and self._joint_prefill_deferred != head):
+            self._joint_prefill_deferred = head
+            self._joint_prefill_forecast = full
+            emit("p2_joint_prefill_deferred")
+            return selected
+        self._joint_prefill_forecast = mixed
+        return selected[:-1]
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -1350,6 +1373,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             "CDB_AV_KV_CHECK_REUSE", default=False)
         self._joint_target_shadow = is_enabled(
             "CDB_AV_JOINT_TARGET_SHADOW", default=False)
+        self._joint_prefill_policy = os.getenv("CDB_AV_JOINT_PREFILL_POLICY", "")
+        if self._joint_prefill_policy not in ("", "shadow", "bounded"):
+            raise ValueError("Invalid CDB_AV_JOINT_PREFILL_POLICY")
+        self._joint_prefill_deferred = None
         super().__init__(engine)
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
@@ -1443,6 +1470,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+
+        if getattr(self, "_joint_prefill_policy", None):
+            forecast = self.__dict__.pop("_joint_prefill_forecast", None)
+            fresh = {row.req_id for row in output.scheduled_new_reqs}
+            if self._joint_prefill_deferred in fresh:
+                self._joint_prefill_deferred = None
+                emit("p2_joint_prefill_deferred_head_admitted")
+            if forecast is not None:
+                if (forecast.scheduled != output.num_scheduled_tokens
+                        or forecast.verify != set(output.scheduled_spec_decode_tokens)
+                        or forecast.fresh != fresh):
+                    logger.warning("[CDB_JOINT_PREFILL_MISMATCH] planned=%s actual=%s",
+                                   forecast.scheduled, output.num_scheduled_tokens)
+                    emit("p2_joint_prefill_mismatch")
+                else:
+                    emit("p2_joint_prefill_matched")
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
