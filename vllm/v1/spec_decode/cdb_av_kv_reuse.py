@@ -14,7 +14,8 @@ import torch
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
 from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
-from vllm.v1.spec_decode.cdb_av_refill import emit
+from vllm.v1.spec_decode.cdb_av_refill import _pack_greedy_confidence, emit
+from vllm.v1.spec_decode.cdb_av_draft_query_worker import DraftQueryWorker
 from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint, BATCH_ENABLED
 from vllm.v1.spec_decode.cdb_av_kv_metrics import kv_segment_errors
 
@@ -87,8 +88,31 @@ class ReuseDraftSession(PersistentDraftSession):
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
         self._fresh_extension_offers = ()
+        self._draft_query_worker = None
+        if os.getenv('CDB_AV_DRAFT_QUERY_LOOKAHEAD', '0') == '1':
+            if (self.policy != 'hf_confidence' or self._draft_stage_profiler is not None
+                    or os.getenv('CDB_AV_REUSE_REPLAY', '0') == '1'):
+                raise ValueError('Draft query lookahead requires HF confidence and unprofiled execution')
+            config = proposer.draft_model_config
+            self._draft_query_worker = DraftQueryWorker(
+                config.get_vocab_size(), config.max_model_len, _pack_greedy_confidence, emit)
+            logger.info('[CDB_DRAFT_QUERY_LOOKAHEAD] %s', __file__)
+
+    def _cancel_draft_query(self):
+        worker = getattr(self, '_draft_query_worker', None)
+        if worker is not None:
+            worker.cancel(self)
+
+    def open_window(self, payload, requests):
+        self._cancel_draft_query()
+        return super().open_window(payload, requests)
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
+        worker = getattr(self, '_draft_query_worker', None)
+        if worker is not None:
+            packet = worker.forward(self, super()._forward, ids, cad, req_ids, phase)
+            if packet is not None:
+                return packet
         result = super()._forward(ids, positions, cad, last_indices, req_ids, phase)
         if os.getenv('CDB_AV_REUSE_REPLAY', '0') == '1' and phase != 'reuse_reference_full':
             q = cad.query_start_loc_cpu.tolist()
@@ -638,6 +662,7 @@ class ReuseDraftSession(PersistentDraftSession):
         return {'prepared': [p['req_id'] for p in plans]}
 
     def prepare(self, plans, requests):
+        self._cancel_draft_query()
         self.validate_plan_caps(plans)
         # Keep the byte-level independent audit path unchanged. Production
         # requests without audit leases use the mixed Prefill+Decode path.
@@ -700,6 +725,9 @@ class ReuseDraftSession(PersistentDraftSession):
         self.active.append(rid)
 
     def step(self, draft_extension=None):
+        query = getattr(self, '_draft_query_worker', None)
+        if draft_extension is not None or (query is not None and self.pending_prefill):
+            self._cancel_draft_query()
         if draft_extension is not None:
             draft_extension = tuple(draft_extension)
             self._extend_fresh_stop(draft_extension)
@@ -724,8 +752,18 @@ class ReuseDraftSession(PersistentDraftSession):
                     f'Pending Prefill KV lineage mismatch for {rid}: '
                     f'{len(self.members[rid]["kv_inputs"])} != {start}')
 
-        # Parent executes one packed forward and updates token/progress state.
-        status = super().step()
+        # Parent still updates one logical step, using a Forward or a retained
+        # query payload under the same Draft lease.
+        if query is not None:
+            query.stepping = True
+        try:
+            status = super().step()
+        except Exception:
+            self._cancel_draft_query()
+            raise
+        finally:
+            if query is not None:
+                query.stepping = False
 
         # The old worker cache remains visible during Prepare/Forward so its
         # KV can be reused. Retire its metadata only after the mixed Forward
@@ -771,6 +809,7 @@ class ReuseDraftSession(PersistentDraftSession):
         return status
 
     def boundary(self, *, online_window=None, online_step=None):
+        self._cancel_draft_query()
         done = {
             rid: m for rid, m in self.members.items()
             if m['ready']
@@ -793,6 +832,7 @@ class ReuseDraftSession(PersistentDraftSession):
         return result
 
     def drop(self, ids):
+        self._cancel_draft_query()
         result = super().drop(ids)
 
         for rid in ids:

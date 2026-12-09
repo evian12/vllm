@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.spec_decode.cdb_av_draft_stage_profile import get_draft_stage_profiler
 from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+from vllm.v1.spec_decode.cdb_av_draft_query_worker import DraftQueryPayload
 from vllm.v1.spec_decode.cdb_av_acceptance import should_stop
 from vllm.v1.spec_decode.cdb_av_config import (
     confidence_stop_flags,
@@ -947,8 +948,12 @@ class RefillSession:
         completed = []
         sample = self._draft_stage_pending
         update_cpu_start = None
+        packet = logits if isinstance(logits, DraftQueryPayload) else None
         if logits is not None:
-            if logits.ndim != 2 or logits.shape[0] != len(worked):
+            if packet is not None:
+                if self.policy != 'hf_confidence' or len(packet.rows) != len(worked):
+                    raise RuntimeError('Draft query payload/request alignment mismatch')
+            elif logits.ndim != 2 or logits.shape[0] != len(worked):
                 raise RuntimeError('Draft logits/request alignment mismatch')
 
             confidence_values = None
@@ -962,27 +967,30 @@ class RefillSession:
                 ))
             )
             if need_confidence:
-                if sample is not None:
-                    sample.start('confidence_gpu')
-                # The graph may have packed the identical greedy HF result.
-                packed_gpu = getattr(self, '_draft_graph_packed', None)
-                if packed_gpu is None:
-                    packed_gpu = _pack_greedy_confidence(logits)
-                if sample is not None:
-                    sample.end('confidence_gpu')
-                    d2h_total_start = time.perf_counter()
-                    # Split the blocking host wait from the tiny device-to-host
-                    # materialization. packed_gpu was produced on this stream.
-                    gpu_wait_start = time.perf_counter()
-                    torch.cuda.current_stream(
-                        device=packed_gpu.device).synchronize()
-                    sample.cpu_span(
-                        'pre_d2h_gpu_wait_cpu_ms', gpu_wait_start)
-                    d2h_copy_start = time.perf_counter()
-                packed = packed_gpu.cpu().tolist()
-                if sample is not None:
-                    sample.cpu_span('d2h_materialize_cpu_ms', d2h_copy_start)
-                    sample.cpu_span('d2h_wait_cpu_ms', d2h_total_start)
+                if packet is not None:
+                    packed = packet.rows
+                else:
+                    if sample is not None:
+                        sample.start('confidence_gpu')
+                    # The graph may have packed the identical greedy HF result.
+                    packed_gpu = getattr(self, '_draft_graph_packed', None)
+                    if packed_gpu is None:
+                        packed_gpu = _pack_greedy_confidence(logits)
+                    if sample is not None:
+                        sample.end('confidence_gpu')
+                        d2h_total_start = time.perf_counter()
+                        # Split the blocking host wait from the tiny device-to-host
+                        # materialization. packed_gpu was produced on this stream.
+                        gpu_wait_start = time.perf_counter()
+                        torch.cuda.current_stream(
+                            device=packed_gpu.device).synchronize()
+                        sample.cpu_span(
+                            'pre_d2h_gpu_wait_cpu_ms', gpu_wait_start)
+                        d2h_copy_start = time.perf_counter()
+                    packed = packed_gpu.cpu().tolist()
+                    if sample is not None:
+                        sample.cpu_span('d2h_materialize_cpu_ms', d2h_copy_start)
+                        sample.cpu_span('d2h_wait_cpu_ms', d2h_total_start)
                 token_values = [int(row[0]) for row in packed]
                 confidence_values = [float(row[1]) for row in packed]
                 stops = confidence_stop_flags(confidence_values, self.threshold)
