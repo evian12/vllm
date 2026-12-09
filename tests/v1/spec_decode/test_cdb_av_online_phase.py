@@ -250,6 +250,17 @@ def test_full_ready_defers_crossing_refill_without_mutating_queue(monkeypatch, b
         return []
 
     queue.rpc, queue.plans = rpc, plans
+    outcome, lengths = queue._assess_refill_for_ready(rpc("step"))
+    assert outcome == {
+        None: "eligible", "disabled": "disabled", "narrow": "ready_width",
+        "budget": "token_budget", "kv_target": "full_reservations",
+        "kv_draft": "full_reservations", "default_reserve": "full_reservations",
+        "prefill": "running_membership",
+    }[blocker]
+    if outcome in {"eligible", "full_reservations"}:
+        assert lengths == {"published": 1, "r1": 2, "r2": 2, "r3": 2}
+    else:
+        assert lengths is None
     before = queue.leases.copy(), queue.draft_wait.copy(), queue.ready.copy()
     assert queue.advance_one_step()
     assert calls == ([] if blocker is None else ["plans"])

@@ -882,23 +882,36 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def defer_refill_for_ready(self, status):
         """Leave the next Draft admission to opening after a full Ready batch."""
-        if not getattr(self, '_defer_refill_for_ready', False) or not self.draft_wait:
+        reason, lengths = self._assess_refill_for_ready(status)
+        if reason != 'eligible':
             return False
+        emit('p2_defer_refill_for_ready', window=self.window, ready=len(lengths),
+             waiting=len(self.draft_wait))
+        return True
+
+    def _assess_refill_for_ready(self, status):
+        """Return the first failed check and the Ready shape at the KV gate."""
+        if not getattr(self, '_defer_refill_for_ready', False):
+            return 'disabled', None
+        if not self.draft_wait:
+            return 'no_waiting_draft', None
         scheduler = self.s
-        if (scheduler.use_pp or scheduler.need_mamba_block_aligned_split
-                or self.inflight):
-            return False
+        if scheduler.use_pp or scheduler.need_mamba_block_aligned_split:
+            return 'incompatible_scheduler', None
+        if self.inflight:
+            return 'verify_inflight', None
         lengths = {rid: len(record['tokens']) for rid, record in self.ready.items()}
         lengths.update((rid, status['progress'][rid]) for rid in status['ready_req_ids'])
         capacity = scheduler.max_num_running_reqs
-        if (len(lengths) < capacity
-                or scheduler.max_num_scheduled_tokens < capacity * (self.max_k + 1)):
-            return False
+        if len(lengths) < capacity:
+            return 'ready_width', None
+        if scheduler.max_num_scheduled_tokens < capacity * (self.max_k + 1):
+            return 'token_budget', None
         running = {request.request_id: request for request in scheduler.running}
         owned = self.leases.keys() | self.ready.keys() | self.draft_wait.keys()
         if not lengths.keys() <= running.keys() <= owned:
             # Continued Prefill or recompute could leave Verify with fewer rows.
-            return False
+            return 'running_membership', None
         for rid, length in lengths.items():
             request = running[rid]
             tokens = self.ready[rid]['tokens'] if rid in self.ready else ()
@@ -907,12 +920,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or request.num_output_placeholders or request.num_computed_tokens != request.num_tokens - 1
                     or request.num_computed_tokens + length + 1 > scheduler.max_model_len - 1
                     or tuple(request.spec_token_ids) != tuple(tokens)):
-                return False
+                return 'verify_row_state', None
         if not self._complete_domain_reservations_fit():
-            return False
-        emit('p2_defer_refill_for_ready', window=self.window, ready=len(lengths),
-             waiting=len(self.draft_wait))
-        return True
+            return 'full_reservations', lengths
+        return 'eligible', lengths
 
     def _complete_domain_reservations_fit(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
