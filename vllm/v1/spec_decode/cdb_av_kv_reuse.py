@@ -1222,7 +1222,27 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # cannot occupy every Ready slot ahead of the progress request.
             order = self._safe_kv_order()
             self.s.running.sort(key=lambda request: order[request.request_id])
-        return super().begin_target_schedule(token_budget)
+        super().begin_target_schedule(token_budget)
+        if getattr(self, "_joint_kv_shadow", False):
+            from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_verify
+
+            self._joint_kv_forecast = forecast_verify(self, token_budget)
+
+    def update_target_selection(self, scheduled_ready_ids):
+        super().update_target_selection(scheduled_ready_ids)
+        if not getattr(self, "_joint_kv_shadow", False):
+            return
+        forecast = self.__dict__.pop("_joint_kv_forecast", None)
+        actual = self._target_selected_ready
+        if forecast is None:
+            if actual:
+                emit("p2_joint_kv_shadow_unsupported", verify_rows=len(actual))
+            return
+        if forecast == actual:
+            emit("p2_joint_kv_shadow_match", verify_rows=len(actual))
+        else:
+            emit("p2_joint_kv_shadow_mismatch", predicted=sorted(forecast),
+                 actual=sorted(actual), window=self.window)
 
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()

@@ -11,7 +11,7 @@ from vllm import SamplingParams
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.spec_decode import cdb_av_persistent
+from vllm.v1.spec_decode import cdb_av_kv_reuse, cdb_av_persistent
 from vllm.v1.spec_decode.cdb_av_config import validate_draft_step_status
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
@@ -282,7 +282,12 @@ def test_target_work_prefill_proof_matches_waiting_head_guard():
 
 
 
-def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("joint_shadow", [False, True])
+def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(
+        tmp_path, monkeypatch, joint_shadow):
+    shadow_events = []
+    monkeypatch.setattr(cdb_av_kv_reuse, "emit",
+                        lambda name, **data: shadow_events.append((name, data)))
     monkeypatch.setenv("CDB_AV_CARRY_VALIDATE", "0")
     monkeypatch.setattr(cdb_av_persistent.torch.cuda, "synchronize", lambda device: None)
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
@@ -300,6 +305,7 @@ def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(tmp_pat
     queue._kv_reservation_policy = "domain_refill"
     queue.online_phase_enabled, queue._p3_window_open = True, True
     queue._carry_verify_fallback, queue.draft_wait_enabled = True, True
+    queue._joint_kv_shadow = joint_shadow
     queue._online_ready_since, queue._online_ready_wait = {}, .05
     queue._online_last_target, queue._online_prefill_wait = 0, .1
     queue._model_domain_pool = DraftDomainBlockPool(23, False, 16)
@@ -361,6 +367,8 @@ def test_empty_target_carry_fallback_reenters_draft_after_partial_commit(tmp_pat
 
     output = scheduler.schedule()
     assert output.scheduled_spec_decode_tokens == {pin.request_id: drafts}
+    assert [(key, data) for key, data in shadow_events if "joint_kv_shadow" in key] == (
+        [("p2_joint_kv_shadow_match", {"verify_rows": 1})] if joint_shadow else [])
     assert not output.preempted_req_ids
     queue.before_target(output)
     assert pin.request_id in queue.inflight and pin.request_id not in queue.ready

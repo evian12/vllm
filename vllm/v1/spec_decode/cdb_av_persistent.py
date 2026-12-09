@@ -437,6 +437,7 @@ class PersistentDraftQueue:
             self._target_work_gate = is_enabled("CDB_AV_TARGET_WORK_GATE", default=False)
             self._carry_verify_fallback = is_enabled("CDB_AV_CARRY_VERIFY_FALLBACK", default=False)
             self._target_work_shadow = is_enabled("CDB_AV_TARGET_WORK_SHADOW", default=False)
+            self._joint_kv_shadow = is_enabled("CDB_AV_JOINT_KV_SHADOW", default=False)
         self.max_k = self.s.num_spec_tokens
         if type(self.max_k) is not int or self.max_k < 1:
             raise ValueError(
