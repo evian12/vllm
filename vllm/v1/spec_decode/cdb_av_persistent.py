@@ -1451,6 +1451,9 @@ class PersistentDraftQueue:
         self._target_selected_ready = set()
         return True
 
+    def defer_refill_for_ready(self, status):
+        return False
+
     def advance_one_step(self):
         """Execute one Draft step and refill every newly available Active slot."""
         if not getattr(self, "_p3_window_open", False):
@@ -1511,7 +1514,7 @@ class PersistentDraftQueue:
         if (intra and status["remaining_steps"] != 0
                 and not status.get('prefill_pending', False)):
             slots = max(0, int(status.get("slots", 0)))
-            if slots:
+            if slots and not self.defer_refill_for_ready(status):
                 previous_leases = set(self.leases)
                 self._cdb_admit_limit = slots
                 self._cdb_admit_token_limit = (

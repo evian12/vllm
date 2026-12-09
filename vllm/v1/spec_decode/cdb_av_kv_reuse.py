@@ -880,6 +880,40 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         return ticket
 
+    def defer_refill_for_ready(self, status):
+        """Leave the next Draft admission to opening after a full Ready batch."""
+        if not getattr(self, '_defer_refill_for_ready', False) or not self.draft_wait:
+            return False
+        scheduler = self.s
+        if (scheduler.use_pp or scheduler.need_mamba_block_aligned_split
+                or self.inflight):
+            return False
+        lengths = {rid: len(record['tokens']) for rid, record in self.ready.items()}
+        lengths.update((rid, status['progress'][rid]) for rid in status['ready_req_ids'])
+        capacity = scheduler.max_num_running_reqs
+        if (len(lengths) < capacity
+                or scheduler.max_num_scheduled_tokens < capacity * (self.max_k + 1)):
+            return False
+        running = {request.request_id: request for request in scheduler.running}
+        owned = self.leases.keys() | self.ready.keys() | self.draft_wait.keys()
+        if not lengths.keys() <= running.keys() <= owned:
+            # Continued Prefill or recompute could leave Verify with fewer rows.
+            return False
+        for rid, length in lengths.items():
+            request = running[rid]
+            tokens = self.ready[rid]['tokens'] if rid in self.ready else ()
+            if (not 1 <= length <= self.max_k or request.status != RequestStatus.RUNNING
+                    or request.is_finished() or request.has_encoder_inputs
+                    or request.num_output_placeholders or request.num_computed_tokens != request.num_tokens - 1
+                    or request.num_computed_tokens + length + 1 > scheduler.max_model_len - 1
+                    or tuple(request.spec_token_ids) != tuple(tokens)):
+                return False
+        if not self._complete_domain_reservations_fit():
+            return False
+        emit('p2_defer_refill_for_ready', window=self.window, ready=len(lengths),
+             waiting=len(self.draft_wait))
+        return True
+
     def _complete_domain_reservations_fit(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
         return complete_reservations_fit(
@@ -1287,6 +1321,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
             and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
+        self._defer_refill_for_ready = (
+            self.online_phase_enabled and self.progress_kv_enabled
+            and is_enabled('CDB_AV_DEFER_REFILL_FOR_READY', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
