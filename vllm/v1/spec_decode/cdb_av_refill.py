@@ -488,8 +488,12 @@ class RefillSession:
                 entry['hidden'] = hidden
             cache[key] = entry
             if audit_pool:
+                pool_id = graph.pool()
+                pool_bytes = sum(segment['total_size'] for segment in
+                                 torch.cuda.memory.memory_snapshot(pool_id))
                 logger.info('[CDB_DRAFT_GRAPH_POOL] %s', json.dumps({
                     'key': key, 'shared': pool is not None,
+                    'pool_id': pool_id, 'pool_reserved_bytes': pool_bytes,
                     'reserved_before': reserved_before,
                     'reserved_after': torch.cuda.memory_reserved(p.device),
                 }))
