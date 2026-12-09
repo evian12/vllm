@@ -342,7 +342,19 @@ class RefillSession:
             cache = p._cdb_decode_graphs = {}
             p._cdb_decode_graph_storage = storage
             p._cdb_ragged_graph_hits = Counter()
+            p._cdb_full_graph_pool = None
+            p._cdb_full_graph_pool_stream = None
         return cache
+
+    def _full_graph_capture_pool(self, stream):
+        p = self.p
+        owner = getattr(p, '_cdb_full_graph_pool_stream', None)
+        if owner is not None:
+            return p._cdb_full_graph_pool if owner == stream else None
+        pool = torch.cuda.graph_pool_handle()
+        p._cdb_full_graph_pool = pool
+        p._cdb_full_graph_pool_stream = stream
+        return pool
 
     @staticmethod
     def _graph_phase_eligible(phase, last_indices):
@@ -364,7 +376,21 @@ class RefillSession:
             cache = self._decode_graph_cache()
         full_graph = (os.getenv('CDB_EXPERIMENT_DRAFT_FULL_GRAPH', '0') == '1'
                       and getattr(self, 'policy', None) == 'hf_confidence')
+        shared_pool_on = (
+            full_graph
+            and os.getenv('CDB_AV_DRAFT_GRAPH_SHARED_POOL') == '1'
+            and os.getenv('CDB_AV_PERSISTENT') == '1'
+            and not p.vllm_config.scheduler_config.async_scheduling
+        )
+        stream = (torch.cuda.current_stream(p.device).cuda_stream
+                  if shared_pool_on else None)
         entry = cache.get(key)
+        if entry is not None and entry.get('pool_stream') not in (None, stream):
+            # Capture temporary storage can only be shared on the original
+            # serial replay stream. Drain before replacing one cached graph.
+            torch.cuda.synchronize(p.device)
+            del cache[key]
+            entry = None
         if entry is not None and entry.get('full_graph', False) != full_graph:
             del cache[key]
             entry = None
@@ -424,12 +450,21 @@ class RefillSession:
         if profile is not None:
             profile.end('metadata')
 
+        audit_pool = os.getenv('CDB_AV_DRAFT_GRAPH_POOL_AUDIT') == '1'
         if key not in cache:
             # Capture only after all live metadata and input buffers are valid.
             # The next replay performs the current forward with those values.
             torch.cuda.synchronize(p.device)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            # The full HF result is synchronously copied to CPU in this Draft
+            # step. Later graphs depend only on model inputs and KV buffers
+            # allocated outside the capture pool.
+            pool = self._full_graph_capture_pool(stream) if stream is not None else None
+            entry['pool_stream'] = stream if pool is not None else None
+            reserved_before = torch.cuda.memory_reserved(p.device) if audit_pool else None
+            capture = (torch.cuda.graph(graph, pool=pool) if pool is not None
+                       else torch.cuda.graph(graph))
+            with capture:
                 with set_forward_context(
                     entry['per_layer'], p.vllm_config, num_tokens=n,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
@@ -452,6 +487,12 @@ class RefillSession:
             else:
                 entry['hidden'] = hidden
             cache[key] = entry
+            if audit_pool:
+                logger.info('[CDB_DRAFT_GRAPH_POOL] %s', json.dumps({
+                    'key': key, 'shared': pool is not None,
+                    'reserved_before': reserved_before,
+                    'reserved_after': torch.cuda.memory_reserved(p.device),
+                }))
             action = 'capture'
         else:
             action = 'replay'
@@ -475,7 +516,15 @@ class RefillSession:
                 static_max_query_len=static_cad.max_query_len,
                 dynamic_layout=dynamic_layout)))
         audit_count = getattr(p, '_cdb_full_draft_graph_checks', 0)
-        audit_full = (full_graph and audit_count < 24
+        cross_key_audit = False
+        if audit_pool:
+            last_key = getattr(p, '_cdb_pool_last_graph_key', None)
+            p._cdb_pool_last_graph_key = key
+            cross_key_audit = (
+                last_key is not None and last_key != key and action == 'replay'
+                and not entry.get('pool_cross_key_checked', False)
+            )
+        audit_full = (full_graph and (audit_count < 24 or cross_key_audit)
                       and os.getenv('CDB_EXPERIMENT_DRAFT_FULL_GRAPH_AUDIT') == '1')
         if full_graph:
             logits = entry['logits']
@@ -572,6 +621,14 @@ class RefillSession:
                 raise RuntimeError('Draft Decode Graph/eager validation mismatch')
             if audit_full:
                 p._cdb_full_draft_graph_checks = audit_count + 1
+                if cross_key_audit:
+                    entry['pool_cross_key_checked'] = True
+                    logger.info('[CDB_DRAFT_GRAPH_POOL_AUDIT] %s', json.dumps({
+                        'key': key, 'previous_key': last_key,
+                        'shared': entry.get('pool_stream') is not None,
+                        'hf_payload_exact': True, 'token_exact': token_exact,
+                        'kv_exact': kv_exact,
+                    }))
                 logger.info('[CDB_DRAFT_FULL_GRAPH_AUDIT] %s', json.dumps(dict(
                     number=audit_count + 1, phase=phase, key=key,
                     hf_payload_exact=True, token_exact=token_exact, kv_exact=kv_exact)))
