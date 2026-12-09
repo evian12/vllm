@@ -1443,7 +1443,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
         if getattr(self, "_draft_deadline", None) is not None and generated:
-            self._draft_deadline.observe_commit(req.request_id, time.monotonic(), len(drafts))
+            self._draft_deadline.observe_commit(
+                req.request_id, time.monotonic(), len(drafts or ()),
+            )
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(

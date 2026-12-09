@@ -90,3 +90,17 @@ def test_uses_a_configured_service_objective(monkeypatch):
         DraftDeadline.from_env()
     monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MS", "40")
     assert DraftDeadline.from_env().budget_s == 0.04
+
+
+def test_first_target_token_without_speculative_proposal(monkeypatch):
+    monkeypatch.setattr(cdb_av_kv_reuse, "time", SimpleNamespace(monotonic=lambda: 0.980))
+    queue, requests = example_queue("shadow")
+    req = requests[0]
+    queue._draft_deadline.begin_target(0.960)
+
+    # A mixed Target can commit the Prefill row before a Verify row.
+    queue.committed(req, None, [10])
+
+    assert queue._draft_deadline.last_commit[req.request_id] == (0.98, 0)
+    assert queue._draft_deadline._target_started == 0.96
+    assert queue._draft_deadline.target_s == 0.02
