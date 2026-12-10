@@ -1381,6 +1381,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
+        self._keep_cache_with_progress = os.getenv("CDB_AV_KEEP_CACHE_WITH_PROGRESS", "off")
+        if self._keep_cache_with_progress not in ("off", "shadow", "active"):
+            raise ValueError("CDB_AV_KEEP_CACHE_WITH_PROGRESS must be off, shadow or active")
+        if self._keep_cache_with_progress != "off" and not self.progress_kv_enabled:
+            raise ValueError("Draft cache retention requires domain_refill")
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
@@ -1659,6 +1664,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
             if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
+                mode = getattr(self, "_keep_cache_with_progress", "off")
+                if cached and mode != "off":
+                    # A staged finisher can run. A tail candidate has no later row
+                    # to consume its released pages in this planning call.
+                    eligible = (reuse_start > 0 and req is ordered[-1] and refill_progress is not None
+                                and any(plan["req_id"] == refill_progress for plan in plans))
+                    retain = eligible and mode == "active"
+                    logger.info("[CDB_DRAFT_CACHE_PRESSURE] %s", json.dumps({
+                        "at_ns": time.monotonic_ns(), "request": rid, "eligible": eligible,
+                        "retained": retain, "pages": len(cached), "reusable_tokens": reuse_start,
+                    }))
+                    if retain:
+                        continue
                 self.discard_cached([rid] if cached else [],'capacity_fallback');continue
 
             if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
