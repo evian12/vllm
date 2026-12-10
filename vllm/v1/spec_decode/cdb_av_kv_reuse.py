@@ -1467,7 +1467,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             for rid in tuple(states):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
-                    del states[rid]
+                    self._draft_deadline.forget(rid)
 
     def before_target(self,output):
         super().before_target(output)
@@ -1490,7 +1490,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().committed(req,drafts,generated)
         if getattr(self, "_draft_deadline", None) is not None and generated:
             self._draft_deadline.observe_commit(
-                req.request_id, time.monotonic(), len(drafts or ()),
+                req.request_id, time.monotonic(), len(drafts or ()), len(generated),
             )
         if req.is_finished():
             if req.request_id in self.cached_leases:

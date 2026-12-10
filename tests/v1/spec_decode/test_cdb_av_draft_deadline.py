@@ -104,3 +104,47 @@ def test_first_target_token_without_speculative_proposal(monkeypatch):
     assert queue._draft_deadline.last_commit[req.request_id] == (0.98, 0)
     assert queue._draft_deadline._target_started == 0.96
     assert queue._draft_deadline.target_s == 0.02
+
+
+@pytest.mark.parametrize("objective,now,expected", [
+    ("deadline", 1.010, "a"), ("yield", 1.010, "b"), ("joint", 1.010, "b"),
+    ("joint", 0.980, "b"),
+])
+def test_online_value_at_same_shape(monkeypatch, objective, now, expected):
+    queue, requests = example_queue("active")
+    clock = queue._draft_deadline
+    clock.objective = objective
+    clock.observe_commit("a", 0.960, 6, 1)
+    clock.observe_commit("b", 0.975, 2, 3)
+    monkeypatch.setattr(cdb_av_kv_reuse, "time", SimpleNamespace(monotonic=lambda: now))
+    assert queue._deadline_draft_order(requests, None)[0].request_id == expected
+    if objective != "deadline":
+        clock.forget("b")
+        assert "b" not in clock.service and not clock.prefer_swap("a", "b", now)
+
+
+def test_joint_keeps_order_on_conflicting_objectives():
+    queue, _ = example_queue("active")
+    clock = queue._draft_deadline
+    clock.objective = "joint"
+    clock.observe_commit("a", 0.960, 6, 7)
+    clock.observe_commit("b", 0.975, 2, 1)
+    assert not clock.prefer_swap("a", "b", 0.980)
+    assert not clock.prefer_swap("b", "a", 0.980)
+    clock.observe_commit("b", 0.990, 3, 2)
+    assert clock.service["b"] == (2, 5, 3)
+    clock.observe_commit("c", 1.0, 0, 1)
+    assert "c" not in clock.service
+
+
+def test_order_estimate_requires_real_history_and_valid_mode(monkeypatch):
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MODE", "active")
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MS", "40")
+    monkeypatch.setenv("CDB_AV_DRAFT_ORDER_OBJECTIVE", "joint")
+    assert DraftDeadline.from_env().objective == "joint"
+    queue, _ = example_queue("active")
+    queue._draft_deadline.objective = "joint"
+    assert not queue._draft_deadline.prefer_swap("a", "b", 0.980)
+    monkeypatch.setenv("CDB_AV_DRAFT_ORDER_OBJECTIVE", "unknown")
+    with pytest.raises(ValueError, match="OBJECTIVE"):
+        DraftDeadline.from_env()
