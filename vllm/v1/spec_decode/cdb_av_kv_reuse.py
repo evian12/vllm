@@ -1039,16 +1039,59 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                   pages(end+self.max_k)))
         return claims
 
+    def _prefer_natural_finisher(self, free, claims, order, margin):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            complete_reservations_fit, progress_sequence,
+        )
+
+        if (len(order) < 2 or not self.s.waiting
+                or complete_reservations_fit(*free, claims, margin=margin)):
+            return order
+
+        original = order[0]
+        running = {request.request_id: request for request in self.s.running}
+        by_id = {claim.request_id: claim for claim in claims}
+        old = running[original]
+        old_remaining = old.max_tokens - old.num_output_tokens
+        continuing = self.ready.keys() | self.carry.keys()
+        choices = []
+        for rid in continuing & running.keys():
+            request = running[rid]
+            claim = by_id[rid]
+            remaining = request.max_tokens - request.num_output_tokens
+            if (request.status == RequestStatus.RUNNING
+                    and 0 < remaining < old_remaining
+                    and claim.target >= by_id[original].target):
+                choices.append((remaining, -claim.target, rid))
+
+        # This is the first proof for a new finisher. The selected request
+        # must still admit a complete finish order at the current balances.
+        for remaining, negative_target, rid in sorted(choices):
+            alternative = progress_sequence(*free, claims, margin=margin, progress=rid)
+            if alternative is not None:
+                active = self._natural_finisher_choice == 'on'
+                logger.info('[CDB_NATURAL_KV_FINISHER] %s', json.dumps(dict(
+                    committed=active, previous_choice=original, choice=rid,
+                    previous_remaining=old_remaining, remaining=remaining,
+                    previous_target_pages=by_id[original].target,
+                    target_pages=-negative_target, window=self.window,
+                    at_ns=time.monotonic_ns())))
+                return alternative if active else order
+        return order
+
     def _safe_kv_order(self):
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
             claims = self._safe_kv_claims()
-            order = progress_sequence(
-                self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                self.draft_pool.get_num_free_blocks(), claims,
-                margin=2*self.s.max_num_running_reqs,
-                progress=self._live_progress_id(claims))
+            free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    self.draft_pool.get_num_free_blocks())
+            margin = 2 * self.s.max_num_running_reqs
+            progress = self._live_progress_id(claims)
+            order = progress_sequence(*free, claims, margin=margin, progress=progress)
+            if (order and progress is None
+                    and getattr(self, '_natural_finisher_choice', 'off') != 'off'):
+                order = self._prefer_natural_finisher(free, claims, order, margin)
             if order is not None:
                 self._kv_progress_request_id = order[0] if order else None
         elif self.model_domains_enabled:
@@ -1186,6 +1229,72 @@ class ReuseDraftQueue(PersistentDraftQueue):
             requests.sort(key=lambda request: order[request.request_id])
         return requests
 
+    def _deadline_admission_cost(self, request):
+        rid = request.request_id
+        if (rid in self.leases or rid in self.ready or rid in self.inflight
+                or request.status != RequestStatus.RUNNING or request.is_finished()
+                or not request.num_output_tokens or request.spec_token_ids
+                or request.num_computed_tokens != request.num_tokens - 1
+                or request.num_tokens + self.max_k >= self.s.max_model_len
+                or request.max_tokens - request.num_output_tokens <= self.max_k + 1
+                or self.unsupported_reason(request) is not None):
+            return None
+        cached = self.cached_leases.get(rid)
+        commit = self.commits.get(rid)
+        if not cached or not commit or len(cached) * self.block_size < request.num_tokens + self.max_k:
+            return None
+        generated = commit["generated"]
+        if (request.num_tokens != len(commit["old_prefix"]) + len(generated)
+                or list(request.output_token_ids[-len(generated):]) != generated):
+            return None
+        uncovered = len(generated) - min(commit["accepted"], len(commit["drafts"]) - 1)
+        return uncovered
+
+    def _deadline_draft_order(self, requests, refill_progress):
+        deadline = getattr(self, "_draft_deadline", None)
+        limit = self._cdb_admit_limit
+        if (deadline is None or deadline.target_cycle_s is None
+                or limit is None or not 0 < limit < len(requests)):
+            return requests
+        budget = self.s.max_num_scheduled_tokens
+        token_limit = self._cdb_admit_token_limit
+        if (self.max_k + 1 > budget or self.draft_pool.get_num_free_blocks() < 2 * self.s.max_num_running_reqs):
+            return requests
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
+
+        active = getattr(self, "_draft_admission_active_ids", self.carry)
+        planned = []
+        charge = 0
+        original_cost = None
+        for request in requests[:limit]:
+            original_cost = self._deadline_admission_cost(request)
+            rid = request.request_id
+            if (original_cost is None or not can_refill_with_progress(
+                    self.s.max_num_running_reqs, active, planned, rid, progress=refill_progress)):
+                return requests
+            planned.append(rid)
+            charge += original_cost
+        if token_limit is not None and charge > token_limit:
+            return requests
+        first = planned[-1]
+        second = requests[limit].request_id
+        pinned = getattr(self, "_kv_progress_request_id", None)
+        if pinned in (first, second):
+            return requests
+        if (self._deadline_admission_cost(requests[limit]) != original_cost
+                or not can_refill_with_progress(self.s.max_num_running_reqs, active, planned[:-1],
+                                               second, progress=refill_progress)):
+            return requests
+        emit("p2_draft_deadline_compared")
+        if not deadline.prefer_swap(first, second, time.monotonic()):
+            return requests
+        emit("p2_draft_deadline_prefer_swap")
+        if deadline.mode == "active":
+            emit("p2_draft_deadline_swap")
+            return [*requests[:limit - 1], requests[limit], requests[limit - 1], *requests[limit + 1:]]
+        return requests
+
     def draft_wait_reason(self, request):
         reason = super().draft_wait_reason(request)
         if self.safe_kv_enabled and reason == 'kv_resource':
@@ -1263,6 +1372,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Allocations whose rollback failed remain explicitly tracked for close().
         self.pending_allocations=[]
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+        self._draft_deadline = DraftDeadline.from_env()
+        if self._draft_deadline is not None and (
+                not self.progress_kv_enabled or not self.online_phase_enabled
+                or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
+            raise ValueError("Draft deadlines require online domain_refill with HF confidence")
+        self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
+        if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
+            raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
         self._ready_progress_handoff_enabled = (
             self.online_phase_enabled and not self._reclaim_ready_rows
@@ -1344,9 +1462,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
+        if getattr(self, "_draft_deadline", None) is not None:
+            states = self._draft_deadline.last_commit
+            for rid in tuple(states):
+                request = self.s.requests.get(rid)
+                if request is None or request.is_finished():
+                    del states[rid]
 
     def before_target(self,output):
         super().before_target(output)
+        if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
+            self._draft_deadline.begin_target(time.monotonic())
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -1362,6 +1488,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if getattr(self, "_draft_deadline", None) is not None and generated:
+            self._draft_deadline.observe_commit(
+                req.request_id, time.monotonic(), len(drafts or ()),
+            )
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(
@@ -1404,7 +1534,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
             refill_progress = None
-        for req in requests:
+        ordered = self._deadline_draft_order(requests, refill_progress)
+        swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
+        for req in ordered:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
                 break
@@ -1576,6 +1708,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._audit_staged = True
             if commit is not None:
                 self.commits.pop(rid,None)
+            if rid == swapped_id:
+                plan["deadline_reordered"] = True
             plans.append(plan)
             planned_prefill_tokens+=prefill_cost
         return plans
@@ -1602,7 +1736,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if operation == 'prepare' and self.audit_leases:
             self._audit_staged = False
             self._audit_cleanup_safe = False
+        deadline = getattr(self, "_draft_deadline", None)
+        measure_step = operation == "step" and deadline is not None
+        started = time.monotonic() if measure_step else 0
         result=super().rpc(operation,payload)
+        if (measure_step and not result.get("prefill_pending")
+                and (result.get("active_req_ids") or result.get("newly_completed_req_ids"))):
+            deadline.observe_step(time.monotonic() - started)
         if operation == 'prepare':
             expected = [plan['req_id'] for plan in (payload or {}).get('plans', ())]
             if result.get('prepared') != expected:
@@ -1612,6 +1752,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
             self._audit_cleanup_safe = True
             self._audit_staged = False
+            if deadline is not None and any(plan.get("deadline_reordered") for plan in (payload or {}).get("plans", ())):
+                emit("p2_draft_deadline_worker_admitted")
         elif operation == 'drop' and (staged or not self._audit_cleanup_safe):
             expected = set((payload or {}).get('ids', ()))
             dropped = set(result.get('dropped', ()))
