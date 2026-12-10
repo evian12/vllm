@@ -94,3 +94,23 @@ def test_recorded_equal_timestamps_are_observed_icl_not_added_token_zeros():
     row = benchmark.calculate_request_latency([tokens(0.1, 3), tokens(0.1, 2)], 5, 0.2)
     assert row["icl"] == [0]
     assert row["tpot"] == 0
+
+
+def test_icl_summary_gives_long_short_requests_equal_weight():
+    def request(times):
+        return benchmark.with_latency(dict(
+            ok=True, dispatch=0, completed_at=3, e2e=3, output_tokens=len(times),
+            token_events=[tokens(at, 1) for at in times],
+            scheduled_ttft=None, scheduled_e2e=None,
+        ))
+
+    long = request([i / 100 for i in range(101)])
+    short = request([0, 1])
+    single_packet = request([0])
+    summary = benchmark.summarize_latency([long, short, single_packet])
+    assert summary["icl_s"]["p50"] == pytest.approx(.505)
+    assert summary["icl_s"]["p95"] == pytest.approx(.9505)
+    assert summary["pooled_icl_s"]["p95"] == pytest.approx(.01)
+    assert summary["latency_coverage"]["icl_requests"] == 2
+    assert summary["latency_coverage"]["tpot_requests"] == 2
+    assert summary["request_icl"]["not_applicable_requests"] == 1

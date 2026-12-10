@@ -11,7 +11,7 @@ import random
 import time
 
 
-LATENCY_SCHEMA = "cdb_sse_content_v2"
+LATENCY_SCHEMA = "cdb_sse_request_weighted_v3"
 LEGACY_LATENCY_SCHEMA = "cdb_token_bearing_sse_v1"
 REQUEST_ICL_REQUIRED_SHARE = 0.95
 
@@ -115,7 +115,7 @@ def legacy_delivery_gaps(events, gaps):
 
 
 def summarize_latency(requests, slo=None):
-    """Aggregate successful requests. ICL percentiles pool observed event gaps."""
+    """Give each eligible request one observation in the primary metrics."""
     good = [row for row in requests if row["ok"]]
     sizes = [event["n"] for row in good for event in row["token_events"]]
     gaps = [gap for row in good for gap in row["icl"]]
@@ -127,7 +127,9 @@ def summarize_latency(requests, slo=None):
             key: percentiles([row[key] for row in good if row[key] is not None], 50, 95)
             for key in ("ttft", "tpot", "e2e", "scheduled_ttft", "scheduled_e2e")
         },
-        "icl_s": percentiles(gaps, 50, 95, 99),
+        "icl_s": percentiles(per_request, 50, 95, 99),
+        "pooled_icl_s": percentiles(gaps, 50, 95, 99),
+        "icl_aggregation": "Across requests, using each request's ICL P95 as one observation.",
         "latency_coverage": {
             "ttft_requests": sum(row["ttft"] is not None for row in good),
             "tpot_requests": sum(row["tpot"] is not None for row in good),
