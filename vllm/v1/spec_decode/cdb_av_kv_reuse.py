@@ -1332,6 +1332,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._defer_refill_for_ready = (
             self.online_phase_enabled and self.progress_kv_enabled
             and is_enabled('CDB_AV_DEFER_REFILL_FOR_READY', default=False))
+        self._draft_wait_fifo_refill = self.online_phase_enabled and is_enabled(
+            'CDB_AV_DRAFT_WAIT_FIFO_REFILL', default=False)
         self._protect_first_draft_refill = (
             self._defer_refill_for_ready
             and is_enabled('CDB_AV_PROTECT_FIRST_DRAFT_REFILL', default=False))
@@ -1463,15 +1465,93 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 # Do not silently lose block IDs if validation/free fails.
                 self.pending_allocations.append(list(blocks))
 
+    def _draft_prefix_plan(self, request, cached):
+        prefix = list(request.prompt_token_ids) + list(request.output_token_ids)
+        commit = self.commits.get(request.request_id) if cached else None
+        if commit is None:
+            return prefix, commit, 0, "no_cached_lease", "no_prior_commit"
+        old = list(commit["old_prefix"])
+        drafts = list(commit["drafts"])
+        start, reason, detail = reuse_span_diagnostic(old + drafts[:-1], prefix, old, drafts, commit)
+        return prefix, commit, start, reason, detail
+
+    def _fifo_refill_preview(self, requests):
+        from vllm.v1.spec_decode.cdb_av_config import can_verify_ready_tokens
+
+        limit = self._cdb_admit_limit
+        budget = self.s.max_num_scheduled_tokens
+        token_limit = self._cdb_admit_token_limit
+        if (not hasattr(self, '_draft_admission_active_ids')
+                or limit is None or not 0 < limit < len(requests)
+                or token_limit is None or self.acceptance_replay is not None or self.request_average is not None
+                or len(self._draft_admission_active_ids) + limit > self.s.max_num_running_reqs):
+            return requests, {}
+        first = requests[:limit]
+        waiting = [entry["request"] for entry in self.draft_wait.values()][:limit]
+        before = {req.request_id: req for req in first}
+        after = {req.request_id: req for req in waiting}
+        if (len(after) != limit or before.keys() == after.keys()
+                or self._kv_progress_request_id in before.keys() - after.keys()):
+            return requests, {}
+
+        prefixes, costs = {}, {}
+        for rid, req in {**before, **after}.items():
+            if (rid in self.leases or rid in self.ready or rid in self.inflight
+                    or req.status != RequestStatus.RUNNING or req.is_finished()
+                    or not req.num_output_tokens or req.spec_token_ids
+                    or req.num_computed_tokens != req.num_tokens - 1
+                    or self.unsupported_reason(req) is not None):
+                return requests, {}
+            cap, _ = self.resolve_k_cap(req, None)
+            if (not cap or req.num_tokens + cap >= self.s.max_model_len
+                    or not can_verify_ready_tokens(cap, budget)):
+                return requests, {}
+            cached = self.cached_leases.get(rid, ())
+            if any(block.ref_cnt != 1 or block.is_null for block in cached):
+                return requests, {}
+            plan = self._draft_prefix_plan(req, cached)
+            query = len(plan[0]) - plan[2]
+            needed = (req.num_tokens + cap + self.block_size - 1) // self.block_size
+            if not 0 < query <= budget:
+                return requests, {}
+            prefixes[rid] = plan
+            costs[rid] = query, cap, max(0, needed - len(cached))
+
+        if sum(costs[rid][0] for rid in before) > token_limit:
+            return requests, {}
+        before_pages = sum(costs[rid][2] for rid in before)
+        if (before_pages + self.progress_headroom > self.draft_pool.get_num_free_blocks()
+                or sum(costs[rid][2] for rid in after) > before_pages):
+            return requests, {}
+
+        # Keep unchanged requests in their original slots. Fill each vacated
+        # slot from FIFO using the same ordered query length and configured cap.
+        entrants = [req for req in waiting if req.request_id not in before]
+        ordered = []
+        for req in first:
+            if req.request_id in after:
+                ordered.append(req)
+                continue
+            shape = costs[req.request_id][:2]
+            offset = next((idx for idx, other in enumerate(entrants)
+                           if costs[other.request_id][:2] == shape), None)
+            if offset is None:
+                return requests, {}
+            ordered.append(entrants.pop(offset))
+        return ordered + [req for req in requests if req.request_id not in after], prefixes
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
+        fifo_prefixes = {}
         refill_progress = getattr(self, '_kv_progress_request_id', None)
         if self.progress_kv_enabled and self._complete_domain_reservations_fit():
             # For a fixed resident set, actual growth decreases free and total
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
             refill_progress = None
+            if getattr(self, '_draft_wait_fifo_refill', False):
+                requests, fifo_prefixes = self._fifo_refill_preview(requests)
         for req in requests:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -1525,23 +1605,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
             if ctx is None:
                 ctx=RefillQueue.context(req)
-            prefix=list(req.prompt_token_ids)+list(req.output_token_ids)
-            commit=self.commits.get(rid) if cached else None
-            reuse_start=0
-            reuse_reason="no_cached_lease"
-            if commit is not None:
-                expected_cached_inputs = (
-                    list(commit["old_prefix"]) + list(commit["drafts"][:-1])
-                )
-                reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
-                    expected_cached_inputs,
-                    prefix,
-                    list(commit["old_prefix"]),
-                    list(commit["drafts"]),
-                    commit,
-                )
-            else:
-                reuse_detail = "no_prior_commit"
+            prepared = fifo_prefixes.get(rid)
+            if prepared is None:
+                prepared = self._draft_prefix_plan(req, cached)
+            prefix, commit, reuse_start, reuse_reason, reuse_detail = prepared
             prefill_cost=len(prefix)-reuse_start
             emit(
                 "p2_reuse_plan",
@@ -1646,6 +1713,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.commits.pop(rid,None)
             plans.append(plan)
             planned_prefill_tokens+=prefill_cost
+        if fifo_prefixes:
+            picked = [plan['req_id'] for plan in plans]
+            expected = [req.request_id for req in requests[:self._cdb_admit_limit]]
+            emit('p2_fifo_refill_planned' if picked == expected else 'p2_fifo_refill_mismatch',
+                 window=self.window, selected=picked, expected=expected,
+                 query_lengths=[len(fifo_prefixes[rid][0]) - fifo_prefixes[rid][2]
+                                for rid in expected])
         return plans
 
     def rpc(self,operation,payload=None):

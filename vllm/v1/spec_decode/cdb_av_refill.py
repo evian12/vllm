@@ -41,6 +41,8 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_ready_progress_handoff',
     'p2_defer_refill_for_ready',
     'p2_protect_first_draft_refill',
+    'p2_fifo_refill_planned',
+    'p2_fifo_refill_mismatch',
     'p2_defer_prefill_budget',
     'p2_window_begin',
     'p2_target_commit',
@@ -69,6 +71,9 @@ def emit(event, **data):
     # The opt-in performance mode retains cumulative Worker evidence while
     # avoiding one JSON log record per Target/Draft step. Detailed mode is
     # unchanged and remains the default for correctness audits.
+    if (event in ('p2_fifo_refill_planned', 'p2_fifo_refill_mismatch', 'p2_intra_admit', 'mixed_batch')
+            and os.getenv('CDB_AV_DRAFT_FIFO_RECEIPTS', '0') == '1'):
+        logger.info('[CDB_DRAFT_FIFO_RECEIPT] %s', json.dumps(dict(event=event, **data)))
     if (os.getenv('CDB_AV_LOW_LOG', '0') == '1'
             and os.getenv('CDB_AV_REFILL_TRACE', '0') != '1'):
         if event in _REFILL_SUMMARY_EVENTS:
