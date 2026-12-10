@@ -814,6 +814,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
 
     @property
+    def target_lookahead_tokens(self):
+        # The persistent Draft Worker has a separate KV pool. Target needs
+        # slots for the scheduled Verify queries, including all proposals.
+        return (0 if getattr(self, '_zero_target_lookahead', False)
+                else self.s.num_lookahead_tokens)
+
+    @property
     def preempt_protected(self):
         protected = super().preempt_protected
         progress = getattr(self, '_kv_progress_request_id', None)
@@ -941,7 +948,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
             if tokens != len(expected) + 1:
                 return ()
-            length = min(request.num_computed_tokens + tokens + scheduler.num_lookahead_tokens,
+            length = min(request.num_computed_tokens + tokens + self.target_lookahead_tokens,
                          scheduler.max_model_len)
             pages = (length + self.block_size - 1) // self.block_size
             offers.append(ReadyVerifyGrowth(rid, tokens, max(0, pages - by_id[rid].target),
@@ -1035,7 +1042,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
             claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
+                                  pages(end+self.max_k+self.target_lookahead_tokens),
                                   pages(end+self.max_k)))
         return claims
 
@@ -1087,7 +1094,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             assert req.request_id == claim.request_id
             length = (req.num_prompt_tokens + req.num_output_tokens
                       + min(tokens, horizon) + self.max_k)
-            target_length = min(length + self.s.num_lookahead_tokens, self.s.max_model_len)
+            target_length = min(length + self.target_lookahead_tokens, self.s.max_model_len)
             draft_length = min(length, self.s.max_model_len)
             target_pages = (target_length + self.block_size - 1) // self.block_size
             draft_pages = (draft_length + self.block_size - 1) // self.block_size
@@ -1105,7 +1112,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if computed is None:
             computed = request.num_computed_tokens
         if lookahead is None:
-            lookahead = self.s.num_lookahead_tokens
+            lookahead = self.target_lookahead_tokens
         tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
@@ -1220,7 +1227,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for request in (*scheduler.running, candidate):
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
-            target = pages(end + self.max_k + scheduler.num_lookahead_tokens)
+            target = pages(end + self.max_k + self.target_lookahead_tokens)
             draft = pages(end + self.max_k)
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
@@ -1235,7 +1242,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 end = request.num_prompt_tokens + request.max_tokens
                 target_blocks, = manager.get_blocks(rid).blocks
                 draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
-                target_required += pages(end + self.max_k + scheduler.num_lookahead_tokens) - len(target_blocks)
+                target_required += pages(end + self.max_k + self.target_lookahead_tokens) - len(target_blocks)
                 draft_required += pages(end + self.max_k) - len(draft_blocks)
             fits = (manager.block_pool.get_num_free_blocks() >= target_required
                     and self.draft_pool.get_num_free_blocks() >= draft_required)
@@ -1282,6 +1289,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.online_phase_enabled and not self.progress_kv_enabled:
             raise ValueError('Online CDB phases require domain_refill KV')
+        self._zero_target_lookahead = is_enabled('CDB_AV_ZERO_TARGET_LOOKAHEAD', default=False)
+        if self._zero_target_lookahead and not (
+                self.online_phase_enabled and self.progress_kv_enabled):
+            raise ValueError('Target lookahead removal requires online CDB with independent KV')
         if self.safe_kv_enabled:
             self._validate_safe_kv_profile()
         # A failed Worker Prepare may still reference audit pages until Drop/Reset ACK.
@@ -1301,6 +1312,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._model_domain_pool = DraftDomainBlockPool(
                 target_pool.num_gpu_blocks, False, self.block_size)
             logger.info('[CDB_KV_MODEL_DOMAINS] %s', json.dumps(ack))
+            if self._zero_target_lookahead:
+                logger.info('[CDB_TARGET_KV_LOOKAHEAD] %d', self.target_lookahead_tokens)
 
     def _release_audit_leases(self):
         """Release each audit owner after Worker quiescence; retain failed owners."""

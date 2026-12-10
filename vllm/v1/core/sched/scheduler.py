@@ -399,6 +399,8 @@ class Scheduler(SchedulerInterface):
         p2 = getattr(self, "_cdb_p2", None)
         if p2 is not None:
             p2.begin_target_schedule(token_budget)
+        target_lookahead = getattr(p2, "target_lookahead_tokens",
+                                   self.num_lookahead_tokens)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -501,7 +503,7 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=target_lookahead,
                     )
 
                     if new_blocks is not None:
@@ -810,7 +812,7 @@ class Scheduler(SchedulerInterface):
                 # creates a mismatch between the number
                 # of local and remote blocks.
                 effective_lookahead_tokens = (
-                    0 if request.num_computed_tokens == 0 else self.num_lookahead_tokens
+                    0 if request.num_computed_tokens == 0 else target_lookahead
                 )
 
                 num_encoder_tokens = (
