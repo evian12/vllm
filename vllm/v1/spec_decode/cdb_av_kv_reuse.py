@@ -15,10 +15,12 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
 from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
 from vllm.v1.spec_decode.cdb_av_refill import emit
+from vllm.v1.spec_decode.cdb_av_config import is_enabled
 from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint, BATCH_ENABLED
 from vllm.v1.spec_decode.cdb_av_kv_metrics import kv_segment_errors
 
 logger = init_logger(__name__)
+_REUSE_VERIFIED_SPAN = is_enabled("CDB_AV_REUSE_VERIFIED_SPAN")
 
 
 def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate):
@@ -57,6 +59,13 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
+    bound = len(old_prefix) + accepted
+    if _REUSE_VERIFIED_SPAN:
+        # Both sequences share the old prefix and the accepted tokens.
+        # Target has at least one further input, while Draft may have
+        # omitted the last accepted token from its materialized inputs.
+        return min(len(cached_inputs), bound), None, None
+
     common = 0
     for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
         if cached_token != current_token:
@@ -64,7 +73,6 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
         common += 1
 
     # The final candidate and Target bonus token are not cached Draft inputs.
-    bound = len(old_prefix) + accepted
     return min(common, bound), None, None
 
 

@@ -3,11 +3,18 @@
 
 import pytest
 
+from vllm.v1.spec_decode import cdb_av_kv_reuse
+
 from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
 from vllm.v1.spec_decode.cdb_av_kv_reuse import (
     reuse_span,
     reuse_span_diagnostic,
 )
+
+
+@pytest.fixture(autouse=True, params=(False, True))
+def reuse_span_implementation(monkeypatch, request):
+    monkeypatch.setattr(cdb_av_kv_reuse, "_REUSE_VERIFIED_SPAN", request.param)
 
 
 def make_certificate(old_prefix, drafts, generated):
@@ -167,3 +174,21 @@ def test_reuse_diagnostic_identifies_commit_prefix_failure(
     assert reuse_span(
         cached_inputs, prefix, old_prefix, drafts, certificate
     ) == (0, "commit_prefix")
+
+
+@pytest.mark.parametrize("old_length", [0, 63, 4095])
+def test_exact_span_at_all_supported_acceptance_and_materialization_edges(old_length):
+    old = [5 + i % 31 for i in range(old_length)]
+    for k in range(9):
+        drafts = list(range(40, 40 + k))
+        cached = old + drafts[:-1]
+        for accepted in range(k + 1):
+            # The next matching token may already be in Draft KV but is still
+            # beyond the reusable bound if Target only accepted this prefix.
+            for tail in ([99], drafts[accepted:accepted + 1] or [99]):
+                generated = drafts[:accepted] + tail
+                cert = make_certificate(old, drafts, generated)
+                for suffix in ([], [90, 91]):
+                    assert reuse_span_diagnostic(
+                        cached, old + generated + suffix, old, drafts, cert,
+                    ) == (len(old) + min(accepted, max(0, k - 1)), None, None)
