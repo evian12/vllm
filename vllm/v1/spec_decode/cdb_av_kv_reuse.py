@@ -1241,14 +1241,44 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         cached = self.cached_leases.get(rid)
         commit = self.commits.get(rid)
-        if not cached or not commit or len(cached) * self.block_size < request.num_tokens + self.max_k:
+        if not cached or not commit:
+            return None
+        required = (request.num_tokens + self.max_k + self.block_size - 1) // self.block_size
+        growth = max(0, required - len(cached))
+        if growth and not getattr(self, "_draft_order_equal_growth", False):
             return None
         generated = commit["generated"]
         if (request.num_tokens != len(commit["old_prefix"]) + len(generated)
                 or list(request.output_token_ids[-len(generated):]) != generated):
             return None
         uncovered = len(generated) - min(commit["accepted"], len(commit["drafts"]) - 1)
-        return uncovered
+        return uncovered, growth
+
+    def _equal_draft_growth_fits(self, requests, query_tokens, growth):
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        if os.getenv("CDB_AV_REUSE_VALIDATE", "0") == "1":
+            return False
+        margin = 2 * self.s.max_num_running_reqs
+        draft_free = self.draft_pool.get_num_free_blocks()
+        if draft_free < margin + growth:
+            return False
+        target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        claims = self._safe_kv_claims()
+        progress = self._live_progress_id(claims)
+        for req in requests:
+            rid = req.request_id
+            commit = self.commits[rid]
+            old, drafts = commit["old_prefix"], commit["drafts"]
+            prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+            reusable, _, _ = reuse_span_diagnostic(old + drafts[:-1], prefix, old, drafts, commit)
+            if (not reusable or reusable > len(self.cached_leases[rid]) * self.block_size
+                    or len(prefix) - reusable != query_tokens):
+                return False
+            if progress_after_growth(target_free, draft_free, claims, rid, draft=growth,
+                                     margin=margin, progress=progress) is None:
+                return False
+        return True
 
     def _deadline_draft_order(self, requests, refill_progress):
         deadline = getattr(self, "_draft_deadline", None)
@@ -1274,7 +1304,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self.s.max_num_running_reqs, active, planned, rid, progress=refill_progress)):
                 return requests
             planned.append(rid)
-            charge += original_cost
+            query_tokens, growth = original_cost
+            # Only the final seat can change. Earlier rows must leave this page snapshot intact.
+            if growth and len(planned) < limit:
+                return requests
+            charge += query_tokens
         if token_limit is not None and charge > token_limit:
             return requests
         first = planned[-1]
@@ -1289,6 +1323,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         emit("p2_draft_deadline_compared")
         if not deadline.prefer_swap(first, second, time.monotonic()):
             return requests
+        if growth:
+            if not self._equal_draft_growth_fits(requests[limit - 1:limit + 1], query_tokens, growth):
+                return requests
+            emit("p2_draft_equal_growth_prefer_swap")
         emit("p2_draft_deadline_prefer_swap")
         if deadline.mode == "active":
             emit("p2_draft_deadline_swap")
@@ -1374,6 +1412,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
+        self._draft_order_equal_growth = is_enabled("CDB_AV_DRAFT_ORDER_EQUAL_GROWTH", default=False)
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
