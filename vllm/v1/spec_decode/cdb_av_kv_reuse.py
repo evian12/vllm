@@ -1450,6 +1450,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             "CDB_AV_JOINT_TARGET_SHADOW", default=False)
         self._batch_externality_shadow = is_enabled("CDB_AV_BATCH_EXTERNALITY_SHADOW")
         self._reclaim_externality_shadow = is_enabled("CDB_AV_RECLAIM_EXTERNALITY_SHADOW")
+        self._draft_ready_transfer = None
+        if is_enabled("CDB_AV_DRAFT_READY_TRANSFER_SHADOW"):
+            from vllm.v1.spec_decode.cdb_av_ready_transfer import ReadyTransferShadow
+
+            self._draft_ready_transfer = ReadyTransferShadow()
         from vllm.v1.spec_decode.cdb_av_mixed_verify_budget import MixedVerifyBudget
 
         self._mixed_verify_budget = MixedVerifyBudget.from_environment()
@@ -1544,6 +1549,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
 
+    def online_target_reason(self, status, admitted):
+        reason = super().online_target_reason(status, admitted)
+        shadow = getattr(self, "_draft_ready_transfer", None)
+        if shadow is not None:
+            shadow.after_ack(self, status, admitted, reason)
+        return reason
+
     def before_target(self,output):
         offers = self.__dict__.pop("_externality_offers", None)
         if offers is not None:
@@ -1552,6 +1564,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 fresh=sorted(req.req_id for req in output.scheduled_new_reqs))
             logger.info("[CDB_BATCH_EXTERNALITY_TARGET] %s", json.dumps(offers))
         super().before_target(output)
+        shadow = getattr(self, "_draft_ready_transfer", None)
+        if shadow is not None:
+            shadow.dispatch(output)
         budget = getattr(self, "_mixed_verify_budget", None)
         if budget is not None:
             budget.begin(output, self.s.requests)
