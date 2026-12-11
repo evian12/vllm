@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+import json
 
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
@@ -53,7 +53,7 @@ def test_margin_only_does_not_trigger_draft_reclaim():
     assert proof["after_finisher_order"] == ("new",)
 
 
-def test_shadow_preserves_the_actual_fifo_rejection():
+def test_shadow_preserves_the_actual_fifo_rejection(caplog):
     resident = SimpleNamespace(
         request_id="pin", max_tokens=900, num_output_tokens=54,
         num_prompt_tokens=16)
@@ -74,9 +74,17 @@ def test_shadow_preserves_the_actual_fifo_rejection():
     queue.max_k = 8
     claims = [KVClaim("pin", 6, 4, 59, 58), KVClaim("new", 0, 0, 10, 9)]
     queue._safe_kv_claims = lambda request: claims
-    queue._observe_staged_prefill = Mock()
-    assert not queue.target_allocation_fits_kv(newcomer, 16, computed=0, lookahead=0)
-    queue._observe_staged_prefill.assert_called_once_with(newcomer, claims, (80, 14), 1, 16)
+    queue.ready, queue.carry, queue.inflight, queue.leases = {}, {}, {}, {}
+    queue.cached_leases = {}
+    queue.window = 1
+    with caplog.at_level("INFO"):
+        assert not queue.target_allocation_fits_kv(newcomer, 16, computed=0, lookahead=0)
+    marker = "[CDB_STAGED_PREFILL] "
+    observation = next(json.loads(record.getMessage().split(marker, 1)[1])
+                       for record in caplog.records if marker in record.getMessage())
+    assert observation["event"] == "cohort_reject"
+    assert observation["id"] == "new" and observation["target"] == 1
+    assert observation["cohort_room_before_margin"] == [63, -4]
     assert cohort_room(
         (80, 14), claims, (resident, newcomer), block=16, context=1024,
         k=8, lookahead=8) == ((63, -4), 120)

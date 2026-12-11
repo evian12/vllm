@@ -1185,7 +1185,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         members = (*self.s.running, request)
         room, horizon = cohort_room(
             free, claims, members, block=block, context=context, k=self.max_k,
-            lookahead=self.s.num_lookahead_tokens, margin=margin)
+            lookahead=self.s.num_lookahead_tokens)
         assert min(room) < margin
         draft = (min(count + 1 + self.max_k, context) + block - 1) // block
         pin = self._live_progress_id(claims)
