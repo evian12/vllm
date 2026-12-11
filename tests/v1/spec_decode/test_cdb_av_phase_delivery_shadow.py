@@ -115,3 +115,53 @@ def test_draft_boundary_matches_last_priced_step_after_worker_seals(monkeypatch)
     q.window = 4
     q.finish_window()
     assert "_draft_delivery_boundary" not in vars(q)
+
+
+def test_prefill_yields_once_to_backed_overdue_incumbent(monkeypatch):
+    monkeypatch.setattr("time.monotonic", lambda: 10)
+    monkeypatch.setattr("time.time", lambda: 100)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._joint_prefill_delivery = True
+    q._joint_prefill_ttft, q._joint_prefill_tpot = .066, .018
+    q._joint_prefill_deferred = set()
+    q.window = 3
+    waiting = NS(request_id="new", arrival_time=99.95)
+    queue = Mock()
+    queue.peek_request.return_value = waiting
+    q.s = NS(waiting=queue)
+    q._draft_deadline = history = DraftDeadline("shadow", .04, objective="joint")
+    history.target_s = .01
+    history.observe_commit("old", 9.9, 4, 4)
+    history.observe_commit("old", 9.999, 0)
+    assert q._prefill_incumbent(("old",)) is None  # protects a feasible TTFT
+    waiting.arrival_time = 99.
+    assert q._prefill_incumbent(()) is None
+    incumbent = q._prefill_incumbent(("old",))
+    assert incumbent[:2] == ("new", "old")
+    q._defer_prefill_for(incumbent, "durable_verify")
+    assert q._prefill_incumbent(("old",)) is None
+    waiting.request_id = "next"
+    assert q._prefill_incumbent(("old",))[:2] == ("next", "old")
+
+
+@pytest.mark.parametrize("draft_pages,target_pages,token_budget,expected", [
+    (2, 2, 20, ("carry",)),
+    (1, 2, 20, ()),
+    (2, 1, 20, ()),
+    (2, 2, 5, ()),
+])
+def test_prefill_draft_alternative_needs_owned_pages_and_verify_budget(
+    draft_pages, target_pages, token_budget, expected,
+):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._joint_prefill_delivery = True
+    q.block_size = 16
+    q.ready = {"ready": {"tokens": [1, 2]}}
+    q.leases = {"carry": [0] * draft_pages}
+    q.carry = {"carry": {"progress": 3, "cap": 8, "next_position": 16}}
+    q._draft_deadline = DraftDeadline("shadow", .04)
+    q._draft_deadline.observe_commit("carry", 0., 4, 2)
+    q.s = NS(max_num_running_reqs=2, max_model_len=100,
+             requests={"carry": NS(num_tokens=17, num_computed_tokens=16)},
+             kv_cache_manager=NS(get_block_ids=lambda rid: ([0] * target_pages,)))
+    assert q._prefill_draft_successors(("ready",), token_budget) == expected

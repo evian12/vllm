@@ -21,6 +21,7 @@ class DraftDeadline:
     target_seconds_by_rows: dict[int, float] = field(default_factory=dict)
     objective: str = "deadline"
     service: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    last_delivery: dict[str, tuple[float, int]] = field(default_factory=dict)
 
     @staticmethod
     def from_env():
@@ -56,12 +57,15 @@ class DraftDeadline:
     def forget(self, rid):
         self.last_commit.pop(rid, None)
         self.service.pop(rid, None)
+        self.last_delivery.pop(rid, None)
 
     def observe_commit(self, rid, at, proposed, generated=0):
         if self.objective != "deadline" and proposed and generated:
             calls, steps, tokens = self.service.get(rid, (0, 0, 0))
             self.service[rid] = (calls + 1, steps + proposed, tokens + generated)
         self.last_commit[rid] = (at, proposed)
+        if generated:
+            self.last_delivery[rid] = (at, generated)
         if proposed and self._target_started is not None:
             elapsed = at - self._target_started
             self.target_s = self._mean(self.target_s, elapsed)
@@ -74,6 +78,20 @@ class DraftDeadline:
             if self._last_verified is not None:
                 self.target_cycle_s = self._mean(self.target_cycle_s, at - self._last_verified)
             self._last_verified = at
+
+    def delivery_age(self, rid, now):
+        """Seconds per token of the last committed delivery, aged to this decision."""
+        delivery = self.last_delivery.get(rid)
+        if delivery is None:
+            return None
+        at, tokens = delivery
+        return max(0., now - at) / tokens
+
+    def prefill_would_miss_from_waiting(self, wait_s, ttft_s):
+        """Protect arrivals that could still reach their first-token budget."""
+        return (self.target_s is not None
+                and wait_s + self.target_s <= ttft_s
+                and wait_s + 2 * self.target_s + (self.draft_step_s or 0.) > ttft_s)
 
     def prefer_swap(self, first, second, now):
         if (self.draft_step_s is None or self.target_s is None

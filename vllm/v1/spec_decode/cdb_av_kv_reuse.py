@@ -1010,7 +1010,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (getattr(self, "_online_mix_waiting_prefill", False)
                     and len(planned) == capacity
                     and self.online_prefill_fits(planned[:-1], occupied, token_budget)):
-                candidates = planned[:-1]
+                incumbent = self._prefill_incumbent((planned[-1],))
+                if incumbent is None:
+                    candidates = planned[:-1]
+                else:
+                    self._defer_prefill_for(incumbent, "durable_verify")
             rank = {rid: index for index, rid in enumerate(candidates)}
             self.s.running.sort(key=lambda req: rank.get(req.request_id, len(rank)))
             return tuple(candidates)
@@ -1130,6 +1134,62 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request, prompt_tokens, computed=0, lookahead=0,
             require_complete_reservation=True,
         )
+
+    def _prefill_incumbent(self, alternatives):
+        """Compare an executable incumbent with one waiting first-token opportunity."""
+        if not getattr(self, "_joint_prefill_delivery", False) or not self.s.waiting:
+            return None
+        request = self.s.waiting.peek_request()
+        head = request.request_id
+        history = self._draft_deadline
+        if (head in self._joint_prefill_deferred
+                or history.prefill_would_miss_from_waiting(
+                    max(0., time.time() - request.arrival_time), self._joint_prefill_ttft)):
+            return None
+        now = time.monotonic()
+        for rid in alternatives:
+            age = history.delivery_age(rid, now)
+            if age is not None and age >= self._joint_prefill_tpot:
+                return head, rid, age
+        return None
+
+    def _defer_prefill_for(self, incumbent, alternative):
+        head, rid, age = incumbent
+        self._joint_prefill_deferred.add(head)
+        logger.info("[CDB_JOINT_PREFILL_DEFER] %s", json.dumps(dict(
+            head=head, incumbent=rid, normalized_age_s=age,
+            alternative=alternative, window=self.window, at_ns=time.monotonic_ns())))
+
+    def _prefill_draft_successors(self, verify, token_budget):
+        """Already-backed Carry rows likely to close after one normal Draft step."""
+        if not getattr(self, "_joint_prefill_delivery", False):
+            return ()
+        remaining = token_budget - sum(
+            len(self.ready[rid]["tokens"]) + 1 + self.target_rebuild_inputs(rid, self.ready[rid])
+            for rid in verify)
+        s = self.s
+        capacity = s.max_num_running_reqs
+        offers = []
+        for rid, state in self.carry.items():
+            if "prefill_cursor" in state or rid not in self.leases:
+                continue
+            previous = self._draft_deadline.last_commit.get(rid)
+            if previous is None or previous[1] < 1:
+                continue
+            k = state["progress"] + 1
+            req = s.requests[rid]
+            end = req.num_tokens + k
+            if (k > state["cap"] or k < min(state["cap"], previous[1])
+                    or state["next_position"] >= len(self.leases[rid]) * self.block_size
+                    or end > s.max_model_len - 1
+                    or end > len(s.kv_cache_manager.get_block_ids(rid)[0]) * self.block_size):
+                continue
+            offers.append((end - req.num_computed_tokens, rid))
+        missing = capacity - len(verify)
+        backed = sorted(offers)[:missing]
+        if len(backed) < missing or sum(work for work, _ in backed) > remaining:
+            return ()
+        return tuple(rid for _, rid in backed)
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -1525,8 +1585,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         holding = {rid: (computed, owned, limit) for rid, computed, owned, limit in offers}
         taken = {}
         heap = []
+        now = time.monotonic()
         for rid, (computed, owned, _) in holding.items():
-            heappush(heap, (max(0, computed - (len(owned) - 1) * block), rid))
+            marginal = max(0, computed - (len(owned) - 1) * block)
+            urgency = 0.
+            if getattr(self, "_joint_prefill_delivery", False):
+                age = self._draft_deadline.delivery_age(rid, now)
+                if age is not None:
+                    overdue = max(0., age / self._joint_prefill_tpot - 1.)
+                    urgency = min(block, overdue * self._draft_deadline.last_delivery[rid][1])
+            heappush(heap, (marginal + urgency, rid))
         for total in range(1, sum(limit for _, _, limit in holding.values()) + 1):
             _, rid = heappop(heap)
             n = taken[rid] = taken.get(rid, 0) + 1
@@ -1677,6 +1745,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not scheduled_verify or rid not in self.ready
                 or request.num_output_placeholders or rid in self._verify_cache_debt):
             return False
+        incumbent = None
         if getattr(self, "_joint_reclaim_batch", False):
             capacity = self.s.max_num_running_reqs
             if (getattr(self, "_online_mix_waiting_prefill", False)
@@ -1684,7 +1753,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and self.online_prefill_fits(
                         scheduled_verify, set(self.leases) | set(self.inflight) | set(self.draft_wait),
                         self.s.max_num_scheduled_tokens)):
-                return False
+                incumbent = self._prefill_incumbent((rid,))
+                if incumbent is None:
+                    return False
             missing_rows = capacity - len(scheduled_verify) - 1
             if (missing_rows > 0 and self._draft_successor_rows() >= missing_rows
                     and time.monotonic() - self.ready[rid]["ready_at"] < self._online_ready_wait):
@@ -1709,6 +1780,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                              margin=2 * self.s.max_num_running_reqs, progress=pin) is None:
             return False
         self._verify_temporary[rid] = current.target
+        if incumbent is not None:
+            self._defer_prefill_for(incumbent, "temporary_verify")
         return True
 
     def _keep_deferred_verify_using_rejections(self, receiver, verify_ids, claims, free, pin):
@@ -2061,6 +2134,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
+        self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         if self._post_forward_reclaim and not self._coordinate_verify_recovery:
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         if self._joint_reclaim_batch and not self._post_forward_reclaim:
@@ -2070,6 +2144,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Phase delivery shadow requires joint reclaim and measured delivery")
         if self._joint_draft_boundary_shadow and not self._joint_phase_delivery_shadow:
             raise ValueError("Draft boundary shadow requires phase delivery measurements")
+        if self._joint_prefill_delivery:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (not self._joint_reclaim_batch or not self._online_mix_waiting_prefill
+                    or self._draft_deadline is None):
+                raise ValueError("Joint Prefill delivery requires joint reclaim, mixing and delivery history")
+            self._joint_prefill_ttft = online_wait_seconds("CDB_AV_JOINT_PREFILL_TTFT_MS", 0)
+            self._joint_prefill_tpot = online_wait_seconds("CDB_AV_JOINT_PREFILL_TPOT_MS", 0)
+            self._joint_prefill_deferred = set()
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}
@@ -2324,6 +2407,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+        if getattr(self, "_joint_prefill_delivery", False):
+            self._joint_prefill_deferred.difference_update(
+                rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
 
     def finish_window(self):
         super().finish_window()
@@ -2774,13 +2860,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return True
             if not planned:
                 return normal
-            occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
-            if (getattr(self, "_online_mix_waiting_prefill", False)
-                    and self.online_prefill_fits(planned, occupied, budget)):
-                return True
             urgent = any(time.monotonic() - self.ready[rid]["ready_at"] >= self._online_ready_wait
                          or s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
                          for rid in planned)
+            occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
+            if (getattr(self, "_online_mix_waiting_prefill", False)
+                    and self.online_prefill_fits(planned, occupied, budget)):
+                incumbent = None if urgent else self._prefill_incumbent(
+                    self._prefill_draft_successors(planned, budget))
+                if incumbent is None:
+                    return True
+                self._defer_prefill_for(incumbent, "draft_successor")
+                return False
             continue_target = urgent or len(planned) + self._draft_successor_rows() < capacity
             if not urgent and getattr(self, "_joint_phase_delivery_shadow", False):
                 self._observe_phase_delivery(planned, continue_target)
