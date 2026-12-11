@@ -113,3 +113,14 @@ def test_ready_with_real_suffix_page_ranks_ahead_even_with_fewer_candidates():
     assert separate["id"] == "separate" and separate["released_pages"] == 1
     assert separate["confirmed_prefix_pages_released"] == 0
     assert shared["id"] == "shared" and shared["confirmed_prefix_pages_released"] == 1
+
+
+
+def test_ready_shared_page_restore_charges_only_verified_suffix_inputs():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_rebuild_query
+
+    assert ready_rebuild_query(25, 8, 0, 1, 16) == (1, 10)
+    assert ready_rebuild_query(25, 8, 4, 1, 16) == (1, 14)
+    assert ready_rebuild_query(25, 8, 8, 1, 16) == (2, 18)
+    assert ready_rebuild_query(25, 8, 8, 2, 16) == (2, 2)
+    assert ready_rebuild_query(26, 8, 8, 2, 16) == (2, 3)

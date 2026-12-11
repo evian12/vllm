@@ -25,6 +25,22 @@ def draft_page_partition(held_pages, valid_inputs, confirmed_inputs, block):
     return confirmed_pages, materialized_pages - confirmed_pages, held_pages - materialized_pages
 
 
+def ready_rebuild_query(confirmed, proposed, accepted, retained_pages, block):
+    """Draft query lengths after a normal nonterminal Verify, before/after trimming.
+
+    The new Draft step inputs the complete Target-confirmed suffix, including
+    the correction or bonus. Only already-forwarded, accepted-prefix KV can
+    be reused. Finishing Verify has no subsequent Draft query.
+    """
+    if not (confirmed > 0 and proposed > 0 and 0 <= accepted <= proposed
+            and retained_pages >= 0 and block > 0):
+        raise ValueError("Invalid READY rebuild inputs")
+    reused = confirmed + min(accepted, proposed - 1)
+    length = confirmed + accepted + 1
+    retained = min(reused, retained_pages * block)
+    return length - reused, length - retained
+
+
 def cohort_room(free, claims, members, *, block, context, k, lookahead):
     """Return raw room after all rows make equal progress to a completion."""
     remaining = [max(0, req.max_tokens - req.num_output_tokens) for req in members]
@@ -108,6 +124,12 @@ def project_first_draft(free, claims, newcomer, *, target, draft, margin,
                      else victim.confirmed_inputs)
         prefix_pages, candidate_pages, unused_pages = draft_page_partition(
             held.draft, victim.valid_inputs_upper, confirmed, block)
+        ready_queries = None
+        if victim.phase == "ready" and victim.confirmed_inputs is not None:
+            ready_queries = [
+                ready_rebuild_query(confirmed, victim.candidate_tokens, accepted, retained, block)
+                for accepted in range(victim.candidate_tokens + 1)
+            ]
         result["reclaim"].append(dict(
             id=rid, phase=victim.phase, released_pages=left,
             retained_pages=retained, candidate_tokens=victim.candidate_tokens,
@@ -116,6 +138,7 @@ def project_first_draft(free, claims, newcomer, *, target, draft, margin,
             max_pages_preserving_confirmed_prefix=candidate_pages + unused_pages,
             confirmed_prefix_pages_released=max(0, prefix_pages - retained),
             restore_kv_inputs_upper=restoration,
+            ready_queries_by_accepted_count=ready_queries,
             remaining_output=victim.remaining_output, order=prove_release(left)))
     rank = {"ready": 0, "carry": 1, "parked": 2}
     result["reclaim"].sort(key=lambda row: (
