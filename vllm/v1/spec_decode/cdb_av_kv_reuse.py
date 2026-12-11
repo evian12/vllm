@@ -953,30 +953,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (token_budget is not None and count+1 <= token_budget
                     and self._carry_verify_fits(self.s.requests[fallback], count)):
                 return (fallback,)
-        if (getattr(self, "_batch_externality_shadow", False)
-                or getattr(self, "_reclaim_externality_shadow", False)):
-            self._record_batch_externalities(selected, token_budget)
+        if getattr(self, "_batch_externality_shadow", False):
+            self._externality_nominees = selected
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
         return selected
 
-    def _record_batch_externalities(self, selected, token_budget):
+    def _record_batch_externalities(self, token_budget):
         from vllm.v1.spec_decode.cdb_av_joint_kv import (
-            compare_target_reclaim, enumerate_target_batches,
+            compare_target_reclaim, enumerate_target_batches, forecast_target,
         )
 
         def serialize(plan):
             return dict(scheduled=plan.scheduled, verify=sorted(plan.verify),
                         fresh=sorted(plan.fresh))
 
-        plans = (enumerate_target_batches(self, selected, token_budget)
-                 if getattr(self, "_batch_externality_shadow", False) else [])
+        selected = tuple(req.request_id for req in self.s.running
+                         if req.request_id in self._target_selected_ready)
+        nominees = self.__dict__.pop("_externality_nominees", selected)
+        baseline = forecast_target(self, token_budget)
+        plans = (enumerate_target_batches(self, nominees, token_budget)
+                 if (getattr(self, "_batch_externality_shadow", False)
+                     and len(nominees) <= self.s.max_num_running_reqs) else [])
         reclaim = (compare_target_reclaim(self, selected, token_budget)
                    if getattr(self, "_reclaim_externality_shadow", False) else [])
-        if not plans and not reclaim:
-            return
         queued = {request.request_id: request.arrival_time for request in self.s.waiting}
         requested = {rid for plan in plans for rid in plan.scheduled}
         requested.update(rid for _, _, _, _, plan in reclaim for rid in plan.scheduled)
@@ -986,6 +988,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                    for req in self.s.running if req.request_id in requested}
         self._externality_offers = dict(window=self.window, epoch=self.target_epoch,
             at_ns=time.monotonic_ns(), wall_s=time.time(), plans=[serialize(p) for p in plans],
+            baseline_plan=serialize(baseline) if baseline is not None else None,
             waiting=queued, running=running,
             reclaim=[dict(id=rid, kind=kind, target_restore_inputs=target,
                           draft_restore_inputs=draft, plan=serialize(plan))
@@ -1279,6 +1282,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = self._safe_kv_order()
             self.s.running.sort(key=lambda request: order[request.request_id])
         super().begin_target_schedule(token_budget)
+        if (getattr(self, "_batch_externality_shadow", False)
+                or getattr(self, "_reclaim_externality_shadow", False)):
+            self._record_batch_externalities(token_budget)
         if getattr(self, "_joint_target_shadow", False):
             from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_target
 
@@ -1526,9 +1532,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
-        dispatch = getattr(self, "_externality_dispatch", None)
-        if dispatch is not None and generated:
-            dispatch["committed"][req.request_id] = len(generated)
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(
@@ -1547,6 +1550,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             accepted=a,
             k=len(drafts),
         )
+
+    def observe_target_delivery(self, outputs):
+        """Count output after Scheduler stop rules and request output caps."""
+        self._externality_dispatch["committed"] = {
+            row.request_id: len(row.new_token_ids)
+            for client_outputs in outputs.values()
+            for row in client_outputs
+            if row.new_token_ids
+        }
 
     def _rollback_allocations(self, allocations):
         """Free temporary allocations, retaining ownership records on failure."""

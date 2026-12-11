@@ -100,6 +100,9 @@ def test_real_target_scheduler_logs_feasible_subsets_without_changing_output(tmp
     output = scheduler.schedule()
     assert set(output.scheduled_spec_decode_tokens) == set(selected)
     assert not output.scheduled_new_reqs
+    assert q._externality_offers["baseline_plan"] == {
+        "scheduled": output.num_scheduled_tokens, "verify": sorted(selected), "fresh": [],
+    }
     mixed = [plan for plan in q._externality_offers["plans"] if "fresh" in plan["fresh"]]
     logged = json.loads(json.dumps(mixed))
     assert {len(plan["verify"]) for plan in logged} >= {2,3}
@@ -197,3 +200,51 @@ def test_target_prefill_forecast_aligns_claims_after_ready_first_sort(tmp_path, 
     assert projected.verify == {"ready"}
     assert projected.fresh == {request.req_id for request in actual.scheduled_new_reqs}
     assert projected.fresh == ({"fresh"} if admitted else set())
+
+
+def test_target_timing_counts_only_published_tokens_after_output_cap(tmp_path):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
+                                 max_num_batched_tokens=128, max_model_len=512,
+                                 num_blocks=32, skip_tokenizer_init=True)
+    scheduler.num_spec_tokens = 8
+    request, = create_requests(num_requests=1, num_tokens=16, max_tokens=2, req_ids=["ready"])
+    rid = request.request_id
+    scheduler.kv_cache_manager.allocate_slots(request, 16)
+    request.num_computed_tokens = 16
+    request.status = RequestStatus.RUNNING
+    request.append_output_token_ids([42])
+    request.spec_token_ids = [7, 8]
+    scheduler.requests[rid] = request
+    scheduler.running.append(request)
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s, queue.window, queue.target_epoch = scheduler, 1, 0
+    queue.block_size, queue.max_k, queue.online_phase_enabled = 16, 8, True
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = DraftDomainBlockPool(32, False, 16)
+    queue.leases, queue.inflight, queue.draft_wait, queue.commits = {}, {}, {}, {}
+    queue.cached_leases = {rid: queue.draft_pool.get_new_blocks(1)}
+    queue.ready = {rid: {"tokens": [7, 8], "ready_at": 1.0}}
+    scheduler._cdb_p2 = queue
+
+    scheduled = scheduler.schedule()
+    assert scheduled.scheduled_spec_decode_tokens == {rid: [7, 8]}
+    queue.inflight[rid] = {"tokens": [7, 8], "window": 1, "fingerprint": None,
+                           "context_tokens": 17, "old_prefix": [*request.prompt_token_ids, 42]}
+    queue._externality_dispatch = {"committed": {}}
+    outputs = scheduler.update_from_output(scheduled, ModelRunnerOutput(
+        req_ids=[rid], req_id_to_index={rid: 0}, sampled_token_ids=[[7, 8, 9]],
+        logprobs=None, prompt_logprobs_dict={}, pooler_output=[],
+    ))
+    assert queue.commits[rid]["generated"] == [7, 8, 9]
+    assert [row.new_token_ids for client in outputs.values() for row in client.outputs] == [[7]]
+    assert queue._externality_dispatch["committed"] == {rid: 1}

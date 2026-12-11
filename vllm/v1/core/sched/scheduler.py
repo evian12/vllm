@@ -1646,6 +1646,10 @@ class Scheduler(SchedulerInterface):
             batch = KVEventBatch(ts=time.time(), events=events)
             self.kv_event_publisher.publish(batch)
 
+        p2 = getattr(self, "_cdb_p2", None)
+        if getattr(p2, "_externality_dispatch", None) is not None:
+            p2.observe_target_delivery(outputs)
+
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
         engine_core_outputs = {
