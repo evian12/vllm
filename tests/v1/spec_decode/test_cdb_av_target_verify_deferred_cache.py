@@ -6,12 +6,14 @@ import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
 
 
-def make_queue():
+def make_queue(other_pages=None):
     pool = BlockPool(30, False, 16)
     owned = pool.get_new_blocks(3)
     ending = pool.get_new_blocks(3)
+    donor = pool.get_new_blocks(other_pages) if other_pages else []
     pool.get_new_blocks(pool.get_num_free_blocks() - 9)
     gold = NS(request_id="row", num_tokens=47, num_computed_tokens=46,
               num_output_placeholders=0, is_finished=lambda: False)
@@ -26,9 +28,11 @@ def make_queue():
     q._model_domain_pool = NS(get_num_free_blocks=lambda: 16)
     q.s = NS(requests={"row": gold}, max_num_scheduled_tokens=64,
              max_num_running_reqs=4,
-             kv_cache_manager=NS(block_pool=pool, coordinator=NS(get_blocks=lambda _: (owned,))))
+             kv_cache_manager=NS(block_pool=pool, coordinator=NS(
+                 get_blocks=lambda rid: (owned if rid == "row" else donor,))))
     q._safe_kv_claims = lambda: [
         KVClaim("pin", 12, 1, 13, 1), KVClaim("row", len(owned), 1, 4, 1),
+        *([KVClaim("donor", len(donor), 1, 4, 1)] if donor else []),
     ]
     q.rpc = Mock(side_effect=lambda _, p: dict(
         serial=p["serial"], request=p["request"], released=p["pages"][p["keep"]:]))
@@ -76,3 +80,49 @@ def test_temporary_verify_cannot_take_existing_pages_or_sacrifice_progress(barri
     others = {} if barrier == "solo" else {"pin": [1, 2]}
     assert not q.admit_temporary_verify_page(row, count, others)
     assert not q.rpc.called and not q._verify_temporary
+
+
+@pytest.mark.parametrize("donor_valid, kept", [(48, True), (49, False)])
+def test_current_batch_rejection_funds_durable_retention_only_if_all_tail_inputs_invalid(
+    donor_valid, kept,
+):
+    q, row, owned, _, pool = make_queue(other_pages=4)
+    q._coordinate_verify_recovery = True
+    donor = NS(num_computed_tokens=donor_valid, is_finished=lambda: False)
+    q.s.requests["donor"] = donor
+    assert q.admit_temporary_verify_page(row, 8, {"pin": [1]})
+    owned.extend(pool.get_new_blocks(1))
+    row.num_computed_tokens = 51
+    row.num_tokens = 52
+    q._target_committed_slots["donor"] = 2
+    q.settle_temporary_verify_page({"donor": [1, 2], "row": list(range(7))})
+    expect = "donor" if kept else "row"
+    assert q.rpc.call_args.args[1]["request"] == expect
+    assert q._verify_cache_debt.get("row", 0) == (0 if kept else 3)
+    assert donor.num_computed_tokens == donor_valid
+
+
+@pytest.mark.parametrize("physical_free, continues", [(9, False), (10, True)])
+def test_phase_continues_only_for_a_jointly_executable_verify_batch(
+    monkeypatch, physical_free, continues,
+):
+    monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
+    q, _, _, _, _ = make_queue()
+    q._coordinate_verify_recovery = True
+    q._online_target_verify_rows, q._online_ready_wait = 3, .05
+    q._verify_cache_debt["row"] = 3
+    q.s.kv_cache_manager.block_pool = NS(get_num_free_blocks=lambda: physical_free)
+    q.s.max_model_len, q.s.num_lookahead_tokens = 256, 8
+    q.s.waiting, q.leases, q.inflight, q.carry, q.draft_wait = [], {}, {}, {}, {}
+    ids = ["pin", "row", "other1", "other2"]
+    q.ready = {r: dict(tokens=list(range(7)), ready_at=0) for r in ids}
+    q.s.requests = {
+        r: NS(num_computed_tokens=48 if r == "row" else 42,
+              max_tokens=100, num_output_tokens=20, is_finished=lambda: False)
+        for r in ids
+    }
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 12, 1, 13, 1), KVClaim("row", 3, 1, 4, 1),
+        KVClaim("other1", 4, 1, 4, 1), KVClaim("other2", 4, 1, 4, 1),
+    ]
+    assert q.online_continue_target() is continues

@@ -1648,7 +1648,7 @@ class Scheduler(SchedulerInterface):
 
         p2 = getattr(self, "_cdb_p2", None)
         if getattr(p2, "_target_verify_deferred_cache", False) is True:
-            p2.settle_temporary_verify_page()
+            p2.settle_temporary_verify_page(scheduler_output.scheduled_spec_decode_tokens)
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
