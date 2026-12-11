@@ -137,8 +137,13 @@ class TargetPlan:
     fresh: frozenset[str]
 
 
-def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
-    """Project the complete synchronous text Target pass without allocation."""
+def forecast_target(queue, token_budget, *, selected=None, reclaim=None, worker_ready=None):
+    """Project the complete synchronous text Target pass without allocation.
+
+    `worker_ready` describes proposals that would be published by the next
+    boundary ACK. The caller supplies the selected Verify rows for that
+    state. Moving an active lease into Ready keeps its physical pages owned.
+    """
     from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
     scheduler = queue.s
@@ -159,11 +164,28 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
     by_id = {claim.request_id: claim for claim in claims}
     running = scheduler.running
     frozen = queue.frozen
+    pending = worker_ready or {}
+    ready_ids = queue.ready.keys()
+    leases = queue.leases.keys()
+    if pending:
+        residents = {request.request_id: request for request in running}
+        if (selected is None or reclaim is not None or pending.keys() & ready_ids
+                or not pending.keys() <= leases & residents.keys() & by_id.keys()):
+            return None
+        for rid, count in pending.items():
+            req = residents[rid]
+            if (type(count) is not int or not 1 <= count <= queue.max_k
+                    or req.status != RequestStatus.RUNNING or req.is_finished()
+                    or req.has_encoder_inputs or req.num_output_placeholders or req.spec_token_ids
+                    or req.num_computed_tokens != req.num_tokens - 1):
+                return None
+        ready_ids = ready_ids | pending.keys()
+        leases = leases - pending.keys()
     if selected is not None:
         from vllm.v1.spec_decode.cdb_av_config import get_frozen_request_ids
 
         selected = frozenset(selected)
-        frozen = set(queue.draft_wait) | get_frozen_request_ids(queue.leases, queue.ready, selected)
+        frozen = set(queue.draft_wait) | get_frozen_request_ids(leases, ready_ids, selected)
         running = sorted(running, key=lambda request: request.request_id not in selected)
     if reclaim is not None:
         rid = reclaim.request_id
@@ -193,7 +215,15 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
         if (request.status != RequestStatus.RUNNING or request.is_finished()
                 or request.has_encoder_inputs or request.num_output_placeholders):
             return None
-        tokens = scheduler.num_target_tokens_for_running_request(request, remaining)
+        if rid in pending:
+            query = pending[rid] + 1
+            # Published Ready is exempt from chunked Prefill sizing. A
+            # partial proposal must not enter Verify when the full row cannot fit.
+            if query > remaining or request.num_computed_tokens + query >= scheduler.max_model_len:
+                continue
+            tokens = query
+        else:
+            tokens = scheduler.num_target_tokens_for_running_request(request, remaining)
         if not tokens:
             continue
         ready = queue.ready.get(rid)
@@ -204,7 +234,7 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
                 return None
             if tokens != len(proposals) + 1:
                 continue
-        elif request.spec_token_ids or request.num_output_tokens:
+        elif rid not in pending and (request.spec_token_ids or request.num_output_tokens):
             # Preempted-request recompute needs its own forecast.
             return None
 
@@ -213,7 +243,7 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
             continue
         scheduled.append(row)
         remaining -= tokens
-        if ready is not None:
+        if rid in ready_ids:
             verified.add(rid)
 
     fresh = set()
@@ -225,7 +255,7 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
         resident = list(running)
         # The real WAITING pass freezes Ready rows that did not allocate.
         unfrozen = sum(req.request_id not in frozen and
-                       (req.request_id not in queue.ready or req.request_id in verified)
+                       (req.request_id not in ready_ids or req.request_id in verified)
                        for req in resident)
         for request in scheduler.waiting:
             if not remaining or len(scheduled) == capacity or unfrozen >= capacity:
@@ -237,7 +267,7 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
                     or request.lora_request is not None or request.request_id in by_id):
                 return None
             tokens = scheduler.bound_waiting_target_tokens(request.num_tokens, remaining)
-            if not tokens or not _waiting_demand(queue, by_id, (target_free, free[1])):
+            if not tokens or not _waiting_demand(queue, by_id, (target_free, free[1]), pending):
                 break
             claim = queue._safe_kv_claims(request)[-1]
             row = _target_row(queue, request, tokens, claim, lookahead=0)
@@ -268,14 +298,14 @@ def _target_row(queue, request, tokens, claim, lookahead):
     return BatchRow(request.request_id, tokens, target_pages=max(0, blocks - claim.target))
 
 
-def _waiting_demand(queue, claims, free):
+def _waiting_demand(queue, claims, free, worker_ready):
     from vllm.v1.spec_decode.cdb_av_kv_progress import (
         complete_reservations_fit,
         has_refill_demand,
     )
 
     capacity = queue.s.max_num_running_reqs
-    active = set(queue.leases) - set(getattr(queue, "_worker_step_ready_ids", ()))
+    active = set(queue.leases) - set(getattr(queue, "_worker_step_ready_ids", ())) - worker_ready.keys()
     staged = claims.keys() - queue.leases.keys() - queue.ready.keys() - queue.inflight.keys()
     return has_refill_demand(
         capacity, active, staged, progress=getattr(queue, "_kv_progress_request_id", None),

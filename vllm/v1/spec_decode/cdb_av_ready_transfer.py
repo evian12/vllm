@@ -8,7 +8,7 @@ from time import monotonic_ns
 
 from vllm.logger import init_logger
 from vllm.v1.request import RequestStatus
-from vllm.v1.spec_decode.cdb_av_joint_kv import _target_row, prove_batch
+from vllm.v1.spec_decode.cdb_av_joint_kv import _target_row, forecast_target, prove_batch
 from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
 
@@ -58,6 +58,7 @@ class Offer:
     cap_rows: dict[str, int]
     after_cap: dict[str, int]
     state: tuple
+    target_plans: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,8 @@ def next_offer(queue, status, admitted, reason):
     """Project only K-1 Decode rows whose next input already fits their lease."""
     active = status["active_req_ids"]
     ready = {rid: len(row["tokens"]) for rid, row in queue.ready.items()}
-    ready.update((rid, status["progress"][rid]) for rid in status["ready_req_ids"])
+    worker_ready = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
+    ready.update(worker_ready)
     if (not queue.progress_kv_enabled or queue.s.use_pp or queue.s.need_mamba_block_aligned_split
             or getattr(queue.s, "is_encoder_decoder", False) or queue.inflight
             or not (active or admitted) or not ready):
@@ -113,7 +115,22 @@ def next_offer(queue, status, admitted, reason):
     after, _ = verify_offer(queue, ready | certain, requests, ledger) if certain else (current, blocked)
     state = (len(current), len(active), len(after.keys() - current.keys()), bool(blocked),
              bool(admitted), bool(scheduler.waiting), bool(queue.draft_wait))
-    return Offer(queue.window, queue._p3_steps, monotonic_ns(), reason, current, ready, certain, after, state)
+    plans = None
+    if after != current:
+        plans = {}
+        for name, verify, pending in (("now", current, worker_ready), ("after_cap", after, worker_ready | certain)):
+            plans[name] = _target_snapshot(queue, tuple(verify), pending)
+            if (len(verify) == scheduler.max_num_running_reqs and scheduler.waiting
+                    and getattr(queue, "_online_mix_waiting_prefill", False)):
+                plans[f"{name}_mixed_alternative"] = _target_snapshot(queue, tuple(verify)[:-1], pending)
+    return Offer(queue.window, queue._p3_steps, monotonic_ns(), reason, current, ready, certain, after, state, plans)
+
+
+def _target_snapshot(queue, selected, pending):
+    plan = forecast_target(queue, queue.s.max_num_scheduled_tokens, selected=selected, worker_ready=pending)
+    if plan is None:
+        return None
+    return dict(scheduled=plan.scheduled, verify=sorted(plan.verify), fresh=sorted(plan.fresh))
 
 
 class ReadyTransferShadow:
@@ -153,6 +170,7 @@ class ReadyTransferShadow:
             logger.info("[CDB_DRAFT_READY_TARGET_FIRST] %s", json.dumps(dict(
                 window=offer.window, step=offer.step, at_ns=offer.at, reason=offer.reason,
                 state=offer.state, current=offer.current, after_cap=offer.after_cap,
+                target_plans=offer.target_plans,
                 actual_target=output.num_scheduled_tokens,
                 actual_verify=sorted(output.scheduled_spec_decode_tokens),
                 actual_fresh=[r.req_id for r in output.scheduled_new_reqs],
@@ -169,6 +187,7 @@ class ReadyTransferShadow:
         logger.info("[CDB_DRAFT_READY_TRANSFER] %s", json.dumps(dict(
             window=offer.window, step=offer.step, at_ns=offer.at, ack_at_ns=observation.at, reason=offer.reason,
             state=offer.state, current=offer.current, cap_rows=offer.cap_rows, after_cap=offer.after_cap,
+            target_plans=offer.target_plans,
             worker_ready=ready, actual_verify=actual,
             actual_target=output.num_scheduled_tokens if output else None,
             actual_fresh=[r.req_id for r in output.scheduled_new_reqs] if output else [],
