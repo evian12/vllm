@@ -241,3 +241,48 @@ def test_balanced_prefill_can_fill_idle_row_with_pending_first_draft(
     q._first_draft_fits = Mock(return_value=backed)
     assert q.online_prefill_fits(("v",), set(), 32, replacing_verify=replaces) is expected
     assert q._first_draft_fits.call_count == int(replaces)
+
+
+def test_first_draft_price_requires_observed_verified_samples():
+    history = DraftDeadline("shadow", .04)
+    for _ in range(3):
+        history.observe_first_draft(100, .012, 2, 2, 3)
+    history.observe_first_draft(100, .012, 2, 2, 0)
+    assert history.first_draft_estimate(100) is None
+    history.observe_first_draft(112, .012, 2, 2, 3)
+    assert history.first_draft_estimate(100) == (.012, 2, 2, 3)
+    assert history.first_draft_estimate(129) is None
+
+
+@pytest.mark.parametrize("mix_ms,rows_fit,ready_age,expected", [
+    (3, True, .002, True),
+    (38, True, .002, False),
+    (3, False, .002, False),
+    (3, True, .049, False),
+])
+def test_priced_handoff_preserves_rows_and_pays_for_real_hold(
+    monkeypatch, mix_ms, rows_fit, ready_age, expected,
+):
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._priced_prefill_draft = True
+    q.window, q.block_size = 8, 16
+    q._online_ready_wait = .050
+    q.ready = {"old": {"ready_at": 10.-ready_age, "tokens": [1, 2]}}
+    q._first_target_commit = {"first": 1}
+    req = NS(num_tokens=30, max_tokens=90, num_output_tokens=1)
+    q.s = NS(requests={"old": req})
+    q.refresh_draft_wait = Mock()
+    q.draft_wait = {"first": {"request": req}}
+    q._first_draft_fits = Mock(return_value=True)
+    q.resolve_k_cap = Mock(return_value=(8, "hf_confidence"))
+    q._durable_verify_batch = Mock(return_value=["old", "first"] if rows_fit else ["old"])
+    q._draft_deadline = history = DraftDeadline("shadow", .04)
+    history.service["old"] = (1, 2, 2)
+    history.target_seconds_by_rows = {1: .020, 2: .022}
+    for _ in range(4):
+        history.observe_first_draft(30, mix_ms/1000, 2, 2, 3)
+    assert q._price_first_draft(["old"], 512) is expected
+    if expected:
+        assert q._prefill_draft_priority == "first"
+        assert q._priced_draft_episode == (9, 2, "first")

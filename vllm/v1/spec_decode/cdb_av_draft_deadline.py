@@ -22,6 +22,7 @@ class DraftDeadline:
     objective: str = "deadline"
     service: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     last_delivery: dict[str, tuple[float, int]] = field(default_factory=dict)
+    first_draft_service: dict[int, tuple[int, float, float, float, float]] = field(default_factory=dict)
 
     @staticmethod
     def from_env():
@@ -49,6 +50,24 @@ class DraftDeadline:
 
     def observe_step(self, elapsed):
         self.draft_step_s = self._mean(self.draft_step_s, elapsed)
+
+    def observe_first_draft(self, prefix, seconds, steps, proposed, committed):
+        """Learn only from a completed first Draft and its official Verify."""
+        if min(seconds, steps, proposed, committed) <= 0:
+            return
+        band = (prefix - 1) // 128
+        samples, old_s, old_steps, old_k, old_output = self.first_draft_service.get(
+            band, (0, seconds, steps, proposed, committed))
+        self.first_draft_service[band] = (
+            samples+1, self._mean(old_s, seconds), self._mean(old_steps, steps),
+            self._mean(old_k, proposed), self._mean(old_output, committed))
+
+    def first_draft_estimate(self, prefix):
+        profile = self.first_draft_service.get((prefix - 1) // 128)
+        if profile is None or profile[0] < 4:
+            return None
+        _, seconds, steps, proposed, committed = profile
+        return seconds, math.ceil(steps), math.ceil(proposed), committed
 
     def begin_target(self, at, rows=None):
         self._target_started = at
