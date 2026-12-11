@@ -904,6 +904,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             running_ids, ready_ids, occupied, capacity,
             costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
             token_budget=token_budget, progress=progress)
+        release_selection = self._offer_prefill_after_release(selected, token_budget)
+        if release_selection is not None:
+            return release_selection
         if getattr(self, '_ready_progress_handoff_enabled', False):
             handoff = self._blocked_ready_progress_handoff(selected, occupied, token_budget)
             if handoff:
@@ -913,6 +916,73 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
         return selected
+
+    def mark_target_finisher_freed(self, request_id):
+        if (getattr(self, "_ack_prefill", False) and self.s.waiting
+                and request_id == getattr(self, "_kv_progress_request_id", None)):
+            self._ack_prefill_target_freed = request_id
+
+    def _offer_prefill_after_release(self, selected, token_budget):
+        released = self.__dict__.pop("_ack_prefill_ready", None)
+        if released is None or token_budget is None or not self.s.waiting:
+            return None
+        completed, head, released_at = released
+        request = self.s.waiting.peek_request()
+        s = self.s
+        count = request.num_prompt_tokens
+        chunk = s.scheduler_config.long_prefill_token_threshold
+        if (request.request_id != head or request.num_computed_tokens
+                or request.num_output_tokens or request.status != RequestStatus.WAITING
+                or request.has_encoder_inputs or request.lora_request is not None
+                or not 0 < count <= s.max_model_len or chunk and count > chunk):
+            return None
+        from dataclasses import replace
+
+        claims = self._safe_kv_claims(request)
+        pin = self._live_progress_id(claims)
+        if pin is None or pin == completed:
+            return None
+        full = len(selected) == s.max_num_running_reqs
+        kept = selected[:-1] if full else selected
+        if full and selected[-1] == pin:
+            return None
+        costs = {rid: len(self.ready[rid]["tokens"]) + 1 for rid in kept}
+        if sum(costs.values()) + count > token_budget:
+            return None
+
+        target_used = 0
+        projected = []
+        for claim in claims:
+            if claim.request_id in costs:
+                rid = claim.request_id
+                end = s.requests[rid].num_computed_tokens + costs[rid] + s.num_lookahead_tokens
+                target = (min(end, s.max_model_len) + self.block_size - 1) // self.block_size
+                if target > claim.max_target:
+                    return None
+                target_used += max(0, target - claim.target)
+                claim = replace(claim, target=max(claim.target, target))
+            projected.append(claim)
+        free = (s.kv_cache_manager.block_pool.get_num_free_blocks() - target_used,
+                self.draft_pool.get_num_free_blocks())
+        pages = (count + self.block_size - 1) // self.block_size
+        if min(free) < 0 or not self._first_prefill_can_stage(
+                request, count, projected, free, pages):
+            return None
+        self._ack_prefill_selected = head
+        logger.info("[CDB_ACK_PREFILL_OFFER] %s", json.dumps(dict(
+            head=head, released=completed, deferred=selected[-1] if full else None,
+            kept=list(kept), prospective_free=free, window=self.window,
+            released_at_ns=released_at, at_ns=time.monotonic_ns())))
+        return kept
+
+    def ack_prefill_matches(self, request, count, computed, lookahead):
+        return (request.request_id == getattr(self, "_ack_prefill_selected", None)
+                and not computed and not lookahead and count == request.num_prompt_tokens)
+
+    def ack_prefill_allocated(self, request, count):
+        self._ack_prefill_selected = None
+        logger.info("[CDB_ACK_PREFILL_ALLOCATED] %s", json.dumps(dict(
+            head=request.request_id, tokens=count, window=self.window, at_ns=time.monotonic_ns())))
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -1454,7 +1524,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 target_growth = max(0, pages - claim.target)
                 if getattr(self, "_staged_prefill_shadow", False):
                     self._observe_staged_prefill(request, claims, free, target_growth, num_new_tokens)
-                if (not getattr(self, "_bounded_staged_prefill", False)
+                if (not (getattr(self, "_bounded_staged_prefill", False)
+                             or self.ack_prefill_matches(request, num_new_tokens, computed, lookahead))
                         or computed != 0 or lookahead != 0 or claim.target or claim.draft
                         or not self._first_prefill_can_stage(
                             request, num_new_tokens, claims, free, target_growth)):
@@ -1513,6 +1584,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin=2*self.s.max_num_running_reqs) is not None
 
     def begin_target_schedule(self, token_budget=None):
+        if getattr(self, "_ack_prefill", False):
+            self._ack_prefill_selected = None
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests
@@ -1689,6 +1762,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
+        self._ack_prefill = is_enabled("CDB_AV_ACK_PREFILL", default=False)
+        if self._ack_prefill and not (self.online_phase_enabled and self.progress_kv_enabled):
+            raise ValueError("ACK Prefill requires synchronous online progress KV")
+
         self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
         self.joint_ready_fill = self.ready_query_fill and is_enabled("CDB_AV_JOINT_READY_FILL", default=False)
         self.target_tail_joint = is_enabled("CDB_AV_TARGET_TAIL_JOINT")
@@ -1778,6 +1855,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             emit('reuse_lease_release',req_id=rid,reason=reason,blocks=[b.block_id for b in bs])
             if observe:
                 released[rid] = len(bs)
+            if rid == getattr(self, "_ack_prefill_target_freed", None):
+                del self._ack_prefill_target_freed
+                if bs and self.s.waiting:
+                    self._ack_prefill_ready = (rid, self.s.waiting.peek_request().request_id,
+                                               time.monotonic_ns())
         if observe:
             logger.info("[CDB_STAGED_PREFILL] %s", json.dumps(dict(
                 event="natural_cached_release", reason=reason,

@@ -822,6 +822,10 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
+                ack_prefill = (getattr(p2, "_ack_prefill", False) is True
+                               and p2.ack_prefill_matches(
+                                   request, num_new_tokens, num_computed_tokens,
+                                   effective_lookahead_tokens))
                 if getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
@@ -831,7 +835,7 @@ class Scheduler(SchedulerInterface):
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
                     fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
+                            and (not progress_policy or ack_prefill or p2.target_refill_demand_allows())
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,
@@ -873,6 +877,9 @@ class Scheduler(SchedulerInterface):
                         self.kv_cache_manager.get_blocks(request.request_id),
                         num_external_computed_tokens,
                     )
+
+                if ack_prefill:
+                    p2.ack_prefill_allocated(request, num_new_tokens)
 
                 # Request was already popped from self.waiting
                 # unless it was re-added above due to new_blocks being None.
@@ -2242,6 +2249,9 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
+        p2 = getattr(self, "_cdb_p2", None)
+        if getattr(p2, "_ack_prefill", False) is True:
+            p2.mark_target_finisher_freed(request.request_id)
 
     def get_num_unfinished_requests(self) -> int:
         num_waiting = len(self.waiting) - self.num_waiting_for_streaming_input
