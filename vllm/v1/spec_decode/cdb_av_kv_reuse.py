@@ -1224,6 +1224,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # Charge full acceptance, the bonus and the next bounded Draft.
             next_end = min(scheduler.max_model_len, end + 1 + self.max_k)
             next_pages = (next_end + self.block_size - 1) // self.block_size
+            if next_pages > claim.max_draft:
+                continue
             if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
                                      margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
                 continue

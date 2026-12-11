@@ -4,14 +4,14 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 
-@pytest.mark.parametrize("held,dfree,budget,success", [(2,14,2,True),(1,14,2,False),
-                                                       (2,13,2,False),(2,14,1,False)])
-def test_preserve_query_and_successor(held,dfree,budget,success):
+@pytest.mark.parametrize("held,dfree,budget,maximum,success", [(2,14,2,7,True),(1,14,2,7,False),
+                                                       (2,13,2,7,False),(2,14,1,7,False),(2,14,2,2,False)])
+def test_preserve_query_and_successor(held,dfree,budget,maximum,success):
     queue=ReuseDraftQueue.__new__(ReuseDraftQueue)
     req=NS(request_id="r",status=RequestStatus.RUNNING,is_finished=lambda:False,
            num_output_placeholders=0,has_encoder_inputs=False,lora_request=None,
            spec_token_ids=[7],num_computed_tokens=30,num_tokens=31)
-    claimed=[KVClaim("pin",2,2,7,7),KVClaim("r",held,2,7,7)]
+    claimed=[KVClaim("pin",2,2,7,7),KVClaim("r",held,2,7,maximum)]
     calls=[]
     def allocate(req,count,num_lookahead_tokens):
         calls.append((req.request_id,count,num_lookahead_tokens))
