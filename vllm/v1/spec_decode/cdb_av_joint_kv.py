@@ -241,11 +241,12 @@ def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
                 break
             claim = queue._safe_kv_claims(request)[-1]
             row = _target_row(queue, request, tokens, claim, lookahead=0)
-            if (resident and queue._preserve_prefill_kv_headroom
-                    and not queue._prefill_cohort_fits(
-                        request, [*by_id.values(), claim], target_free, free[1],
-                        residents=resident)):
-                break
+            if resident and queue._preserve_prefill_kv_headroom:
+                cohort_claims = [by_id[req.request_id] for req in resident]
+                cohort_claims.append(claim)
+                if not queue._prefill_cohort_fits(
+                        request, cohort_claims, target_free, free[1], residents=resident):
+                    break
             if prove_batch((target_free, free[1]), by_id.values(), (row,),
                            progress=progress, admission=(claim,), **cap) is None:
                 break

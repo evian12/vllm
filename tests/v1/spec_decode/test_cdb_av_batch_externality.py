@@ -144,3 +144,56 @@ def test_forecast_preemption_counts_restoration_and_preserves_live_pages():
     assert queue.cached_leases == {"victim":[4]} and queue.draft_pool.get_num_free_blocks()==14
     queue.preempt_protected.add("victim")
     assert not compare_target_reclaim(queue,("ready",),32)
+
+
+@pytest.mark.parametrize("pin_tokens, admitted", [(24, True), (112, False)])
+def test_target_prefill_forecast_aligns_claims_after_ready_first_sort(tmp_path, pin_tokens, admitted):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_target
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
+                                 max_num_batched_tokens=128, max_model_len=512,
+                                 num_blocks=32, skip_tokenizer_init=True)
+    pin, = create_requests(num_requests=1, num_tokens=16, max_tokens=pin_tokens, req_ids=["pin"])
+    ready, = create_requests(num_requests=1, num_tokens=16, max_tokens=112, req_ids=["ready"])
+    fresh, = create_requests(num_requests=1, num_tokens=16, max_tokens=240, req_ids=["fresh"])
+    for request in (pin, ready):
+        scheduler.kv_cache_manager.allocate_slots(request, 16)
+        request.num_computed_tokens = 16
+        request.status = RequestStatus.RUNNING
+        request.append_output_token_ids([42])
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+    ready.spec_token_ids = [7, 8]
+    scheduler.add_request(fresh)
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s, queue.window, queue.target_epoch = scheduler, 1, 0
+    queue.block_size, queue.max_k, queue.online_phase_enabled = 16, 8, True
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = DraftDomainBlockPool(32, False, 16)
+    queue._kv_progress_request_id = "pin"
+    queue.leases, queue.cached_leases, queue.inflight = {}, {}, {}
+    queue.draft_wait = {"pin": None}
+    queue.ready = {"ready": {"tokens": [7, 8], "ready_at": 1.0}}
+    queue._preserve_prefill_kv_headroom = True
+    scheduler._cdb_p2 = queue
+
+    before = (list(scheduler.running), tuple(scheduler.waiting), queue._safe_kv_claims(),
+              scheduler.kv_cache_manager.block_pool.get_num_free_blocks(),
+              queue.draft_pool.get_num_free_blocks())
+    projected = forecast_target(queue, 128, selected=("ready",))
+    assert before == (scheduler.running, tuple(scheduler.waiting), queue._safe_kv_claims(),
+                      scheduler.kv_cache_manager.block_pool.get_num_free_blocks(),
+                      queue.draft_pool.get_num_free_blocks())
+    actual = scheduler.schedule()
+    assert projected.scheduled == actual.num_scheduled_tokens
+    assert projected.verify == {"ready"}
+    assert projected.fresh == {request.req_id for request in actual.scheduled_new_reqs}
+    assert projected.fresh == ({"fresh"} if admitted else set())
