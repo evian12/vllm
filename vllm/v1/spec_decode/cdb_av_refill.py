@@ -38,6 +38,8 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_ar_target_bypass',
     'p2_target_coalesce',
     'target_ready_select',
+    'p2_empty_target_witness',
+    'p2_repeat_empty_target_skipped',
     'p2_ready_progress_handoff',
     'p2_defer_prefill_budget',
     'p2_draft_deadline_compared',

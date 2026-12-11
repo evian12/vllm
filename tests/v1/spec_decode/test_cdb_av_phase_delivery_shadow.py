@@ -437,3 +437,81 @@ def test_two_target_order_quotes_only_physically_backed_followup(monkeypatch, ca
         queue._settle_target_order_quotes(later, 4)
     assert not queue._target_orders_pending
     assert '"closure_ms": 50.0' in caplog.text and '"observed_output": 16' in caplog.text
+
+
+@pytest.mark.parametrize("change,should_continue", [
+    ("unchanged", True), ("target_page", False), ("draft_page", False),
+    ("first_token_head", False), ("published_token_count", False),
+    ("new_worker_ready", False), ("wait_threshold", False),
+    ("draft_needs_page", False), ("target_forward", False),
+    ("admitted_draft", False), ("pending_prefill", False),
+])
+def test_repeat_empty_target_requires_same_state_and_a_backed_next_draft(
+        monkeypatch, change, should_continue):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.window, queue.target_epoch, queue.block_size = 7, 3, 16
+    queue._kv_reservation_policy = "domain_refill"
+    queue._online_ready_wait = .050
+    queue._online_end_reason = "ready_wait"
+    queue._target_release_at = None
+    queue._kv_progress_request_id = "carry"
+    queue._online_ready_since, queue._window_ready_trims = {}, {}
+    queue._target_page_wait, queue.draft_wait = {"ready": 9.95}, {}
+    queue._verify_cache_debt = {}
+    queue.ready = {"ready": {"tokens": [9, 10], "ready_at": 9.97}}
+    carry = NS(request_id="carry", num_tokens=10, num_computed_tokens=9, num_output_tokens=2)
+    ready = NS(request_id="ready", num_tokens=12, num_computed_tokens=11, num_output_tokens=2)
+    head = NS(request_id="head", num_prompt_tokens=30, status=RequestStatus.WAITING,
+              max_tokens=14, has_encoder_inputs=False, lora_request=None,
+              num_computed_tokens=0, num_output_tokens=0)
+    pool = NS(get_num_free_blocks=Mock(return_value=8))
+    queue.s = NS(requests={"carry": carry, "ready": ready}, running=[carry, ready],
+                 waiting=NS(peek_request=lambda: head), kv_cache_manager=NS(block_pool=pool))
+    queue.leases = {"carry": [object()]}
+    queue._model_domain_pool = NS(get_num_free_blocks=Mock(return_value=9))
+    queue._safe_kv_claims = lambda: [KVClaim("carry", 1, 1, 2, 2), KVClaim("ready", 1, 1, 2, 2)]
+    queue._remember_empty_target(NS(total_num_scheduled_tokens=0))
+    assert queue._last_empty_target_state is not None
+    status = dict(active_req_ids=["carry"], ready_req_ids=[], progress={"carry": 3})
+    admitted = []
+    if change == "target_page":
+        pool.get_num_free_blocks.return_value += 1
+    if change == "draft_page":
+        queue.draft_pool.get_num_free_blocks.return_value += 1
+    if change == "first_token_head":
+        head.request_id = "another_head"
+    if change == "published_token_count":
+        queue.ready["ready"]["tokens"].append(11)
+    if change == "wait_threshold":
+        monkeypatch.setattr("time.monotonic", lambda: 10.06)
+    if change == "draft_needs_page":
+        status["progress"]["carry"] = 7
+    if change == "new_worker_ready":
+        status["ready_req_ids"] = ["another"]
+        status["progress"]["another"] = 1
+    if change == "target_forward":
+        queue._remember_empty_target(NS(total_num_scheduled_tokens=9))
+    if change == "admitted_draft":
+        admitted = ["new"]
+    if change == "pending_prefill":
+        status["prefill_pending"] = True
+    assert queue._can_continue_after_empty_target(status, admitted) is should_continue
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("ready_wait", None), ("ready_batch", None), ("prefill_wait", None), ("draft_drained", "draft_drained"),
+])
+def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason, expected):
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    monkeypatch.setattr(PersistentDraftQueue, "online_target_reason", lambda *args: reason)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.window = 8
+    queue._skip_repeat_empty_target = True
+    queue._can_continue_after_empty_target = Mock(return_value=True)
+    assert queue.online_target_reason({}, []) == expected
+    assert queue._can_continue_after_empty_target.called == (expected is None)

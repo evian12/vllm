@@ -2494,6 +2494,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
+        self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
@@ -2521,6 +2522,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         if self._joint_reclaim_batch and not self._post_forward_reclaim:
             raise ValueError("Joint reclaim batches require post-forward reclaim")
+        if self._skip_repeat_empty_target and (
+                not self._joint_reclaim_batch or not self._draft_on_demand):
+            raise ValueError("Skipping repeat empty Target requires joint on-demand Draft")
         if self._joint_phase_delivery_shadow and (not self._joint_reclaim_batch
                 or self._draft_deadline is None or self._draft_deadline.objective == "deadline"):
             raise ValueError("Phase delivery shadow requires joint reclaim and measured delivery")
@@ -2882,6 +2886,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        if getattr(self, "_skip_repeat_empty_target", False):
+            self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
         if boundary is not None:
             window, priced_step, step, reason = boundary
@@ -3372,6 +3378,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 reason = "priced_carry_wait_expired"
             else:
                 reason = None
+        if (getattr(self, "_skip_repeat_empty_target", False)
+                and reason in ("ready_wait", "ready_batch", "prefill_wait")
+                and self._can_continue_after_empty_target(status, admitted)):
+            emit("p2_repeat_empty_target_skipped", window=self.window, reason=reason)
+            reason = None
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
@@ -3380,6 +3391,65 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def _empty_target_state(self, worker_ready):
+        """Compare a real empty schedule against a later state without reserving pages."""
+        s = self.s
+        if not self.leases or any(not request.num_output_tokens for request in s.running):
+            return None
+        head = None
+        if s.waiting:
+            request = s.waiting.peek_request()
+            if (request.status != RequestStatus.WAITING or request.has_encoder_inputs
+                    or request.lora_request is not None or request.num_computed_tokens
+                    or request.num_output_tokens):
+                return None
+            head = request.request_id, request.num_prompt_tokens, request.max_tokens
+        now = time.monotonic()
+        ready = {
+            rid: (len(row["tokens"]), self.target_rebuild_inputs(rid, row),
+                  row.get("kv_valid_upto"), now - row["ready_at"] >= self._online_ready_wait)
+            for rid, row in self.ready.items()
+        }
+        for rid, count in worker_ready.items():
+            trim = self._window_ready_trims.get(rid, {})
+            age = now - self._online_ready_since.get(rid, now)
+            ready[rid] = (count, self.target_rebuild_inputs(rid, trim),
+                          trim.get("kv_valid_upto"), age >= self._online_ready_wait)
+        claims = tuple(sorted(self._safe_kv_claims(), key=lambda claim: claim.request_id))
+        positions = tuple(sorted((r.request_id, r.num_tokens, r.num_computed_tokens)
+                                 for r in s.running))
+        return (
+            self.target_epoch, head, self._live_progress_id(claims), self._target_release_at,
+            s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.draft_pool.get_num_free_blocks(),
+            claims, positions, tuple(sorted(ready.items())),
+            frozenset(self.leases.keys() - worker_ready.keys()), frozenset(self.draft_wait),
+            frozenset(self._target_page_wait),
+        )
+
+    def _remember_empty_target(self, output):
+        self._last_empty_target_state = None
+        reason = getattr(self, "_online_end_reason", None)
+        if not output.total_num_scheduled_tokens and reason in ("ready_wait", "ready_batch", "prefill_wait"):
+            self._last_empty_target_state = self._empty_target_state({})
+            if self._last_empty_target_state is not None:
+                emit("p2_empty_target_witness", window=self.window, reason=reason)
+
+    def _can_continue_after_empty_target(self, status, admitted):
+        previous = getattr(self, "_last_empty_target_state", None)
+        if previous is None or admitted or status.get("prefill_pending"):
+            return False
+        progress = status["progress"]
+        backed = any(
+            rid in self.leases and progress[rid] > 0
+            and self.s.requests[rid].num_tokens - 1 + progress[rid] <
+            len(self.leases[rid]) * self.block_size
+            for rid in status["active_req_ids"])
+        if not backed:
+            return False
+        worker_ready = {rid: progress[rid] for rid in status["ready_req_ids"]}
+        return previous == self._empty_target_state(worker_ready)
 
     def _draft_successor_rows(self):
         return len((self.carry.keys() | self.draft_wait.keys()) - self.ready.keys())
