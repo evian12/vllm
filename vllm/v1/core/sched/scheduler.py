@@ -493,15 +493,21 @@ class Scheduler(SchedulerInterface):
             running_lookahead = self.num_lookahead_tokens
             if (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
-                if (getattr(p2, "_combined_prefill_reclaim", False) is True
-                        and request.request_id in p2.ready
-                        and (p2.target_allocation_fits_kv(request, num_new_tokens, lookahead=0)
-                             or p2.reclaim_unwritten_after_verify(
-                                 request, num_new_tokens, num_scheduled_tokens))):
-                    running_lookahead = 0
-                else:
+                combined = getattr(p2, "_combined_prefill_reclaim", False) is True
+                deferred = getattr(p2, "_target_verify_deferred_cache", False) is True
+                if not (combined or deferred) or request.request_id not in p2.ready:
                     req_index += 1
                     continue
+                if not (
+                    p2.target_allocation_fits_kv(request, num_new_tokens, lookahead=0)
+                    or (combined and p2.reclaim_unwritten_after_verify(
+                        request, num_new_tokens, num_scheduled_tokens))
+                    or (deferred and p2.admit_temporary_verify_page(
+                        request, num_new_tokens, scheduled_spec_decode_tokens))
+                ):
+                    req_index += 1
+                    continue
+                running_lookahead = 0
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -515,6 +521,9 @@ class Scheduler(SchedulerInterface):
                     if new_blocks is not None:
                         # The request can be scheduled.
                         break
+                    if (getattr(p2, "_target_verify_deferred_cache", False) is True
+                            and request.request_id in p2._verify_temporary):
+                        raise RuntimeError("Temporary Target Verify lost its prechecked page")
 
                     # Draft leases, Ready candidates, and in-flight
                     # verifications are ownership-protected and cannot be
@@ -1636,6 +1645,10 @@ class Scheduler(SchedulerInterface):
                         num_cached_tokens=request.num_cached_tokens,
                     )
                 )
+
+        p2 = getattr(self, "_cdb_p2", None)
+        if getattr(p2, "_target_verify_deferred_cache", False) is True:
+            p2.settle_temporary_verify_page()
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:

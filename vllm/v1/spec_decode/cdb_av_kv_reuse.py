@@ -1001,7 +1001,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         selected = select_progress_ready(
             running_ids, ready_ids, occupied, capacity,
-            costs={rid: len(record['tokens']) + 1 + record.get('target_rebuild', 0)
+            costs={rid: len(record['tokens']) + 1 + self.target_rebuild_inputs(rid, record)
                    for rid, record in self.ready.items()},
             token_budget=token_budget, progress=progress)
         if getattr(self, '_ready_progress_handoff_enabled', False):
@@ -1448,6 +1448,85 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return True
         return False
 
+    def target_rebuild_inputs(self, rid, record):
+        return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
+
+    def has_confirmed_draft_context(self, req):
+        if super().has_confirmed_draft_context(req):
+            return True
+        debt = getattr(self, "_verify_cache_debt", {}).get(req.request_id)
+        return bool(debt and req.num_computed_tokens == req.num_tokens - 1 - debt)
+
+    def admit_temporary_verify_page(self, request, count, scheduled_verify):
+        """Use a physically free Target page without promising durable growth."""
+        rid = request.request_id
+        if (not self._target_verify_deferred_cache or self._verify_temporary
+                or not scheduled_verify or rid not in self.ready
+                or request.num_output_placeholders or rid in self._verify_cache_debt):
+            return False
+        manager, block = self.s.kv_cache_manager, self.block_size
+        claims = self._safe_kv_claims()
+        current = next(c for c in claims if c.request_id == rid)
+        free = manager.block_pool.get_num_free_blocks()
+        pin = self._live_progress_id(claims)
+        needed = (request.num_computed_tokens + count + block - 1) // block
+        max_rebuild = request.num_computed_tokens + count - current.target * block
+        if (rid == pin or free < 1 or needed != current.target + 1
+                or current.target == 0 or request.num_computed_tokens > current.target * block
+                or needed > current.max_target
+                or max_rebuild + self.max_k + 1 > self.s.max_num_scheduled_tokens):
+            return False
+        # The existing proof must hold if this one temporary page is returned.
+        # Counting the new page here would turn it into a durable reservation.
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
+                             margin=2 * self.s.max_num_running_reqs, progress=pin) is None:
+            return False
+        self._verify_temporary[rid] = current.target
+        return True
+
+    def settle_temporary_verify_page(self):
+        """Settle after rejection and all normal Target finish releases."""
+        if not self._verify_temporary:
+            return
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        rid, prior_pages = next(iter(self._verify_temporary.items()))
+        s = self.s
+        request = s.requests.get(rid)
+        stopped = request is None or request.is_finished()
+        valid = 0 if stopped else request.num_computed_tokens
+        manager = s.kv_cache_manager
+        returned, debt = int(stopped), 0
+        if not stopped:
+            owned, = manager.coordinator.get_blocks(rid)
+            if len(owned) != prior_pages + 1:
+                raise RuntimeError("Temporary Target Verify page allocation changed")
+            if request.num_tokens - 1 != valid:
+                raise RuntimeError("Temporary Target Verify did not commit uniquely")
+            retain = prior_pages * self.block_size
+            # Rejection can make the new page entirely unused. In that case
+            # release it before testing the durable balance and record no debt.
+            claims = self._safe_kv_claims()
+            if (valid <= retain or progress_sequence(
+                    manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks(),
+                    claims, margin=2 * s.max_num_running_reqs,
+                    progress=self._live_progress_id(claims)) is None):
+                if not self._release_target_suffix(rid, prior_pages, owned):
+                    raise RuntimeError("Temporary Target Verify release lacked Worker ACK")
+                returned = 1
+                debt = max(0, valid - retain)
+                if debt:
+                    self._verify_cache_debt[rid] = debt
+                    request.num_computed_tokens = retain
+        del self._verify_temporary[rid]
+        logger.info("[CDB_TARGET_VERIFY_DEFERRED_CACHE] %s", json.dumps(dict(
+            id=rid, temporary_pages=1, finished=stopped, valid=valid,
+            rejected=self._target_committed_slots.get(rid), returned_pages=returned,
+            deferred_inputs=debt, free_after=manager.block_pool.get_num_free_blocks(),
+            at_ns=time.monotonic_ns())))
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1707,6 +1786,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
+        self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
+        self._verify_temporary = {}
+        self._verify_cache_debt = {}
+        if self._target_verify_deferred_cache and (
+                not self.progress_kv_enabled or not self.online_phase_enabled
+                or not self._uses_mixed_prefill):
+            raise ValueError("Deferred Verify cache requires synchronous online Split KV and mixed Draft")
         if self._combined_prefill_reclaim and not self._draft_on_demand:
             raise ValueError("Combined Prefill reclaim requires on-demand Draft pages")
         if self._draft_on_demand and not self._packed_ready_recovery:
@@ -1939,6 +2025,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             for rid in tuple(committed):
                 if rid not in self.s.requests:
                     del committed[rid]
+        debt = getattr(self, "_verify_cache_debt", {})
+        for rid in tuple(debt):
+            if rid not in self.s.requests:
+                del debt[rid]
         if getattr(self, "_draft_deadline", None) is not None:
             states = self._draft_deadline.last_commit
             for rid in tuple(states):
@@ -1950,9 +2040,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().before_target(output)
         for rid in output.scheduled_spec_decode_tokens:
             record = self.inflight[rid]
-            if record.get("target_rebuild"):
+            rebuild = self.target_rebuild_inputs(rid, record)
+            if rebuild:
                 logger.info("[CDB_TARGET_FOLDED_REBUILD] %s", json.dumps(dict(
-                    id=rid, rebuild=record["target_rebuild"], candidates=len(record["tokens"]),
+                    id=rid, rebuild=rebuild,
+                    deferred_inputs=getattr(self, "_verify_cache_debt", {}).get(rid, 0),
+                    candidates=len(record["tokens"]),
                     query=output.num_scheduled_tokens[rid], at_ns=time.monotonic_ns())))
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             self._draft_deadline.begin_target(time.monotonic())
@@ -1982,8 +2075,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
             return
         if record is None:return
-        if getattr(self, "_combined_prefill_reclaim", False) and generated:
+        if (getattr(self, "_combined_prefill_reclaim", False)
+                or getattr(self, "_target_verify_deferred_cache", False)) and generated:
             self._target_committed_slots[req.request_id] = max(0, len(drafts) - len(generated) + 1)
+            getattr(self, "_verify_cache_debt", {}).pop(req.request_id, None)
         if req.request_id not in self.cached_leases:raise RuntimeError('Verified request lost its cache lease')
         a=len(generated)-1
         self.commits[req.request_id]=dict(
@@ -2032,7 +2127,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             rid=req.request_id
             if (rid in self.leases or rid in self.ready or rid in self.inflight or req.status!=RequestStatus.RUNNING
                     or req.is_finished() or not req.num_output_tokens or req.spec_token_ids
-                    or req.num_computed_tokens!=req.num_tokens-1):continue
+                    or not self.has_confirmed_draft_context(req)):continue
             if self.progress_kv_enabled:
                 from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
                 active = getattr(self, '_draft_admission_active_ids', self.carry)

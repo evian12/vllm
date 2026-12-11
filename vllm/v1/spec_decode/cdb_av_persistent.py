@@ -563,13 +563,16 @@ class PersistentDraftQueue:
             return None
         return req.num_tokens - 1 - computed
 
+    def has_confirmed_draft_context(self, req):
+        return req.num_computed_tokens == req.num_tokens - 1
+
     def draft_wait_reason(self, req):
         """Explicit native-only reasons; lack of a Draft slot is not a fallback."""
         if req.status != RequestStatus.RUNNING or req.is_finished():
             return 'not_running'
         if not req.num_output_tokens:
             return 'target_prefill'
-        if req.spec_token_ids or req.num_computed_tokens != req.num_tokens - 1:
+        if req.spec_token_ids or not self.has_confirmed_draft_context(req):
             return 'context_not_confirmed'
         reason = self.unsupported_reason(req)
         if reason is not None:
@@ -665,7 +668,7 @@ class PersistentDraftQueue:
                  req.status == RequestStatus.RUNNING
                  and not req.is_finished() and bool(req.num_output_tokens)
                  and not req.spec_token_ids
-                 and req.num_computed_tokens == req.num_tokens - 1)
+                 and self.has_confirmed_draft_context(req))
                 for req in self.s.running]
         return can_bypass_ar_target(
             window_open=getattr(self, '_p3_window_open', False),
