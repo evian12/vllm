@@ -576,10 +576,13 @@ class ReuseDraftSession(PersistentDraftSession):
 
             start, reason, old_valid = 0, None, 0
             if old is not None:
-                old_valid = len(old['kv_inputs'])
+                old_valid = old.get('kv_valid_upto', len(old['kv_inputs']))
                 start, reason = reuse_span(
                     old['kv_inputs'], prefix, old['prefix'],
                     old['tokens'], plan.get('commit'))
+                start = min(start, old_valid)
+                if (plan.get('commit') or {}).get('kv_valid_upto') != old.get('kv_valid_upto'):
+                    raise RuntimeError('CPU/Worker READY KV trim certificate mismatch')
                 if old_valid > len(blocks) * self.block_size:
                     raise RuntimeError('Cached KV lineage exceeds current lease capacity')
             elif plan.get('reuse'):
@@ -791,6 +794,32 @@ class ReuseDraftSession(PersistentDraftSession):
         # Transfer cache ownership only after successful parent boundary.
         self.cached.update(done)
         return result
+
+    def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep):
+        """Detach an acknowledged READY cache suffix without changing candidates."""
+        member = self.cached.get(request)
+        if (member is None or request in self.members or request in self.suspended
+                or not member['ready'] or member['fingerprint'] != fingerprint
+                or member['tokens'] != candidates or type(keep) is not int
+                or not 0 <= keep < len(blocks)):
+            raise RuntimeError('Invalid Worker READY trim request')
+        if member['kv_inputs'] != member['prefix'] + candidates[:-1]:
+            raise RuntimeError('Invalid Worker READY trim lineage')
+        proof = dict(
+            request=request, fingerprint=fingerprint, kept=blocks[:keep],
+            released=blocks[keep:],
+            valid_inputs=min(len(member['kv_inputs']), keep * self.block_size))
+        # A repeated identical request can recover a lost reply.
+        previous = member.get('ready_trim')
+        if previous == proof and member['blocks'] == proof['kept']:
+            return proof
+        if previous is not None or member['blocks'] != blocks:
+            raise RuntimeError('Stale or repeated Worker READY trim')
+        torch.cuda.synchronize(self.p.device)
+        member['blocks'] = proof['kept']
+        member['kv_valid_upto'] = proof['valid_inputs']
+        member['ready_trim'] = proof
+        return proof
 
     def drop(self, ids):
         result = super().drop(ids)
@@ -1500,6 +1529,60 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.contexts.pop(rid,None);self.carry.pop(rid,None)
         emit('reuse_lease_park',window=self.window,req_id=rid,blocks=[b.block_id for b in blocks])
 
+    def trim_ready_draft_pages(self, rid, keep, required_draft_pages):
+        """Release a READY Draft suffix against an actual physical shortage.
+
+        The caller must establish a benefit for the proposed next action.
+        Check the current proof and ownership again before sending the RPC.
+        """
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        if (not self.progress_kv_enabled or not self._uses_mixed_prefill
+                or self.audit_leases or rid in self.leases or rid in self.inflight):
+            return None
+        ready = self.ready.get(rid)
+        blocks = self.cached_leases.get(rid)
+        if (ready is None or not blocks or 'kv_valid_upto' in ready
+                or type(keep) is not int or not 0 <= keep < len(blocks)):
+            return None
+        claims = self._safe_kv_claims()
+        pin = self._live_progress_id(claims)
+        if rid == pin or not any(c.request_id == rid and c.draft == len(blocks) for c in claims):
+            return None
+        target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        released = len(blocks) - keep
+        if not draft_free < required_draft_pages <= draft_free + released:
+            return None
+        revised = [replace(c, draft=keep) if c.request_id == rid else c for c in claims]
+        if progress_sequence(
+                target_free, draft_free + released, revised,
+                margin=2 * self.s.max_num_running_reqs, progress=pin) is None:
+            return None
+        self.draft_pool.validate_owned(blocks)
+        ids = [page.block_id for page in blocks]
+        expected = dict(
+            request=rid, fingerprint=ready['fingerprint'], kept=ids[:keep],
+            released=ids[keep:],
+            valid_inputs=min(keep * self.block_size,
+                             ready['context_tokens'] + len(ready['tokens']) - 1))
+        start_ns = time.monotonic_ns()
+        ack = self.rpc('trim_ready_pages', dict(
+            request=rid, fingerprint=ready['fingerprint'], candidates=ready['tokens'],
+            blocks=ids, keep=keep))
+        ack_ns = time.monotonic_ns()
+        if ack != expected:
+            raise RuntimeError('Worker READY trim acknowledgement mismatch')
+        self.draft_pool.free_blocks(blocks[keep:])
+        self.cached_leases[rid] = blocks[:keep]
+        ready['kv_valid_upto'] = ack['valid_inputs']
+        emit('p2_ready_draft_trim', req_id=rid, keep=keep, released=ack['released'],
+             kv_valid_upto=ack['valid_inputs'], ack_ns=ack_ns,
+             ack_wall_ns=ack_ns - start_ns)
+        return ack
+
     def discard_cached(self,ids,reason):
         if not ids:return
         observe = getattr(self, "_staged_prefill_shadow", False)
@@ -1581,6 +1664,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             accepted=a,
             k=len(drafts),
         )
+        if 'kv_valid_upto' in record:
+            self.commits[req.request_id]['kv_valid_upto'] = record['kv_valid_upto']
 
     def _rollback_allocations(self, allocations):
         """Free temporary allocations, retaining ownership records on failure."""
@@ -1636,7 +1721,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             cap, k_source = self.resolve_k_cap(req, ctx)
             if cap == 0:
                 continue  # Cached leases follow existing finish/preempt cleanup.
-            cached=self.cached_leases.get(rid,[])
+            cached_owner = self.cached_leases.get(rid)
+            cached = cached_owner if cached_owner is not None else []
             from vllm.v1.spec_decode.cdb_av_config import (
                 can_verify_ready_tokens,
             )
@@ -1644,7 +1730,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 cap, self.s.max_num_scheduled_tokens
             ):
                 self.discard_cached(
-                    [rid] if cached else [], "target_verify_token_budget"
+                    [rid] if cached_owner is not None else [], "target_verify_token_budget"
                 )
                 emit(
                     "p2_skip_target_verify_budget",
@@ -1656,12 +1742,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
                 continue
             if req.num_tokens+cap>=self.s.max_model_len:
-                self.discard_cached([rid] if cached else [],'length_limit');continue
+                self.discard_cached([rid] if cached_owner is not None else [],'length_limit');continue
 
             if ctx is None:
                 ctx=RefillQueue.context(req)
             prefix=list(req.prompt_token_ids)+list(req.output_token_ids)
-            commit=self.commits.get(rid) if cached else None
+            commit=self.commits.get(rid) if cached_owner is not None else None
             reuse_start=0
             reuse_reason="no_cached_lease"
             if commit is not None:
@@ -1675,6 +1761,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     list(commit["drafts"]),
                     commit,
                 )
+                reuse_start = min(reuse_start, commit.get('kv_valid_upto', reuse_start))
             else:
                 reuse_detail = "no_prior_commit"
             prefill_cost=len(prefix)-reuse_start
@@ -1696,7 +1783,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     continue
                 charge = token_limit
             if charge > budget:
-                self.discard_cached([rid] if cached else [], "prefill_token_limit")
+                self.discard_cached([rid] if cached_owner is not None else [], "prefill_token_limit")
                 emit(
                     "p2_skip_prefill_too_large",
                     window=self.window,
@@ -1730,7 +1817,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
             if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
-                self.discard_cached([rid] if cached else [],'capacity_fallback');continue
+                self.discard_cached([rid] if cached_owner is not None else [],'capacity_fallback');continue
 
             if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
                 continue
@@ -1765,8 +1852,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
             # Commit the staged ownership transition only after every allocation,
             # ownership check, context construction, and plan construction succeeds.
-            if cached:
-                if self.cached_leases.get(rid) is not cached:
+            if cached_owner is not None:
+                if self.cached_leases.get(rid) is not cached_owner:
                     self._rollback_allocations([audit_blocks,new_blocks])
                     raise RuntimeError('P2 cached lease changed during plan staging')
                 self.cached_leases.pop(rid)

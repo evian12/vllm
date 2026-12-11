@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise READY Draft page ownership and real post-Verify Prepare."""
+
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_persistent import worker_rpc
+
+
+def ready_pair(monkeypatch):
+    prefix = list(range(25))
+    tokens = list(range(30, 38))
+    fingerprint = token_fingerprint(prefix)
+    pool = DraftDomainBlockPool(24, False, 16)
+    pages = pool.get_new_blocks(2)
+    initial_free = pool.get_num_free_blocks()
+
+    worker = ReuseDraftSession.__new__(ReuseDraftSession)
+    worker.p = SimpleNamespace(device="test")
+    worker.capacity = 4
+    worker.block_size = 16
+    worker.max_k = 8
+    worker.window = 1
+    worker.horizon = None
+    worker.members = {}
+    worker.suspended = {}
+    worker.active = []
+    worker.pending_prefill = []
+    worker.counters = Counter()
+    worker.cached = {"r": {"ready": True, "fingerprint": fingerprint, "prefix": prefix,
+                           "tokens": tokens, "kv_inputs": prefix + tokens[:-1],
+                           "blocks": [p.block_id for p in pages]}}
+    runner = SimpleNamespace(_cdb_persistent_session=worker, requests={})
+    sync = []
+
+    def synchronize(device):
+        sync.append(device)
+        assert pool.get_num_free_blocks() == initial_free
+        assert all(page.ref_cnt == 1 for page in pages)
+
+    monkeypatch.setattr("torch.cuda.synchronize", synchronize)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._uses_mixed_prefill = True
+    queue._kv_reservation_policy = "domain_refill"
+    queue._kv_progress_request_id = "pin"
+    queue._model_domain_pool = pool
+    queue.s = SimpleNamespace(max_num_running_reqs=4, kv_cache_manager=SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: 23)))
+    queue.block_size = 16
+    queue.target_epoch = 1
+    queue.audit_leases, queue.leases, queue.inflight, queue.commits = {}, {}, {}, {}
+    queue.cached_leases = {"r": pages}
+    queue.ready = {"r": {"fingerprint": fingerprint, "tokens": tokens,
+                         "context_tokens": len(prefix), "window": 1}}
+    queue._safe_kv_claims = lambda: [
+        KVClaim("pin", 2, 0, 4, 4), KVClaim("r", 2, len(queue.cached_leases["r"]), 8, 7)
+    ]
+
+    def rpc(operation, payload):
+        return worker_rpc(runner, "p2_" + operation, payload)
+
+    queue.rpc = rpc
+    return queue, worker, runner, pages, prefix, tokens, sync
+
+
+@pytest.mark.parametrize("keep", [0, 1])
+def test_ready_trim_preserves_candidates_and_reuses_only_retained_kv(monkeypatch, keep):
+    queue, worker, runner, pages, prefix, tokens, sync = ready_pair(monkeypatch)
+    free = queue.draft_pool.get_num_free_blocks()
+    ack = queue.trim_ready_draft_pages("r", keep, free + 1)
+    assert ack["released"] == [page.block_id for page in pages[keep:]]
+    assert sync == ["test"] and queue.draft_pool.get_num_free_blocks() == free + 2 - keep
+    assert queue.ready["r"]["tokens"] == worker.cached["r"]["tokens"] == tokens
+    assert queue.cached_leases["r"] == pages[:keep]
+    assert worker.cached["r"]["blocks"] == [page.block_id for page in pages[:keep]]
+
+    # Verify still uses the original READY payload. The actual commit creates
+    # a certificate for only the confirmed next prefix.
+    queue.inflight["r"] = {**queue.ready.pop("r"), "old_prefix": prefix}
+    generated = [*tokens[:4], 90]
+    req = SimpleNamespace(request_id="r", is_finished=lambda: False,
+                          sampling_params=SimpleNamespace(extra_args={}))
+    queue.committed(req, tokens, generated)
+    cert = queue.commits["r"]
+    assert cert["kv_valid_upto"] == 16 * keep
+
+    runner.requests["r"] = SimpleNamespace(prompt_token_ids=prefix[:-1],
+                                          output_token_ids=[prefix[-1], *generated])
+    new_prefix = prefix + generated
+    leases = pages[:keep] + queue.draft_pool.get_new_blocks(3 - keep)
+    plan = {"req_id": "r", "blocks": [b.block_id for b in leases],
+            "prefix": new_prefix, "fingerprint": token_fingerprint(new_prefix),
+            "cap": 8, "commit": cert, "reuse": bool(keep)}
+    assert worker_rpc(runner, "p2_prepare", {"plans": [plan]}) == {"prepared": ["r"]}
+    assert worker.pending_prefill == [
+        (new_prefix, 16 * keep, 30, plan["blocks"], "r",
+         "reuse_incremental" if keep else "reuse_full")
+    ]
+    assert worker.members["r"]["kv_inputs"] == new_prefix[:16 * keep]
+    assert worker.members["r"]["stale_kv_end"] == 16 * keep
+
+
+def test_ready_trim_keeps_cpu_ownership_until_matching_ack(monkeypatch):
+    queue, worker, _, pages, _, _, sync = ready_pair(monkeypatch)
+    free = queue.draft_pool.get_num_free_blocks()
+    genuine_rpc = queue.rpc
+
+    def partial_ack(operation, payload):
+        ack = genuine_rpc(operation, payload)
+        return {**ack, "released": []}
+
+    queue.rpc = partial_ack
+    with pytest.raises(RuntimeError, match="acknowledgement mismatch"):
+        queue.trim_ready_draft_pages("r", 1, free + 1)
+    assert sync == ["test"]
+    assert queue.cached_leases["r"] == pages
+    assert queue.draft_pool.get_num_free_blocks() == free
+    assert "kv_valid_upto" not in queue.ready["r"]
+    assert worker.cached["r"]["blocks"] == [pages[0].block_id]
+
+    queue.rpc = genuine_rpc
+    assert queue.trim_ready_draft_pages("r", 1, free + 1)["released"] == [pages[1].block_id]
+    assert sync == ["test"]
+    assert queue.draft_pool.get_num_free_blocks() == free + 1
+
+
+def test_ready_trim_skips_absent_shortage_or_protected_owner(monkeypatch):
+    queue, worker, _, pages, _, _, sync = ready_pair(monkeypatch)
+    free = queue.draft_pool.get_num_free_blocks()
+    assert queue.trim_ready_draft_pages("r", 1, free) is None
+    queue._kv_progress_request_id = "r"
+    assert queue.trim_ready_draft_pages("r", 1, free + 1) is None
+    assert sync == []
+    assert queue.cached_leases["r"] == pages
+    assert worker.cached["r"]["blocks"] == [page.block_id for page in pages]

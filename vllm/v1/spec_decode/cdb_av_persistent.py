@@ -376,6 +376,8 @@ def worker_rpc(runner, operation, payload):
         return session.boundary()
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
+    if operation == 'p2_trim_ready_pages':
+        return session.trim_ready_pages(**payload)
     if operation == 'p2_drop':
         return session.drop(payload['ids'])
     if operation == 'p2_reset':
