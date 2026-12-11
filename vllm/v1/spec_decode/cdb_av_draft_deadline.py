@@ -15,7 +15,9 @@ class DraftDeadline:
     target_s: float | None = None
     target_cycle_s: float | None = None
     _target_started: float | None = None
+    _target_rows: int | None = None
     _last_verified: float | None = None
+    target_seconds_by_rows: dict[int, float] = field(default_factory=dict)
     objective: str = "deadline"
     service: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
@@ -46,8 +48,9 @@ class DraftDeadline:
     def observe_step(self, elapsed):
         self.draft_step_s = self._mean(self.draft_step_s, elapsed)
 
-    def begin_target(self, at):
+    def begin_target(self, at, rows=None):
         self._target_started = at
+        self._target_rows = rows
 
     def forget(self, rid):
         self.last_commit.pop(rid, None)
@@ -59,8 +62,14 @@ class DraftDeadline:
             self.service[rid] = (calls + 1, steps + proposed, tokens + generated)
         self.last_commit[rid] = (at, proposed)
         if proposed and self._target_started is not None:
-            self.target_s = self._mean(self.target_s, at - self._target_started)
+            elapsed = at - self._target_started
+            self.target_s = self._mean(self.target_s, elapsed)
+            if self._target_rows is not None and elapsed > 0:
+                rows = self._target_rows
+                self.target_seconds_by_rows[rows] = self._mean(
+                    self.target_seconds_by_rows.get(rows), elapsed)
             self._target_started = None
+            self._target_rows = None
             if self._last_verified is not None:
                 self.target_cycle_s = self._mean(self.target_cycle_s, at - self._last_verified)
             self._last_verified = at
@@ -97,3 +106,64 @@ class DraftDeadline:
             return second_rate > first_rate
         return (new_misses <= old_misses and second_rate >= first_rate
                 and (new_misses < old_misses or second_rate > first_rate))
+
+
+@dataclass(frozen=True)
+class DraftDelivery:
+    request_id: str
+    ready_after_s: float
+    expected_tokens: float
+
+
+@dataclass(frozen=True)
+class PhaseChoice:
+    draft_wait_s: float
+    verify_requests: tuple[str, ...]
+    tokens_per_s: float
+
+
+def projected_tokens(history, proposed, remaining):
+    """Estimate committed output using this stream's observed accept count."""
+    if history is None or proposed < 0 or remaining < 1:
+        return None
+    calls, candidates, tokens = history
+    if calls < 1 or candidates < 1 or tokens < calls:
+        return None
+    accepted_per_candidate = min(1.0, (tokens - calls) / candidates)
+    return min(remaining, 1.0 + accepted_per_candidate * proposed)
+
+
+def prefer_draft(
+    *, immediate_tokens, target_seconds, waiting_budget_seconds, spare_rows, deliveries,
+    current_rows=0, target_seconds_by_rows=None,
+):
+    """Require a throughput gain before spending available Ready wait on Draft.
+
+    Output estimates are per request from accepted work. Concurrent Draft rows
+    become available at different times, so use the elapsed completion time of
+    the latest included row. The actual scheduler still validates each row.
+    """
+    if (not math.isfinite(target_seconds) or target_seconds <= 0 or spare_rows <= 0
+            or not math.isfinite(immediate_tokens) or immediate_tokens < 0
+            or not math.isfinite(waiting_budget_seconds) or waiting_budget_seconds <= 0):
+        return None
+    baseline = immediate_tokens / target_seconds
+    eligible = [row for row in deliveries
+                if 0 < row.ready_after_s <= waiting_budget_seconds
+                and math.isfinite(row.expected_tokens) and row.expected_tokens > 0]
+    if len({row.request_id for row in eligible}) != len(eligible):
+        raise ValueError("Draft delivery requests must be unique")
+    best = None
+    for wait in sorted({row.ready_after_s for row in eligible}):
+        ready = sorted((row for row in eligible if row.ready_after_s <= wait),
+                       key=lambda row: (-row.expected_tokens, row.request_id))[:spare_rows]
+        verify_seconds = target_seconds
+        if target_seconds_by_rows is not None:
+            verify_seconds = target_seconds_by_rows.get(current_rows + len(ready))
+            if verify_seconds is None or not math.isfinite(verify_seconds) or verify_seconds <= 0:
+                continue
+        throughput = (immediate_tokens + sum(row.expected_tokens for row in ready)) / (
+            verify_seconds + wait)
+        if throughput > (baseline if best is None else best.tokens_per_s):
+            best = PhaseChoice(wait, tuple(row.request_id for row in ready), throughput)
+    return best

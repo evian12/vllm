@@ -2053,10 +2053,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
+        self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         if self._post_forward_reclaim and not self._coordinate_verify_recovery:
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         if self._joint_reclaim_batch and not self._post_forward_reclaim:
             raise ValueError("Joint reclaim batches require post-forward reclaim")
+        if self._joint_phase_delivery_shadow and (not self._joint_reclaim_batch
+                or self._draft_deadline is None or self._draft_deadline.objective == "deadline"):
+            raise ValueError("Phase delivery shadow requires joint reclaim and measured delivery")
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}
@@ -2333,7 +2337,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     candidates=len(record["tokens"]),
                     query=output.num_scheduled_tokens[rid], at_ns=time.monotonic_ns())))
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
-            self._draft_deadline.begin_target(time.monotonic())
+            rows = (len(output.scheduled_spec_decode_tokens)
+                    if getattr(self, "_joint_phase_delivery_shadow", False)
+                    and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
+                    else None)
+            self._draft_deadline.begin_target(time.monotonic(), rows)
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -2737,7 +2745,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             urgent = any(time.monotonic() - self.ready[rid]["ready_at"] >= self._online_ready_wait
                          or s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
                          for rid in planned)
-            return urgent or len(planned) + self._draft_successor_rows() < capacity
+            continue_target = urgent or len(planned) + self._draft_successor_rows() < capacity
+            if not urgent and getattr(self, "_joint_phase_delivery_shadow", False):
+                self._observe_phase_delivery(planned, continue_target)
+            return continue_target
         debt_rows = debt_ready & set(planned)
         if not debt_rows or len(planned) < 2:
             return normal
@@ -2754,6 +2765,67 @@ class ReuseDraftQueue(PersistentDraftQueue):
             waiting_prefill=len(s.waiting), terminal=terminal, compatible_prefill=prefill,
             at_ns=time.monotonic_ns())))
         return True
+
+    def _observe_phase_delivery(self, planned, continue_target):
+        """Price one more already-backed Draft interval on the settled snapshot."""
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import (
+            DraftDelivery, prefer_draft, projected_tokens,
+        )
+
+        history = self._draft_deadline
+        step_s = history.draft_step_s
+        target_s = history.target_seconds_by_rows.get(len(planned))
+        if not self.carry or step_s is None or target_s is None:
+            return
+        now = time.monotonic()
+        s = self.s
+        output = []
+        slack = self._online_ready_wait
+        for rid in planned:
+            request = s.requests[rid]
+            record = self.ready[rid]
+            value = projected_tokens(history.service.get(rid), len(record["tokens"]),
+                                     request.max_tokens - request.num_output_tokens)
+            if value is None:
+                return
+            slack = min(slack, record["ready_at"] + self._online_ready_wait - now)
+            output.append(value)
+        if slack <= step_s:
+            return
+        deliveries = []
+        for rid, state in self.carry.items():
+            if ("prefill_cursor" in state or rid not in self.leases
+                    or state["progress"] >= state["cap"]):
+                continue
+            request = s.requests[rid]
+            previous = history.last_commit.get(rid)
+            if previous is None:
+                continue
+            k = min(previous[1], state["cap"])
+            steps = max(1, k - state["progress"])
+            k = state["progress"] + steps
+            end = request.num_tokens + k
+            if (state["next_position"] + steps > len(self.leases[rid]) * self.block_size
+                    or end > s.max_model_len - 1
+                    or end > len(s.kv_cache_manager.get_block_ids(rid)[0]) * self.block_size):
+                continue
+            value = projected_tokens(history.service.get(rid), k,
+                                     request.max_tokens - request.num_output_tokens)
+            if value is not None:
+                deliveries.append(DraftDelivery(rid, steps * step_s, value))
+        choice = prefer_draft(immediate_tokens=sum(output), target_seconds=target_s,
+                              waiting_budget_seconds=slack, deliveries=deliveries,
+                              current_rows=len(planned),
+                              spare_rows=s.max_num_running_reqs-len(planned),
+                              target_seconds_by_rows=history.target_seconds_by_rows)
+        if deliveries:
+            logger.info("[CDB_JOINT_PHASE_DELIVERY_SHADOW] %s", json.dumps(dict(
+                target=planned, continue_target=continue_target,
+                ready_slack_s=slack, target_tok_s=sum(output) / target_s,
+                draft_wait_s=choice.draft_wait_s if choice else None,
+                draft_next_verify=choice.verify_requests if choice else (),
+                projected_tok_s=choice.tokens_per_s if choice else None,
+                at_ns=time.monotonic_ns())))
 
     def rpc(self,operation,payload=None):
         staged = getattr(self, '_audit_staged', False)
