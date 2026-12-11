@@ -174,6 +174,36 @@ class TargetBatchCost:
         return profile[1] if profile is not None and profile[0] >= 4 else None
 
 
+@dataclass(frozen=True)
+class TargetOrderPrice:
+    mixed_seconds: float
+    verify_first_seconds: float
+    mixed_ttft: float
+    verify_first_ttft: float
+    protects_ttft: bool
+
+    @property
+    def prefer_verify_first(self):
+        return not self.protects_ttft and self.verify_first_seconds < self.mixed_seconds
+
+
+def price_target_orders(costs, *, second_rows, second_inputs, extra_verify_inputs,
+                        prefill_inputs, immediate_mixed, immediate_verify,
+                        draft_seconds, waiting_seconds, ttft_limits):
+    """Compare the time to serve the same Prefill and Verify work in either order."""
+    later_verify = costs.estimate(second_rows + 1, second_inputs + extra_verify_inputs, 0)
+    later_prefill = costs.estimate(second_rows, second_inputs, prefill_inputs)
+    if later_verify is None or later_prefill is None:
+        return None
+    mixed_seconds = immediate_mixed + draft_seconds + later_verify
+    verify_first_seconds = draft_seconds + immediate_verify + later_prefill
+    mixed_ttft = waiting_seconds + immediate_mixed
+    verify_first_ttft = waiting_seconds + verify_first_seconds
+    protects = any(mixed_ttft <= cutoff < verify_first_ttft for cutoff in ttft_limits)
+    return TargetOrderPrice(mixed_seconds, verify_first_seconds, mixed_ttft,
+                            verify_first_ttft, protects)
+
+
 @dataclass
 class TargetBatchObservation:
     """Only settle after the scheduler has officially applied every output row."""

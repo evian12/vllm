@@ -361,3 +361,79 @@ def test_mixed_target_can_wait_only_for_a_backed_full_carry_batch(
     assert q._prefer_priced_target.call_count == int(expected)
     if expected:
         assert q._mixed_price_episode == (8, 2, {"d"})
+
+
+@pytest.mark.parametrize("prefill_ms,wait_ms,has_followup,selected,protected", [
+    (50, 200, True, False, False),
+    (20, 200, True, True, False),
+    (20, 65, True, False, True),
+    (20, 200, False, None, None),
+])
+def test_target_order_counts_deferred_work_and_all_frozen_ttft_tiers(
+        prefill_ms, wait_ms, has_followup, selected, protected):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost, price_target_orders
+
+    costs = TargetBatchCost()
+    for _ in range(4):
+        costs.observe(2, 9, 0, .025)
+        if has_followup:
+            costs.observe(1, 4, 140, prefill_ms / 1000)
+    price = price_target_orders(
+        costs, second_rows=1, second_inputs=4, extra_verify_inputs=5, prefill_inputs=140,
+        immediate_mixed=.030, immediate_verify=.012, draft_seconds=.006,
+        waiting_seconds=wait_ms / 1000, ttft_limits=(.060, .100, .120))
+    if selected is None:
+        assert price is None
+        return
+    assert price.prefer_verify_first is selected
+    assert price.protects_ttft is protected
+    assert price.mixed_seconds == pytest.approx(.061)
+    assert price.verify_first_seconds == pytest.approx(.018 + prefill_ms / 1000)
+
+
+def test_two_target_order_quotes_only_physically_backed_followup(monkeypatch, caplog):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost, TargetBatchObservation
+
+    monkeypatch.setattr("time.time", lambda: 10.)
+    monkeypatch.setattr("time.monotonic_ns", lambda: 10_000_000_000)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.window, queue.block_size = 7, 16
+    queue._mixed_price_ttft = .060
+    queue._two_target_order_pricing = True
+    queue._mixed_price_deferred, queue._target_orders_pending = set(), {}
+    queue._target_batch_cost = TargetBatchCost()
+    queue.ready = {rid: {"tokens": [1, 2, 3]} for rid in ("a", "b", "c", "d", "backed", "short")}
+    requests = {rid: NS(num_computed_tokens=16, is_finished=lambda: False) for rid in queue.ready}
+    waiting = Mock()
+    waiting.peek_request.return_value = NS(request_id="head", num_prompt_tokens=140, arrival_time=9.8)
+    queue.s = NS(requests=requests, waiting=waiting, max_num_scheduled_tokens=256,
+                 max_model_len=256, max_num_running_reqs=4,
+                 scheduler_config=NS(long_prefill_token_threshold=0),
+                 kv_cache_manager=NS(get_block_ids=lambda rid: ([1, 2] if rid == "backed" else [1],)))
+    for _ in range(4):
+        for rows, verify, prefill, elapsed in ((3, 12, 140, .050), (4, 16, 0, .020),
+                                               (2, 8, 0, .025), (1, 4, 140, .020)):
+            queue._target_batch_cost.observe(rows, verify, prefill, elapsed)
+
+    common, pure = ("a", "b", "c"), ("a", "b", "c", "d")
+    assert queue._prefer_priced_target(common, pure, {}, 0.)
+    assert queue._target_order_quote["second_rows"] == ["backed"]
+    queue._record_target_order_dispatch(common, ("head",))
+    assert not queue._target_orders_pending
+    queue._mixed_price_deferred.clear()
+    assert queue._prefer_priced_target(common, pure, {}, 0.)
+    queue._record_target_order_dispatch(pure, ())
+    assert "head" in queue._target_orders_pending
+    queue._target_forward_settled_ns = 10_015_000_000
+    first = TargetBatchObservation(pure, (), 16, 0, 10., dict.fromkeys(pure, 3))
+    queue._settle_target_order_quotes(first, 12)
+    middle = TargetBatchObservation((), ("head",), 0, 140, 10.015, {"head": 0})
+    queue._settle_target_order_quotes(middle, 0)
+    assert "head" in queue._target_orders_pending
+    queue._target_forward_settled_ns = 10_050_000_000
+    later = TargetBatchObservation(("backed",), ("head",), 4, 140, 10.04,
+                                   {"head": 1, "backed": 3})
+    with caplog.at_level("INFO"):
+        queue._settle_target_order_quotes(later, 4)
+    assert not queue._target_orders_pending
+    assert '"closure_ms": 50.0' in caplog.text and '"observed_output": 16' in caplog.text
