@@ -709,7 +709,7 @@ class ReuseDraftSession(PersistentDraftSession):
                 or (self.horizon is not None and self.steps_completed >= self.horizon)
                 or self.pending_prefill
                 or not 0 < len(self.active) < self.capacity or member is None
-                or not member['ready'] or rid in self.active
+                or not member['ready'] or rid in self.active or 'ready_trim' in member
                 or not 0 < progress == member['progress'] < member['cap']
                 or member['next_position'] >= len(member['blocks']) * self.block_size):
             raise RuntimeError('CDB Draft Extension must extend a fresh stop in an existing batch')
@@ -871,10 +871,24 @@ class ReuseDraftSession(PersistentDraftSession):
         self.cached.update(done)
         return result
 
-    def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep):
+    def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep, *,
+                         window=None, step=None, candidate_count=None):
         """Detach an acknowledged READY cache suffix without changing candidates."""
-        member = self.cached.get(request)
-        if (member is None or request in self.members or request in self.suspended
+        same_window = window is not None
+        if same_window:
+            if (window != self.window or step != self.steps_completed
+                    or request in self.active or request in self.cached
+                    or request in self.suspended):
+                raise RuntimeError('Stale or active Worker READY trim')
+            member = self.members.get(request)
+            if member is None or len(member['tokens']) != candidate_count:
+                raise RuntimeError('Worker READY trim candidate count changed')
+            candidates = member['tokens']
+        else:
+            member = self.cached.get(request)
+            if request in self.members or request in self.suspended:
+                raise RuntimeError('Invalid Worker READY trim request')
+        if (member is None
                 or not member['ready'] or member['fingerprint'] != fingerprint
                 or member['tokens'] != candidates or type(keep) is not int
                 or not 0 <= keep < len(blocks)):
@@ -885,6 +899,8 @@ class ReuseDraftSession(PersistentDraftSession):
             request=request, fingerprint=fingerprint, kept=blocks[:keep],
             released=blocks[keep:],
             valid_inputs=min(len(member['kv_inputs']), keep * self.block_size))
+        if same_window:
+            proof.update(window=window, step=step, tokens=list(candidates))
         # A repeated identical request can recover a lost reply.
         previous = member.get('ready_trim')
         if previous == proof and member['blocks'] == proof['kept']:
@@ -2376,6 +2392,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
         self._packed_ready_recovery = is_enabled("CDB_AV_PACKED_READY_RECOVERY")
         self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
+        self._same_window_ready_funding = is_enabled("CDB_AV_SAME_WINDOW_READY_FUNDING")
+        self._window_ready_trims = {}
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
@@ -2439,6 +2457,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Combined Prefill reclaim requires on-demand Draft pages")
         if self._draft_on_demand and not self._packed_ready_recovery:
             raise ValueError("On-demand Draft pages require packed READY recovery")
+        if self._same_window_ready_funding and (not self._draft_on_demand
+                                               or not self._joint_reclaim_batch):
+            raise ValueError("Same-window READY funding requires on-demand Draft and joint reclaim")
         if self._packed_ready_recovery and (
                 not self._resident_draft_funding or not self.online_phase_enabled
                 or not self._uses_mixed_prefill or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -2514,7 +2535,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         missing = max(0, context + candidates + 1 - budget)
         return min(held, (missing + self.block_size - 1) // self.block_size)
 
-    def _fund_blocked_resident_draft(self, request, extra, cap):
+    def _fund_blocked_resident_draft(self, request, extra, cap, *, same_window=False):
         """Try READY-only recovery after the ordinary Draft plan was actually denied."""
         from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_funding_plan
 
@@ -2528,27 +2549,40 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.draft_pool.get_num_free_blocks())
         margin = 2 * self.s.max_num_running_reqs
         def verify_growth(req, candidates):
+            # Joint Verify allocates the actual query and any folded cache debt.
+            extra_query = (self._verify_cache_debt.get(req.request_id, 0) if same_window
+                           else self.s.num_lookahead_tokens)
             end = min(self.s.max_model_len, req.num_computed_tokens + candidates + 1
-                      + self.s.num_lookahead_tokens)
+                      + extra_query)
             return max(0, (end+self.block_size-1)//self.block_size - owners[req.request_id].target)
         offers = []
-        for did, row in self.ready.items():
+        window_ready = self._window_ready_offers() if same_window else {}
+        for did, row in (self.ready | window_ready).items():
             req = self.s.requests.get(did)
-            pages = self.cached_leases.get(did)
+            fresh = did in window_ready
+            pages = (self.leases if fresh else self.cached_leases).get(did)
             if (not pages or did not in owners or req is None or req.is_finished()
-                    or did in self.leases or did in self.inflight or did == pin
-                    or 'kv_valid_upto' in row or not row['tokens']
+                    or (not fresh and did in self.leases) or did in self.inflight
+                    or did == pin or 'kv_valid_upto' in row
                     or any(b.ref_cnt != 1 or b.is_null for b in pages)):
+                continue
+            candidates = row["candidate_count"] if fresh else len(row["tokens"])
+            if not candidates:
                 continue
             terminal = req.max_tokens - req.num_output_tokens == 1
             keep = self._packed_ready_keep_floor(
-                row['context_tokens'], len(row['tokens']), len(pages), terminal)
+                row['context_tokens'], candidates, len(pages), terminal)
             expendable = len(pages) - keep
             if expendable > 0:
-                offers.append((did, expendable, verify_growth(req, len(row['tokens']))))
+                offers.append((did, expendable, verify_growth(req, candidates)))
         plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                   progress=pin, target_growth=verify_growth(request,cap))
         marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan))
+        if same_window:
+            logger.info('[CDB_WINDOW_READY_FUNDING] %s', json.dumps(dict(
+                receiver=rid, position=request.num_tokens, window=self.window,
+                step=self._p3_steps, donors=list(window_ready), offers=offers, plan=plan,
+                free=free, physical=extra > free[1])))
         if getattr(request, '_cdb_ready_funding_offer', None) != marker:
             request._cdb_ready_funding_offer = marker
             logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
@@ -2557,17 +2591,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not plan:
             return False
         for did, keep in plan:
-            ack = self._ack_ready_suffix(did, keep, physical_requirement=None)
+            row = window_ready[did] if did in window_ready else self.ready[did]
+            ack = self._ack_ready_suffix(
+                did, keep, physical_requirement=None, window_ready=window_ready.get(did))
             if ack is None:
                 raise RuntimeError('Prechecked READY Draft funding lost ownership')
-            row = self.ready[did]
-            discarded = row['context_tokens'] + len(row['tokens']) - 1 - ack['valid_inputs']
+            tokens = ack["tokens"] if did in window_ready else row["tokens"]
+            discarded = row['context_tokens'] + len(tokens) - 1 - ack['valid_inputs']
             if discarded > 0 and getattr(self, "_packed_ready_recovery", False):
                 row['packed_ready_recovery'] = True
+            if did in window_ready:
+                self._window_ready_trims[did] = row | {"tokens": tokens}
             logger.info('[CDB_DRAFT_FUNDING_ACK] %s', json.dumps(dict(
                 donor=did, receiver=rid, keep=keep, pages=ack['released'],
                 terminal=self.s.requests[did].max_tokens-self.s.requests[did].num_output_tokens==1,
-                valid=ack['valid_inputs'], discarded_valid_inputs=discarded, position=request.num_tokens)))
+                valid=ack['valid_inputs'], discarded_valid_inputs=discarded,
+                position=request.num_tokens, same_window=did in window_ready)))
         if not self.draft_allocation_fits_kv(request, extra):
             raise RuntimeError('Post-ACK Draft funding proof changed')
         return True
@@ -2580,16 +2619,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """
         return self._ack_ready_suffix(rid, keep, physical_requirement=required_draft_pages)
 
-    def _ack_ready_suffix(self, rid, keep, *, physical_requirement):
+    def _ack_ready_suffix(self, rid, keep, *, physical_requirement, window_ready=None):
         """Detach an exclusive suffix after a physical or joint action check."""
         from dataclasses import replace
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
+        fresh = window_ready is not None
         if (not self.progress_kv_enabled or not self._uses_mixed_prefill
-                or self.audit_leases or rid in self.leases or rid in self.inflight):
+                or self.audit_leases or (not fresh and rid in self.leases)
+                or rid in self.inflight):
             return None
-        ready = self.ready.get(rid)
-        blocks = self.cached_leases.get(rid)
+        ready = window_ready if fresh else self.ready.get(rid)
+        holdings = self.leases if fresh else self.cached_leases
+        blocks = holdings.get(rid)
         if (ready is None or not blocks or 'kv_valid_upto' in ready
                 or type(keep) is not int or not 0 <= keep < len(blocks)):
             return None
@@ -2609,24 +2651,34 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         self.draft_pool.validate_owned(blocks)
         ids = [page.block_id for page in blocks]
+        count = ready['candidate_count'] if fresh else len(ready['tokens'])
         expected = dict(
             request=rid, fingerprint=ready['fingerprint'], kept=ids[:keep],
             released=ids[keep:],
             valid_inputs=min(keep * self.block_size,
-                             ready['context_tokens'] + len(ready['tokens']) - 1))
+                             ready['context_tokens'] + count - 1))
+        payload = dict(request=rid, fingerprint=ready['fingerprint'], blocks=ids,
+                       keep=keep, candidates=None if fresh else ready['tokens'])
+        if fresh:
+            payload.update(window=self.window, step=self._p3_steps, candidate_count=count)
+            expected.update(window=self.window, step=self._p3_steps)
         start_ns = time.monotonic_ns()
-        ack = self.rpc('trim_ready_pages', dict(
-            request=rid, fingerprint=ready['fingerprint'], candidates=ready['tokens'],
-            blocks=ids, keep=keep))
+        ack = self.rpc('trim_ready_pages', payload)
         ack_ns = time.monotonic_ns()
+        if fresh:
+            tokens = ack.get('tokens')
+            if not isinstance(tokens, list) or len(tokens) != count or any(
+                    type(token) is not int or token < 0 for token in tokens):
+                raise RuntimeError('Invalid Worker READY trim candidates')
+            expected['tokens'] = tokens
         if ack != expected:
             raise RuntimeError('Worker READY trim acknowledgement mismatch')
         self.draft_pool.free_blocks(blocks[keep:])
-        self.cached_leases[rid] = blocks[:keep]
+        holdings[rid] = blocks[:keep]
         ready['kv_valid_upto'] = ack['valid_inputs']
         emit('p2_ready_draft_trim', req_id=rid, keep=keep, released=ack['released'],
              kv_valid_upto=ack['valid_inputs'], ack_ns=ack_ns,
-             ack_wall_ns=ack_ns - start_ns)
+             ack_wall_ns=ack_ns - start_ns, same_window=fresh)
         return ack
 
     def discard_cached(self,ids,reason):
@@ -3066,11 +3118,38 @@ class ReuseDraftQueue(PersistentDraftQueue):
             planned_prefill_tokens+=prefill_cost
         return plans
 
+    def _window_ready_offers(self):
+        window, step, counts = getattr(self, "_window_ready_counts", (None, None, {}))
+        if (window, step) != (self.window, self._p3_steps):
+            return {}
+        return {
+            rid: {**self.contexts[rid]["context"], "candidate_count": count}
+            for rid, count in counts.items()
+            if rid in self.leases and rid in self.contexts and rid not in self._window_ready_trims
+        }
+
+    def _publish_window_ready_trims(self, boundary):
+        trims = self._window_ready_trims
+        records = [record for record in boundary["records"] if record["req_id"] in trims]
+        if {record["req_id"] for record in records} != trims.keys() & self.leases.keys():
+            raise RuntimeError("Worker boundary lost an owned READY trim")
+        for record in records:
+            trim = trims[record["req_id"]]
+            if any(record[key] != trim[key] for key in ("tokens", "fingerprint", "context_tokens")):
+                raise RuntimeError("Worker boundary changed acknowledged READY trim candidates")
+        for record in records:
+            trim = trims[record["req_id"]]
+            record["kv_valid_upto"] = trim["kv_valid_upto"]
+            if trim.get("packed_ready_recovery"):
+                record["packed_ready_recovery"] = True
+        trims.clear()
+
     def _prepare_next_draft_pages(self):
         previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         if previous_window != self.window:
             progress = {rid: state["progress"] for rid, state in self.carry.items()}
         candidates = []
+        backed_peer = False
         pin = getattr(self, "_kv_progress_request_id", None)
         for rid, count in progress.items():
             if count < 1 or rid not in self.leases:
@@ -3081,7 +3160,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if position != len(self.leases[rid]) * self.block_size:
                     raise RuntimeError("On-demand Draft skipped a physical page")
                 candidates.append((rid, position, count))
+            else:
+                backed_peer = True
         candidates.sort(key=lambda item: item[0] != pin)
+        same_window = (backed_peer and getattr(self, "_same_window_ready_funding", False)
+                       and bool(self._window_ready_offers()))
         plan = []
         for rid, position, count in candidates:
             current = self.leases[rid]
@@ -3092,6 +3175,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not fit:
                 verify_k = min(self.max_k, count + 1)
                 fit = self._fund_blocked_resident_draft(request, 1, verify_k)
+                if not fit and same_window:
+                    fit = self._fund_blocked_resident_draft(request, 1, verify_k, same_window=True)
             replacement = None
             if fit:
                 block, = self.draft_pool.get_new_blocks(1)
@@ -3416,6 +3501,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         deadline = getattr(self, "_draft_deadline", None)
         measure_step = operation == "step" and deadline is not None
         on_demand = operation == "step" and getattr(self, "_draft_on_demand", False)
+        same_window_funding = getattr(self, "_same_window_ready_funding", False)
         page_plan = None
         if on_demand:
             rows = self._prepare_next_draft_pages()
@@ -3426,6 +3512,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     # Early READY may remove the normal row whose existing
                     # forward made optional extension worthwhile.
                     payload.pop("draft_extension", None)
+                extension = payload.get("draft_extension")
+                if (same_window_funding and extension
+                        and extension[0] in self._window_ready_trims):
+                    payload.pop("draft_extension")
         priced = getattr(self, "_priced_prefill_draft", False)
         started = time.monotonic() if measure_step or (priced and operation == "prepare") else 0
         result=super().rpc(operation,payload)
@@ -3459,6 +3549,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     stops=stopped)))
             self._demand_draft_progress = (
                 self.window, {rid: result["progress"][rid] for rid in result["active_req_ids"]})
+            if same_window_funding:
+                if result["window"] != self.window or result["steps_completed"] != self._p3_steps + 1:
+                    raise RuntimeError("Stale Worker step for same-window READY funding")
+                ready = {rid: result["progress"][rid] for rid in result["ready_req_ids"]}
+                if any(rid not in self.leases or not 1 <= count <= self.max_k
+                       for rid, count in ready.items()):
+                    raise RuntimeError("Invalid Worker READY candidates for Draft funding")
+                self._window_ready_counts = self.window, self._p3_steps + 1, ready
+        if operation == "boundary" and same_window_funding and self._window_ready_trims:
+            self._publish_window_ready_trims(result)
 
         if (measure_step and not result.get("prefill_pending")
                 and (result.get("active_req_ids") or result.get("newly_completed_req_ids"))):
