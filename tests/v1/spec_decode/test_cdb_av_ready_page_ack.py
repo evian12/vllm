@@ -5,6 +5,7 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
@@ -69,8 +70,9 @@ def ready_pair(monkeypatch):
     return queue, worker, runner, pages, prefix, tokens, sync
 
 
-@pytest.mark.parametrize("keep", [0, 1])
-def test_ready_trim_preserves_candidates_and_reuses_only_retained_kv(monkeypatch, keep):
+@pytest.mark.parametrize("keep,budget,expected_forwards", [(0, 64, 1), (1, 64, 1), (1, 8, 2)])
+def test_ready_trim_preserves_candidates_and_reuses_only_retained_kv(
+        monkeypatch, keep, budget, expected_forwards):
     queue, worker, runner, pages, prefix, tokens, sync = ready_pair(monkeypatch)
     free = queue.draft_pool.get_num_free_blocks()
     ack = queue.trim_ready_draft_pages("r", keep, free + 1)
@@ -104,6 +106,44 @@ def test_ready_trim_preserves_candidates_and_reuses_only_retained_kv(monkeypatch
     ]
     assert worker.members["r"]["kv_inputs"] == new_prefix[:16 * keep]
     assert worker.members["r"]["stale_kv_end"] == 16 * keep
+
+    # Exercise the actual packed input and proposal transition. The stub
+    # substitutes model logits, leaving the real mixed/chunked scheduling intact.
+    monkeypatch.setenv("CDB_AV_CHUNKED_DRAFT_PREFILL", "1")
+    worker.p.device = "cpu"
+    worker.p.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(
+        max_num_batched_tokens=budget))
+    worker.initialized, worker.done, worker.steps_completed = True, False, 0
+    worker._draft_stage_pending = None
+    worker.policy, worker.threshold = "hf_confidence", 0.8
+    unrelated_page, = queue.draft_pool.get_new_blocks(1)
+    worker.active = ["peer"]
+    worker.members["peer"] = {
+        "blocks": [unrelated_page.block_id], "ready": False,
+        "next_position": 1, "next_token": 91, "kv_inputs": [0],
+        "progress": 0, "tokens": [], "cap": 8,
+    }
+    forwards = []
+
+    def forward(ids, positions, metadata, last_indices, members, phase):
+        assert len(ids) <= budget
+        offsets = metadata.query_start_loc_cpu.tolist()
+        forwards.append((phase, offsets, list(members)))
+        for i, member in enumerate(members):
+            span = slice(offsets[i], offsets[i + 1])
+            if member == "r":
+                assert ids[span].tolist() == [new_prefix[pos] for pos in positions[span].tolist()]
+        return None if last_indices is None else torch.tensor([[0.0, 10.0]] * len(members))
+
+    worker._forward = forward
+    for cycle in range(expected_forwards):
+        progress = worker_rpc(runner, "p2_step", {})
+        assert progress["progress"]["r"] == int(cycle == expected_forwards - 1)
+    assert len(forwards) == expected_forwards
+    assert forwards[-1][0] == "mixed_prefill_decode"
+    assert forwards[-1][-1] == ["peer", "r"]
+    assert worker.members["r"]["tokens"] == [1]
+    assert worker.members["r"]["kv_inputs"] == new_prefix
 
 
 def test_ready_trim_keeps_cpu_ownership_until_matching_ack(monkeypatch):
