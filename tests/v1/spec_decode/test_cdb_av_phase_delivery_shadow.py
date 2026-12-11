@@ -165,3 +165,48 @@ def test_prefill_draft_alternative_needs_owned_pages_and_verify_budget(
              requests={"carry": NS(num_tokens=17, num_computed_tokens=16)},
              kv_cache_manager=NS(get_block_ids=lambda rid: ([0] * target_pages,)))
     assert q._prefill_draft_successors(("ready",), token_budget) == expected
+
+
+@pytest.mark.parametrize("verify,draft_free,active,prefill_open,expected", [
+    (("v1", "v2"), 16, {}, False, True),
+    (("v1", "v2", "v3"), 16, {"v1": [0]}, False, True),
+    (("v1", "v2", "v3"), 16, {"v4": [0]}, False, False),
+    (("v1", "v2"), 10, {}, False, False),
+    (("v1", "v2"), 16, {}, True, False),
+])
+def test_prefill_requires_successor_slot_and_real_first_draft_pages(
+    monkeypatch, verify, draft_free, active, prefill_open, expected,
+):
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    monkeypatch.delenv("CDB_AV_INITIAL_ADMIT", raising=False)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._p3_window_open = prefill_open
+    q.block_size, q.max_k = 16, 8
+    q.carry = {}
+    q.leases = active
+    q.draft_wait = {}
+    q._safe_kv_claims = lambda _: [KVClaim("new", 0, 0, 4, 4)]
+    q._live_progress_id = lambda _: None
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: draft_free)
+    q.s = NS(max_num_running_reqs=4, max_model_len=128, max_num_scheduled_tokens=64,
+             kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: 16)))
+    request = NS(request_id="new", num_prompt_tokens=32)
+    assert q._first_draft_fits(request, verify, first_target_pending=True) is expected
+
+
+def test_first_draft_handoff_uses_only_confirmed_target_commit(monkeypatch):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._prefill_draft_handoff = True
+    q.window = 8
+    q._first_target_commit = {"not_confirmed": 88, "confirmed": 99}
+    req = NS(request_id="confirmed")
+    q.refresh_draft_wait = Mock()
+    q.draft_wait = {"confirmed": {"request": req}}
+    q._first_draft_fits = Mock(return_value=True)
+    logger = Mock()
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.logger.info", logger)
+    assert q._handoff_first_draft()
+    q._first_draft_fits.assert_called_once_with(req)
+    assert q._prefill_draft_priority == "confirmed"
+    assert '"first_commit_at_ns": 99' in logger.call_args.args[1]

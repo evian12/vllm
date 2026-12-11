@@ -87,6 +87,7 @@ class ReuseDraftSession(PersistentDraftSession):
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
         self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
@@ -844,6 +845,8 @@ class ReuseDraftSession(PersistentDraftSession):
                 rid: (self.members[rid]["cap"], self.members[rid]["next_position"])
                 for rid in status["active_req_ids"]
             }
+        if getattr(self, "_prefill_draft_handoff", False) and pending:
+            status["forwarded_prefill"] = [rid for _, _, _, _, rid, _ in pending]
         return status
 
     def boundary(self, *, online_window=None, online_step=None):
@@ -1130,10 +1133,76 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not self.target_refill_demand_allows()):
             return False
         # The scheduler repeats the safety test against the actual live allocation.
-        return self.target_allocation_fits_kv(
-            request, prompt_tokens, computed=0, lookahead=0,
-            require_complete_reservation=True,
+        if not self.target_allocation_fits_kv(
+                request, prompt_tokens, computed=0, lookahead=0,
+                require_complete_reservation=True):
+            return False
+        if not getattr(self, "_prefill_draft_handoff", False) or request.max_tokens <= 1:
+            return True
+        full_prompt = prompt_tokens == request.num_prompt_tokens
+        supplied = full_prompt and self._first_draft_fits(
+            request, verify, first_target_pending=True)
+        if full_prompt:
+            logger.info("[CDB_PREFILL_DRAFT_PREVIEW] %s", json.dumps(dict(
+                id=request.request_id, verify=len(verify), supplied=supplied,
+                window=self.window, at_ns=time.monotonic_ns())))
+        return supplied
+
+    def _first_draft_fits(self, request, verify=(), *, first_target_pending=False):
+        """Preview a regular first Draft with settled pages and a real open-window slot."""
+        from vllm.v1.spec_decode.cdb_av_config import get_initial_admit_limit, is_enabled
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            complete_reservations_fit, progress_after_growth,
         )
+
+        if getattr(self, "_p3_window_open", False) or any(
+                "prefill_cursor" in row for row in self.carry.values()):
+            return False
+        rid = request.request_id
+        s = self.s
+        active = set(self.leases)
+        # A selected Verify may return a Draft successor. Do not spend an
+        # expected completion before Target and the Worker have settled it.
+        contenders = (active | set(self.draft_wait) | set(verify)) - {rid}
+        capacity = s.max_num_running_reqs
+        admit = (get_initial_admit_limit(capacity)
+                 if is_enabled("CDB_AV_INTRA_WINDOW", default=True) else capacity)
+        if len(active) >= admit or len(contenders) >= capacity:
+            return False
+        prefix = request.num_prompt_tokens + 1
+        if (prefix + len(contenders) > s.max_num_scheduled_tokens
+                or prefix + self.max_k >= s.max_model_len):
+            return False
+        claims = self._safe_kv_claims(request)
+        claim = next(c for c in claims if c.request_id == rid)
+        target = max(0, (request.num_prompt_tokens + self.block_size - 1)
+                     // self.block_size - claim.target) if first_target_pending else 0
+        draft = max(0, (prefix + self.block_size - 1) // self.block_size - claim.draft)
+        free = (s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks())
+        pin = self._live_progress_id(claims)
+        if (pin is not None and pin != rid and pin not in contenders
+                and len(contenders) + 1 >= capacity
+                and not complete_reservations_fit(*free, claims, margin=2*capacity)):
+            return False
+        return progress_after_growth(*free, claims, rid, target=target, draft=draft,
+                                     margin=2*capacity, progress=pin) is not None
+
+    def _handoff_first_draft(self):
+        """Choose a funded first Draft only after Target and Worker have settled."""
+        if not getattr(self, "_prefill_draft_handoff", False) or not self._first_target_commit:
+            return False
+        self.refresh_draft_wait()
+        for rid, at in self._first_target_commit.items():
+            entry = self.draft_wait.get(rid)
+            if entry is None or not self._first_draft_fits(entry["request"]):
+                continue
+            self._prefill_draft_priority = rid
+            logger.info("[CDB_PREFILL_DRAFT_HANDOFF] %s", json.dumps(dict(
+                id=rid, window=self.window, first_commit_at_ns=at,
+                at_ns=time.monotonic_ns())))
+            return True
+        return False
 
     def _prefill_incumbent(self, alternatives):
         """Compare an executable incumbent with one waiting first-token opportunity."""
@@ -1589,7 +1658,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for rid, (computed, owned, _) in holding.items():
             marginal = max(0, computed - (len(owned) - 1) * block)
             urgency = 0.
-            if getattr(self, "_joint_prefill_delivery", False):
+            if (getattr(self, "_joint_prefill_delivery", False)
+                    or getattr(self, "_prefill_draft_handoff", False)):
                 age = self._draft_deadline.delivery_age(rid, now)
                 if age is not None:
                     overdue = max(0., age / self._joint_prefill_tpot - 1.)
@@ -1959,7 +2029,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         requests = super().draft_plan_requests()
         if self.safe_kv_enabled:
             order = self._safe_kv_order()
-            requests.sort(key=lambda request: order[request.request_id])
+            first = self.__dict__.pop("_prefill_draft_priority", None)
+            pin = getattr(self, "_kv_progress_request_id", None)
+            if first is None:
+                requests.sort(key=lambda request: order[request.request_id])
+            else:
+                requests.sort(key=lambda request: (
+                    request.request_id != pin, request.request_id != first,
+                    order[request.request_id]))
         return requests
 
     def _deadline_admission_cost(self, request):
@@ -2135,6 +2212,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
+        self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
+        self._first_target_commit = {}
         if self._post_forward_reclaim and not self._coordinate_verify_recovery:
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         if self._joint_reclaim_batch and not self._post_forward_reclaim:
@@ -2144,15 +2223,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Phase delivery shadow requires joint reclaim and measured delivery")
         if self._joint_draft_boundary_shadow and not self._joint_phase_delivery_shadow:
             raise ValueError("Draft boundary shadow requires phase delivery measurements")
-        if self._joint_prefill_delivery:
+        if self._joint_prefill_delivery or self._prefill_draft_handoff:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
             if (not self._joint_reclaim_batch or not self._online_mix_waiting_prefill
                     or self._draft_deadline is None):
                 raise ValueError("Joint Prefill delivery requires joint reclaim, mixing and delivery history")
-            self._joint_prefill_ttft = online_wait_seconds("CDB_AV_JOINT_PREFILL_TTFT_MS", 0)
             self._joint_prefill_tpot = online_wait_seconds("CDB_AV_JOINT_PREFILL_TPOT_MS", 0)
+        if self._joint_prefill_delivery:
+            self._joint_prefill_ttft = online_wait_seconds("CDB_AV_JOINT_PREFILL_TTFT_MS", 0)
             self._joint_prefill_deferred = set()
+        if self._prefill_draft_handoff and not self._draft_on_demand:
+            raise ValueError("Prefill Draft handoff requires on-demand pages")
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}
@@ -2410,6 +2492,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
+        if getattr(self, "_prefill_draft_handoff", False):
+            for rid in tuple(self._first_target_commit):
+                if rid not in self.s.requests:
+                    del self._first_target_commit[rid]
 
     def finish_window(self):
         super().finish_window()
@@ -2473,6 +2559,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if (getattr(self, "_prefill_draft_handoff", False)
+                and not drafts and generated and not req.num_output_tokens):
+            self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
             self._draft_deadline.observe_commit(
                 req.request_id, time.monotonic(), len(drafts or ()), len(generated),
@@ -2863,6 +2952,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             urgent = any(time.monotonic() - self.ready[rid]["ready_at"] >= self._online_ready_wait
                          or s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
                          for rid in planned)
+            if not urgent and self._handoff_first_draft():
+                return False
             occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
             if (getattr(self, "_online_mix_waiting_prefill", False)
                     and self.online_prefill_fits(planned, occupied, budget)):
@@ -3069,6 +3160,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     payload.pop("draft_extension", None)
         started = time.monotonic() if measure_step else 0
         result=super().rpc(operation,payload)
+        if (operation == "step" and getattr(self, "_prefill_draft_handoff", False)
+                and result.get("forwarded_prefill")):
+            for rid in result["forwarded_prefill"]:
+                at = self._first_target_commit.pop(rid, None)
+                if at is not None:
+                    logger.info("[CDB_PREFILL_DRAFT_EXECUTED] %s", json.dumps(dict(
+                        id=rid, first_commit_at_ns=at, window=self.window,
+                        at_ns=time.monotonic_ns())))
         if on_demand:
             if page_plan is not None:
                 if result.get("draft_pages_ack") != page_plan["rows"]:
