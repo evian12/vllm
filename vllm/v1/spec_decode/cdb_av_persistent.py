@@ -350,7 +350,41 @@ class PersistentDraftSession(RefillSession):
         }
 
 
+def trim_target_suffix_for_prefill(runner, payload):
+    """Synchronously detach an Target suffix from cached Worker mappings."""
+    import torch
+    rid, operation = payload["request"], payload["serial"]
+    expected = payload["pages"]
+    keep = payload["keep"]
+    if type(keep) is not int or not 0 < keep < len(expected):
+        raise RuntimeError("Invalid Target Prefill suffix")
+    ack = {"serial": operation, "request": rid, "released": expected[keep:]}
+    last = getattr(runner, "_cdb_last_prefill_trim", None)
+    if last == (payload, ack):
+        return ack
+    state = runner.requests.get(rid)
+    if state is None or len(state.block_ids) != 1 or list(state.block_ids[0]) != expected:
+        return {"declined": True, "serial": operation}
+    index = runner.input_batch.req_id_to_index.get(rid)
+    if index is not None:
+        table, = runner.input_batch.block_table.block_tables
+        if (table.use_hybrid_blocks or table.num_blocks_per_row[index] != len(expected)
+                or table.block_table.np[index, :len(expected)].tolist() != expected):
+            return {"declined": True, "serial": operation}
+    torch.cuda.synchronize()
+    if index is not None:
+        table.add_row(expected[:keep], index)
+        table.block_table.np[index, keep:len(expected)] = 0
+        table.commit_block_table(runner.input_batch.num_reqs)
+        torch.cuda.synchronize()
+    del state.block_ids[0][keep:]
+    runner._cdb_last_prefill_trim = (payload, ack)
+    return ack
+
+
 def worker_rpc(runner, operation, payload):
+    if operation == 'p2_trim_target_suffix_for_prefill':
+        return trim_target_suffix_for_prefill(runner, payload)
     if operation == 'p2_kv_domains':
         from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
         return worker_domain_layout(runner)

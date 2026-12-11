@@ -1,0 +1,50 @@
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_persistent import trim_target_suffix_for_prefill
+
+
+def test_materialized_target_trim_is_acknowledged_and_idempotent(monkeypatch):
+    monkeypatch.setattr(torch.cuda,"synchronize",Mock())
+    worker=NS(requests={"d":NS(block_ids=([1,2,3],))},input_batch=NS(req_id_to_index={}))
+    payload=dict(request="d", serial=1, pages=[1,2,3], keep=1)
+    ack=trim_target_suffix_for_prefill(worker,payload)
+    assert ack==dict(serial=1,request="d",released=[2,3])
+    assert worker.requests["d"].block_ids==([1],)
+    assert trim_target_suffix_for_prefill(worker,payload)==ack
+
+
+@pytest.mark.parametrize("left,free,passed",[(1,3,True),(2,3,False),(1,4,False)])
+def test_target_trim_for_real_prefill_deficit_with_ending_verify(left,free,passed):
+    q=ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._combined_prefill_reclaim=True;q.block_size=16;q.max_k=8
+    head=NS(request_id="new",status=RequestStatus.WAITING,num_prompt_tokens=64,num_computed_tokens=0,
+            num_output_tokens=0,has_encoder_inputs=False,lora_request=None)
+    donor=NS(request_id="donor",status=RequestStatus.RUNNING,num_computed_tokens=35,num_tokens=36,
+             has_encoder_inputs=False,lora_request=None,num_output_placeholders=0,is_finished=lambda:False)
+    pin=NS(request_id="done",max_tokens=100,num_output_tokens=100-left)
+    q.ready={"donor":{"tokens":[1,2,3]},"done":{"tokens":[4]}}
+    q.leases={};q.inflight={};q._kv_progress_request_id="done"
+    owned=[NS(block_id=i,is_null=False,ref_cnt=1) for i in (11,12,13)]
+    pool=NS(get_num_free_blocks=lambda:free,free_blocks=Mock())
+    dpool=NS(get_num_free_blocks=lambda:16)
+    q._model_domain_pool=dpool
+    q.s=NS(max_model_len=256,max_num_scheduled_tokens=128,max_num_running_reqs=4,
+           requests={"done":pin,"donor":donor},
+           kv_cache_manager=NS(block_pool=pool,coordinator=NS(get_blocks=lambda rid:(owned,))))
+    q._safe_kv_claims=lambda req:[KVClaim("done",12,10,14,12),KVClaim("donor",3,2,6,6),KVClaim("new",0,0,7,7)]
+    q.rpc=Mock(return_value={"serial":1,"request":"donor","released":[13]})
+    assert q.fund_target_prefill(head,64,{"done":[4]})==passed
+    assert q.rpc.called==passed
+    assert donor.num_computed_tokens==(32 if passed else 35)
+    assert len(owned)==(2 if passed else 3)
+    assert q.ready["donor"]["tokens"]==[1,2,3]
+    if passed:
+        assert q.ready["donor"]["target_rebuild"]==3
+        assert pool.free_blocks.call_args.args[0][0].block_id==13

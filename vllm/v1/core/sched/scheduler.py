@@ -490,10 +490,18 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            running_lookahead = self.num_lookahead_tokens
             if (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
-                req_index += 1
-                continue
+                if (getattr(p2, "_combined_prefill_reclaim", False) is True
+                        and request.request_id in p2.ready
+                        and (p2.target_allocation_fits_kv(request, num_new_tokens, lookahead=0)
+                             or p2.reclaim_unwritten_after_verify(
+                                 request, num_new_tokens, num_scheduled_tokens))):
+                    running_lookahead = 0
+                else:
+                    req_index += 1
+                    continue
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -501,7 +509,7 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=running_lookahead,
                     )
 
                     if new_blocks is not None:
@@ -836,6 +844,13 @@ class Scheduler(SchedulerInterface):
                 else:
                     fits = (not getattr(p2, 'reserved_kv_enabled', False)
                             or p2.target_admission_fits_kv(request))
+                cdb_funded = False
+                if (not fits and getattr(p2, "_combined_prefill_reclaim", False) is True
+                        and not load_kv_async and not num_computed_tokens and not effective_lookahead_tokens
+                        and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
+                    cdb_funded = p2.fund_target_prefill(
+                        request, num_new_tokens, scheduled_spec_decode_tokens)
+                    fits = cdb_funded
                 if not fits:
                     self.encoder_cache_manager.free(request)
                     break
@@ -852,6 +867,8 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    if cdb_funded:
+                        raise RuntimeError("An acknowledged Prefill reclaim did not fund the allocation")
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache

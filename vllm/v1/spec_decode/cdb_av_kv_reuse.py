@@ -1001,7 +1001,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         selected = select_progress_ready(
             running_ids, ready_ids, occupied, capacity,
-            costs={rid: len(record['tokens'])+1 for rid, record in self.ready.items()},
+            costs={rid: len(record['tokens']) + 1 + record.get('target_rebuild', 0)
+                   for rid, record in self.ready.items()},
             token_budget=token_budget, progress=progress)
         if getattr(self, '_ready_progress_handoff_enabled', False):
             handoff = self._blocked_ready_progress_handoff(selected, occupied, token_budget)
@@ -1292,6 +1293,161 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
+    def fund_target_prefill(self, request, count, scheduled_verify):
+        """Reclaim only Prefill's real deficit, with a terminal Verify in this batch."""
+        if (not getattr(self, "_combined_prefill_reclaim", False)
+                or not scheduled_verify or request.status != RequestStatus.WAITING
+                or request.num_computed_tokens or request.num_output_tokens
+                or request.has_encoder_inputs or request.lora_request is not None
+                or count != request.num_prompt_tokens or count <= 0):
+            return False
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        s, block = self.s, self.block_size
+        manager = s.kv_cache_manager
+        def page_count(end):
+            return (min(s.max_model_len, end) + block - 1) // block
+
+        free = manager.block_pool.get_num_free_blocks()
+        prompt_pages = page_count(count)
+        short = prompt_pages - free
+        if short <= 0:
+            return False
+        terminal = {
+            rid for rid in scheduled_verify
+            if s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
+        }
+        if not terminal:
+            return False
+        claims = {c.request_id: c for c in self._safe_kv_claims(request)}
+        pin = self._live_progress_id(claims.values())
+        if pin is None:
+            return False
+        rejected = self.ready.keys() - scheduled_verify.keys() - {pin}
+        draft_free = self.draft_pool.get_num_free_blocks()
+        resulting_free = free + short - prompt_pages
+        post_target_free = resulting_free + sum(claims[rid].target for rid in terminal)
+        # The next Draft also waits for the Worker ACK for the ending leases.
+        post_draft_free = draft_free + sum(claims[rid].draft for rid in terminal)
+        claim = claims[request.request_id]
+        first_draft = page_count(count + self.max_k)
+        if first_draft > claim.max_draft:
+            return False
+
+        contenders = []
+        for rid in sorted(rejected):
+            if rid in self.leases or rid in self.inflight:
+                continue
+            donor = s.requests[rid]
+            vc = claims[rid]
+            keep = vc.target - short
+            computed = donor.num_tokens - 1
+            if (keep < 1 or donor.num_computed_tokens != computed or donor.num_output_placeholders
+                    or donor.is_finished() or donor.has_encoder_inputs
+                    or donor.lora_request is not None or donor.status != RequestStatus.RUNNING):
+                continue
+            rebuild = max(0, computed - keep * block)
+            query_end = donor.num_tokens + len(self.ready[rid]["tokens"])
+            if (query_end > s.max_model_len - 1
+                    or query_end - min(computed, keep * block) > s.max_num_scheduled_tokens):
+                continue
+            owned, = manager.coordinator.get_blocks(rid)
+            if (len(owned) != vc.target or any(b.is_null or b.ref_cnt != 1 for b in owned[-short:])):
+                continue
+
+            after = {r: c for r, c in claims.items() if r not in terminal}
+            after[request.request_id] = replace(claim, target=prompt_pages, draft=first_draft)
+            # Prove the donor can obtain the whole next query without taking
+            # any other request's pages. No lookahead-only growth is needed.
+            restore = max(keep, page_count(query_end))
+            if restore > vc.max_target:
+                continue
+            after[rid] = replace(vc, target=restore)
+            available = post_target_free - (restore - keep), post_draft_free - first_draft
+            if min(available) < 0 or progress_sequence(
+                    *available, after.values(), margin=2 * s.max_num_running_reqs,
+                    progress=pin if pin not in terminal else None) is None:
+                continue
+            contenders.append((rebuild, rid, keep, computed, owned))
+        if not contenders:
+            return False
+        rebuild, rid, keep, computed, owned = min(contenders, key=lambda row: row[:2])
+        if not self._release_target_suffix(rid, keep, owned):
+            return False
+        s.requests[rid].num_computed_tokens = min(computed, keep * block)
+        self.ready[rid]["target_rebuild"] = rebuild
+        logger.info("[CDB_TARGET_PREFILL_RECLAIM] %s", json.dumps(dict(
+            head=request.request_id, donor=rid, pages=short, rebuild=rebuild,
+            ending_verify=sorted(terminal), free_before=free, at_ns=time.monotonic_ns())))
+        return True
+
+    def _release_target_suffix(self, rid, keep, owned):
+        manager = self.s.kv_cache_manager
+        self._prefill_trim_serial = getattr(self, "_prefill_trim_serial", 0) + 1
+        ids = [b.block_id for b in owned]
+        payload = dict(serial=self._prefill_trim_serial, request=rid, pages=ids, keep=keep)
+        try:
+            ack = self.rpc("trim_target_suffix_for_prefill", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("trim_target_suffix_for_prefill", payload)
+        if ack == {"declined": True, "serial": self._prefill_trim_serial}:
+            return False
+        if ack != dict(serial=self._prefill_trim_serial, request=rid, released=ids[keep:]):
+            raise RuntimeError("Target Prefill suffix acknowledgement mismatch")
+        authoritative, = manager.coordinator.get_blocks(rid)
+        if (authoritative is not owned or [b.block_id for b in owned] != ids
+                or any(b.ref_cnt != 1 or b.is_null for b in owned[keep:])):
+            raise RuntimeError("Target Prefill suffix ownership changed")
+        tail = owned[keep:]
+        manager.block_pool.free_blocks(tail)
+        del owned[keep:]
+        return True
+
+    def reclaim_unwritten_after_verify(self, receiver, count, scheduled):
+        """Retry only after dropping previously rejected or unused Target slots."""
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        manager, block = self.s.kv_cache_manager, self.block_size
+        free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
+        claims = {c.request_id: c for c in self._safe_kv_claims()}
+        rid = receiver.request_id
+        needed = (receiver.num_computed_tokens + count + block - 1) // block
+        growth = max(0, needed - claims[rid].target)
+        if not growth:
+            return False
+        margin = 2 * self.s.max_num_running_reqs
+        missing = max(1, growth + margin - free[0])
+        pin = self._live_progress_id(claims.values())
+        committed = getattr(self, "_target_committed_slots", {})
+        for request in self.s.running:
+            donor = request.request_id
+            if donor == rid or donor in scheduled or donor not in committed or request.is_finished():
+                continue
+            valid = request.num_computed_tokens
+            claim = claims[donor]
+            keep = claim.target - missing
+            if keep <= 0 or valid > keep * block:
+                continue
+            owned, = manager.coordinator.get_blocks(donor)
+            if (len(owned) != claim.target or any(b.is_null or b.ref_cnt != 1 for b in owned[keep:])):
+                continue
+            revised = dict(claims)
+            revised[donor] = replace(claim, target=keep)
+            if progress_after_growth(free[0]+missing, free[1], revised.values(), rid,
+                    target=growth, margin=margin, progress=pin) is None:
+                continue
+            if not self._release_target_suffix(donor, keep, owned):
+                continue
+            logger.info("[CDB_TARGET_UNWRITTEN_RELEASE] %s", json.dumps(dict(
+                donor=donor, receiver=rid, returned=missing, valid=valid,
+                prior_rejected=committed[donor], at_ns=time.monotonic_ns())))
+            return True
+        return False
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1549,6 +1705,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
         self._packed_ready_recovery = is_enabled("CDB_AV_PACKED_READY_RECOVERY")
         self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
+        self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
+        self._target_committed_slots = {}
+        if self._combined_prefill_reclaim and not self._draft_on_demand:
+            raise ValueError("Combined Prefill reclaim requires on-demand Draft pages")
         if self._draft_on_demand and not self._packed_ready_recovery:
             raise ValueError("On-demand Draft pages require packed READY recovery")
         if self._packed_ready_recovery and (
@@ -1774,6 +1934,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
+        committed = getattr(self, '_target_committed_slots', None)
+        if committed:
+            for rid in tuple(committed):
+                if rid not in self.s.requests:
+                    del committed[rid]
         if getattr(self, "_draft_deadline", None) is not None:
             states = self._draft_deadline.last_commit
             for rid in tuple(states):
@@ -1783,6 +1948,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        for rid in output.scheduled_spec_decode_tokens:
+            record = self.inflight[rid]
+            if record.get("target_rebuild"):
+                logger.info("[CDB_TARGET_FOLDED_REBUILD] %s", json.dumps(dict(
+                    id=rid, rebuild=record["target_rebuild"], candidates=len(record["tokens"]),
+                    query=output.num_scheduled_tokens[rid], at_ns=time.monotonic_ns())))
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             self._draft_deadline.begin_target(time.monotonic())
         # The parent just validated a STRICT superset of these same pages,
@@ -1811,6 +1982,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
             return
         if record is None:return
+        if getattr(self, "_combined_prefill_reclaim", False) and generated:
+            self._target_committed_slots[req.request_id] = max(0, len(drafts) - len(generated) + 1)
         if req.request_id not in self.cached_leases:raise RuntimeError('Verified request lost its cache lease')
         a=len(generated)-1
         self.commits[req.request_id]=dict(
