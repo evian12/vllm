@@ -707,19 +707,22 @@ class PersistentDraftQueue:
         }
         selected = [rid for rid in selected if rid in eligible_ready_ids]
 
-        self._target_selected_ready = set(selected)
+        offered = set(selected)
+        commit_after_reservation = getattr(self, "_coordinate_verify_recovery", False)
+        self._target_ready_candidates = offered if commit_after_reservation else set()
+        self._target_selected_ready = set() if commit_after_reservation else offered
         if online and selected:
-            # Preserve the resource progress order within the selected Ready group.
-            self.s.running.sort(key=lambda req: req.request_id not in self._target_selected_ready)
+            # Keep progress order within the group that the allocator may consider.
+            self.s.running.sort(key=lambda req: req.request_id not in offered)
 
         emit(
-            "target_ready_select",
+            "target_ready_candidates" if commit_after_reservation else "target_ready_select",
             window=self.window,
             capacity=self.s.max_num_running_reqs,
             non_ready_running=len(non_ready_running),
             ready_queue=len(ready_ids),
-            selected=selected,
-            deferred=[rid for rid in ready_ids if rid not in set(selected)],
+            **({"candidates": selected} if commit_after_reservation else {"selected": selected}),
+            deferred=[rid for rid in ready_ids if rid not in offered],
             token_budget=token_budget,
         )
 
@@ -761,14 +764,19 @@ class PersistentDraftQueue:
         return True
 
     def update_target_selection(self, scheduled_ready_ids):
-        """Freeze Ready candidates that the running-request pass did not schedule."""
+        """Publish only Ready rows with assigned query budget and physical pages."""
         scheduled = set(scheduled_ready_ids)
-        selected = getattr(self, "_target_selected_ready", set())
-        if scheduled - selected:
-            raise RuntimeError(
-                "P2 Target scheduled Ready requests outside its selected subset"
-            )
+        coordinated = getattr(self, "_coordinate_verify_recovery", False)
+        offered = (self._target_ready_candidates if coordinated
+                   else getattr(self, "_target_selected_ready", set()))
+        if scheduled - offered:
+            subset = "candidate" if coordinated else "selected"
+            raise RuntimeError(f"P2 Target scheduled Ready requests outside its {subset} subset")
         self._target_selected_ready = scheduled
+        if coordinated:
+            self._target_ready_candidates.clear()
+            emit("target_ready_select", window=self.window, selected=list(scheduled_ready_ids),
+                 deferred=sorted(self.ready.keys() - scheduled))
 
     @property
     def draft_pool(self):

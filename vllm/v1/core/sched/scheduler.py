@@ -399,6 +399,7 @@ class Scheduler(SchedulerInterface):
         p2 = getattr(self, "_cdb_p2", None)
         if p2 is not None:
             p2.begin_target_schedule(token_budget)
+        coordinated_ready = getattr(p2, "_coordinate_verify_recovery", False) is True
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -409,7 +410,8 @@ class Scheduler(SchedulerInterface):
         ):
             request = self.running[req_index]
             p2 = getattr(self, "_cdb_p2", None)
-            if p2 is not None and request.request_id in p2.frozen:
+            offered_ready = coordinated_ready and request.request_id in p2._target_ready_candidates
+            if p2 is not None and request.request_id in p2.frozen and not offered_ready:
                 req_index += 1
                 continue
 
@@ -491,7 +493,16 @@ class Scheduler(SchedulerInterface):
                 continue
 
             running_lookahead = self.num_lookahead_tokens
-            if (getattr(p2, 'safe_kv_enabled', False) is True
+            new_blocks = None
+            if offered_ready:
+                with record_function_or_nullcontext("schedule: reserve complete READY query"):
+                    new_blocks = p2.reserve_target_ready(
+                        request, num_new_tokens, num_scheduled_tokens,
+                        scheduled_spec_decode_tokens)
+                if new_blocks is None:
+                    req_index += 1
+                    continue
+            elif (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True
                 deferred = getattr(p2, "_target_verify_deferred_cache", False) is True
@@ -511,7 +522,7 @@ class Scheduler(SchedulerInterface):
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
-                while True:
+                while new_blocks is None:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
@@ -1421,6 +1432,9 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        p2 = getattr(self, "_cdb_p2", None)
+        coordinated_ready = getattr(p2, "_coordinate_verify_recovery", False) is True
+        free_before = self.kv_cache_manager.block_pool.get_num_free_blocks() if coordinated_ready else 0
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -1649,6 +1663,8 @@ class Scheduler(SchedulerInterface):
         p2 = getattr(self, "_cdb_p2", None)
         if getattr(p2, "_target_verify_deferred_cache", False) is True:
             p2.settle_temporary_verify_page(scheduler_output.scheduled_spec_decode_tokens)
+        if coordinated_ready:
+            p2.note_target_pages_available(free_before)
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:

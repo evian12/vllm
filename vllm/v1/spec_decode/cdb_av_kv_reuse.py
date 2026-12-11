@@ -985,6 +985,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
+        handoff = self.__dict__.pop("_target_released_batch", None)
+        if handoff is not None:
+            offered, priority, released_at = handoff
+            if offered and set(offered) <= set(ready_ids) & set(running_ids):
+                rank = {rid: index for index, rid in enumerate(offered)}
+                self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
+                self._target_release_ticket = priority, released_at
+                return offered
         if (getattr(self, '_reclaim_ready_rows', False)
                 and len(ready_ids) > 1
                 and len(set(running_ids).difference(occupied)) > capacity
@@ -1453,6 +1461,38 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
+    def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
+        """An offered row is committed only after its complete query has pages."""
+        rid = request.request_id
+        manager = self.s.kv_cache_manager
+        held = len(manager.get_block_ids(rid)[0])
+        needed = (request.num_computed_tokens + count + self.block_size - 1) // self.block_size
+        if not (
+            needed <= held
+            or self.target_allocation_fits_kv(request, count, lookahead=0)
+            or self.reclaim_unwritten_after_verify(request, count, scheduled)
+            or self.admit_temporary_verify_page(request, count, scheduled_verify)
+        ):
+            if rid not in self._target_page_wait:
+                at = self._target_page_wait[rid] = time.monotonic_ns()
+                logger.info("[CDB_TARGET_READY_PAGE_WAIT] %s", json.dumps(dict(
+                    id=rid, held=held, needed=needed, query=count,
+                    free=manager.block_pool.get_num_free_blocks(), at_ns=at)))
+            return None
+        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
+        if blocks is None:
+            raise RuntimeError("Target READY promise lost before a completed reservation")
+        self._target_page_wait.pop(rid, None)
+        ticket = getattr(self, "_target_release_ticket", None)
+        if ticket is not None and rid == ticket[0]:
+            self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
+        return blocks
+
+    def note_target_pages_available(self, free_before):
+        free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        if free_after > free_before and self._target_page_wait:
+            self._target_release_at = time.monotonic_ns()
+
     def has_confirmed_draft_context(self, req):
         if super().has_confirmed_draft_context(req):
             return True
@@ -1834,6 +1874,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._target_page_wait = {}
+        self._target_release_at = None
         self._verify_temporary = {}
         self._verify_cache_debt = {}
         if self._target_verify_deferred_cache and (
@@ -2076,6 +2118,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for rid in tuple(debt):
             if rid not in self.s.requests:
                 del debt[rid]
+        waiting = getattr(self, "_target_page_wait", {})
+        for rid in tuple(waiting):
+            if rid not in self.ready:
+                del waiting[rid]
         if getattr(self, "_draft_deadline", None) is not None:
             states = self._draft_deadline.last_commit
             for rid in tuple(states):
@@ -2085,6 +2131,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def before_target(self,output):
         super().before_target(output)
+        allocation = self.__dict__.pop("_target_release_allocation", None)
+        self.__dict__.pop("_target_release_ticket", None)
+        if allocation is not None:
+            rid, released_at, reserved_at = allocation
+            if rid not in output.scheduled_spec_decode_tokens:
+                raise RuntimeError("Target page handoff was reserved without a Verify")
+            logger.info("[CDB_TARGET_RELEASE_TO_FORWARD] %s", json.dumps(dict(
+                id=rid, released_at_ns=released_at, reserved_at_ns=reserved_at,
+                dispatch_ready_at_ns=time.monotonic_ns())))
         for rid in output.scheduled_spec_decode_tokens:
             record = self.inflight[rid]
             rebuild = self.target_rebuild_inputs(rid, record)
@@ -2423,18 +2478,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return reason
 
     def online_continue_target(self):
-        if super().online_continue_target():
-            return True
-        if (not getattr(self, "_coordinate_verify_recovery", False)
-                or not self._online_target_verify_rows or len(self.ready) < 2
-                or not self._verify_cache_debt.keys() & self.ready.keys()):
-            return False
+        normal = super().online_continue_target()
+        if not getattr(self, "_coordinate_verify_recovery", False):
+            return normal
+        released_at = getattr(self, "_target_release_at", None)
+        wait = getattr(self, "_target_page_wait", {})
+        released_ready = wait.keys() & self.ready.keys() if released_at else set()
+        debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
+        if not released_ready and (normal or not self._online_target_verify_rows
+                                   or len(self.ready) < 2 or not debt_ready):
+            return normal
         s = self.s
         capacity, budget = s.max_num_running_reqs, s.max_num_scheduled_tokens
-        if (len(self.ready) < capacity
+        if (not released_ready and len(self.ready) < capacity
                 and time.monotonic() - next(iter(self.ready.values()))["ready_at"]
                 < self._online_ready_wait):
-            return False
+            return normal
         from dataclasses import replace
 
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
@@ -2443,7 +2502,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pin = self._live_progress_id(claims.values())
         free = s.kv_cache_manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
-        ready_order = sorted(self.ready, key=lambda rid: rid != pin)
+        ready_order = sorted(self.ready, key=lambda rid: (
+            rid != pin, rid not in released_ready, wait.get(rid, 0)))
         planned = []
         for rid in ready_order:
             if len(planned) == capacity:
@@ -2454,20 +2514,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or req.num_computed_tokens + work > s.max_model_len - 1):
                 continue
             claim = claims[rid]
-            for lookahead in dict.fromkeys((s.num_lookahead_tokens, 0)):
-                end = min(s.max_model_len, req.num_computed_tokens + work + lookahead)
-                growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
-                if growth <= claim.max_target - claim.target and progress_after_growth(
-                        free, draft_free, claims.values(), rid, target=growth,
-                        margin=capacity * 2, progress=pin) is not None:
-                    claims[rid] = replace(claim, target=claim.target + growth)
-                    free -= growth
-                    budget -= work
-                    planned.append(rid)
-                    break
-        debt_rows = self._verify_cache_debt.keys() & set(planned)
+            end = req.num_computed_tokens + work
+            growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
+            if not growth or (growth <= claim.max_target - claim.target and progress_after_growth(
+                    free, draft_free, claims.values(), rid, target=growth,
+                    margin=capacity * 2, progress=pin) is not None):
+                claims[rid] = replace(claim, target=claim.target + growth)
+                free -= growth
+                budget -= work
+                planned.append(rid)
+        released = released_ready & set(planned)
+        if released:
+            winner = min(released, key=wait.__getitem__)
+            self._target_released_batch = tuple(planned), winner, released_at
+            self._target_release_at = None
+            return True
+        debt_rows = debt_ready & set(planned)
         if not debt_rows or len(planned) < 2:
-            return False
+            return normal
         # Keep productive Draft windows and waiting Prefill competitive.
         occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
         terminal = any(s.requests[r].max_tokens - s.requests[r].num_output_tokens == 1
@@ -2475,7 +2539,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         prefill = len(planned) < capacity and self.online_prefill_fits(
             planned, occupied, s.max_num_scheduled_tokens)
         if len(planned) < capacity and not (terminal or prefill):
-            return False
+            return normal
         logger.info("[CDB_TARGET_RECOVERY_PHASE] %s", json.dumps(dict(
             ready=planned, debt_rows=sorted(debt_rows), carry=len(self.carry),
             waiting_prefill=len(s.waiting), terminal=terminal, compatible_prefill=prefill,

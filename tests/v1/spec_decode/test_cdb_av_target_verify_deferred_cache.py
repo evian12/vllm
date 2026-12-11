@@ -126,3 +126,46 @@ def test_phase_continues_only_for_a_jointly_executable_verify_batch(
         KVClaim("other1", 4, 1, 4, 1), KVClaim("other2", 4, 1, 4, 1),
     ]
     assert q.online_continue_target() is continues
+
+
+def test_ready_row_commits_only_after_it_gets_all_pages():
+    q, row, owned, _, pool = make_queue()
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+    reserved = object()
+    manager.allocate_slots = Mock(return_value=reserved)
+    q._target_page_wait = {}
+    q.target_allocation_fits_kv = Mock(return_value=False)
+    q.reclaim_unwritten_after_verify = Mock(return_value=False)
+    q.admit_temporary_verify_page = Mock(return_value=False)
+
+    assert q.reserve_target_ready(row, 2, {}, {}) is reserved
+    q.target_allocation_fits_kv.assert_not_called()
+    manager.allocate_slots.reset_mock()
+
+    assert q.reserve_target_ready(row, 8, {}, {}) is None
+    assert "row" in q._target_page_wait
+    manager.allocate_slots.assert_not_called()
+    q.reclaim_unwritten_after_verify.return_value = True
+    assert q.reserve_target_ready(row, 8, {}, {}) is reserved
+    manager.allocate_slots.assert_called_once_with(row, 8, num_lookahead_tokens=0)
+    assert "row" not in q._target_page_wait
+
+
+def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):
+    monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
+    q, row, _, ending, pool = make_queue()
+    q._coordinate_verify_recovery = True
+    q._online_target_verify_rows = 1
+    q._target_page_wait = {"row": 100}
+    q.ready["row"]["ready_at"] = 10**12
+    q._online_ready_wait = 60
+    q.s.max_model_len = 256
+    row.max_tokens, row.num_output_tokens = 100, 20
+    assert not q.online_continue_target()
+    free = pool.get_num_free_blocks()
+    pool.free_blocks(ending)
+    q.note_target_pages_available(free)
+    released = q._target_release_at
+    assert q.online_continue_target()
+    assert q._target_released_batch == (("row",), "row", released)
