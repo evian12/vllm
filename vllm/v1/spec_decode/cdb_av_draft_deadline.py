@@ -2,6 +2,7 @@
 """Deadline-aware comparison of interchangeable Draft admissions."""
 
 from dataclasses import dataclass, field
+from itertools import combinations
 import math
 import os
 
@@ -113,6 +114,7 @@ class DraftDelivery:
     request_id: str
     ready_after_s: float
     expected_tokens: float
+    verify_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,7 +137,7 @@ def projected_tokens(history, proposed, remaining):
 
 def prefer_draft(
     *, immediate_tokens, target_seconds, waiting_budget_seconds, spare_rows, deliveries,
-    current_rows=0, target_seconds_by_rows=None,
+    current_rows=0, target_seconds_by_rows=None, spare_verify_tokens=None,
 ):
     """Require a throughput gain before spending available Ready wait on Draft.
 
@@ -156,14 +158,22 @@ def prefer_draft(
     best = None
     for wait in sorted({row.ready_after_s for row in eligible}):
         ready = sorted((row for row in eligible if row.ready_after_s <= wait),
-                       key=lambda row: (-row.expected_tokens, row.request_id))[:spare_rows]
-        verify_seconds = target_seconds
-        if target_seconds_by_rows is not None:
-            verify_seconds = target_seconds_by_rows.get(current_rows + len(ready))
-            if verify_seconds is None or not math.isfinite(verify_seconds) or verify_seconds <= 0:
-                continue
-        throughput = (immediate_tokens + sum(row.expected_tokens for row in ready)) / (
-            verify_seconds + wait)
-        if throughput > (baseline if best is None else best.tokens_per_s):
-            best = PhaseChoice(wait, tuple(row.request_id for row in ready), throughput)
+                       key=lambda row: (-row.expected_tokens, row.request_id))
+        if spare_verify_tokens is None:
+            choices = (tuple(ready[:spare_rows]),)
+        else:
+            choices = (
+                group for size in range(1, min(len(ready), spare_rows) + 1)
+                for group in combinations(ready, size)
+                if sum(row.verify_tokens for row in group) <= spare_verify_tokens)
+        for group in choices:
+            verify_seconds = target_seconds
+            if target_seconds_by_rows is not None:
+                verify_seconds = target_seconds_by_rows.get(current_rows + len(group))
+                if verify_seconds is None or not math.isfinite(verify_seconds) or verify_seconds <= 0:
+                    continue
+            throughput = (immediate_tokens + sum(row.expected_tokens for row in group)) / (
+                verify_seconds + wait)
+            if throughput > (baseline if best is None else best.tokens_per_s):
+                best = PhaseChoice(wait, tuple(row.request_id for row in group), throughput)
     return best

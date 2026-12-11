@@ -1,4 +1,5 @@
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
@@ -57,3 +58,45 @@ def test_target_service_is_binned_by_observed_verify_width():
     d.observe_commit("r", 2.030, 3, 4)
     assert set(d.target_seconds_by_rows) == {3}
     assert d.target_seconds_by_rows[3] == pytest.approx(.016)
+
+
+def test_extra_ready_rows_compete_for_verify_tokens():
+    common = dict(immediate_tokens=6, target_seconds=.010, waiting_budget_seconds=.040,
+                  spare_rows=2, current_rows=2, target_seconds_by_rows={2:.010, 3:.012, 4:.013})
+    offers = [DraftDelivery("long", .002, 9, 11), DraftDelivery("short", .002, 4, 4)]
+    choice = prefer_draft(**common, deliveries=offers, spare_verify_tokens=4)
+    assert choice is not None and choice.verify_requests == ("short",)
+    assert prefer_draft(**common, deliveries=offers, spare_verify_tokens=3) is None
+
+
+@pytest.mark.parametrize("reason", [None, "prefill_wait"])
+def test_draft_boundary_prices_worker_ready_before_publication(monkeypatch, reason):
+    monkeypatch.setattr("time.monotonic", lambda: 10)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._online_ready_wait = .05
+    q._online_ready_since = {"a": 9.99}
+    q.block_size = 16
+    q.max_k = 8
+    q.window, q._p3_steps = 3, 2
+    q.ready = {}
+    q.leases = {"b": [0, 1]}
+    q.s = NS(max_num_running_reqs=4, max_num_scheduled_tokens=16, max_model_len=100,
+             requests={r: NS(num_tokens=17, num_computed_tokens=16,
+                             max_tokens=65, num_output_tokens=1)
+                       for r in ("a", "b")},
+             kv_cache_manager=NS(get_block_ids=lambda rid: ([0, 1],)))
+    q._durable_verify_batch = Mock(return_value=["a"])
+    q._draft_deadline = DraftDeadline("shadow", .04, objective="joint")
+    q._draft_deadline.target_seconds_by_rows = {1: .010, 2: .012}
+    q._draft_deadline.draft_step_s = .002
+    q._draft_deadline.service = {"a": (2, 8, 8), "b": (2, 8, 8)}
+    q._draft_deadline.last_commit = {"b": (9.90, 4)}
+    status = {"progress": {"a": 4, "b": 3}, "ready_req_ids": ["a"],
+              "delivery_active": {"b": (8, 15)}, "remaining_steps": None}
+    logger = Mock()
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.logger.info", logger)
+    q._observe_draft_boundary_delivery(status, reason)
+    q._durable_verify_batch.assert_called_once_with(("a",), 16, worker_ready={"a": 4})
+    assert '"draft_next_verify": ["b"]' in logger.call_args.args[1]
+    assert q.ready == {} and q.leases == {"b": [0, 1]}
+    assert getattr(q, "_draft_delivery_boundary", None) == ((3, 2) if reason else None)
