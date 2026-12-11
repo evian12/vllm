@@ -2325,13 +2325,26 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
 
+    def finish_window(self):
+        super().finish_window()
+        if not getattr(self, "_joint_draft_boundary_shadow", False):
+            return
+        priced = self.__dict__.pop("_draft_delivery_priced", None)
+        if priced is not None and priced[0] == self.window:
+            self._draft_delivery_boundary = (
+                self.window, priced[1], self._p3_steps, self._online_end_reason,
+            )
+        else:
+            self.__dict__.pop("_draft_delivery_boundary", None)
+
     def before_target(self,output):
         super().before_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
         if boundary is not None:
-            window, step = boundary
+            window, priced_step, step, reason = boundary
             logger.info("[CDB_DRAFT_BOUNDARY_TARGET] %s", json.dumps(dict(
-                window=window, step=step, verify=list(output.scheduled_spec_decode_tokens),
+                window=window, priced_step=priced_step, step=step, reason=reason,
+                verify=list(output.scheduled_spec_decode_tokens),
                 prefill=sorted(output.num_scheduled_tokens.keys()
                                - output.scheduled_spec_decode_tokens.keys()),
                 at_ns=time.monotonic_ns())))
@@ -2918,8 +2931,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                               deliveries=deliveries, current_rows=len(planned),
                               target_seconds_by_rows=history.target_seconds_by_rows,
                               spare_verify_tokens=budget)
-        if reason is not None:
-            self._draft_delivery_boundary = self.window, self._p3_steps
+        self._draft_delivery_priced = self.window, self._p3_steps
         logger.info("[CDB_DRAFT_BOUNDARY_DELIVERY_SHADOW] %s", json.dumps(dict(
             window=self.window, step=self._p3_steps, target=planned,
             worker_ready=sorted(fresh), phase_reason=reason,

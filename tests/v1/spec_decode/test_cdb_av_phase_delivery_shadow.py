@@ -99,4 +99,19 @@ def test_draft_boundary_prices_worker_ready_before_publication(monkeypatch, reas
     q._durable_verify_batch.assert_called_once_with(("a",), 16, worker_ready={"a": 4})
     assert '"draft_next_verify": ["b"]' in logger.call_args.args[1]
     assert q.ready == {} and q.leases == {"b": [0, 1]}
-    assert getattr(q, "_draft_delivery_boundary", None) == ((3, 2) if reason else None)
+    assert q._draft_delivery_priced == (3, 2)
+
+
+def test_draft_boundary_matches_last_priced_step_after_worker_seals(monkeypatch):
+    monkeypatch.setattr(ReuseDraftQueue.__mro__[1], "finish_window", Mock())
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._joint_draft_boundary_shadow = True
+    q.window, q._p3_steps = 3, 4
+    q._online_end_reason = "ready_full"
+    q._draft_delivery_priced = (3, 2)
+    q.finish_window()
+    assert q._draft_delivery_boundary == (3, 2, 4, "ready_full")
+    assert "_draft_delivery_priced" not in vars(q)
+    q.window = 4
+    q.finish_window()
+    assert "_draft_delivery_boundary" not in vars(q)
