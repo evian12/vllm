@@ -495,16 +495,23 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            terminal_verify = (getattr(p2, "_terminal_verify_first", False) is True
+                               and p2.terminal_query(request, num_new_tokens))
+            if terminal_verify:
+                held_target_pages = len(self.kv_cache_manager.get_block_ids(request.request_id)[0])
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=0 if terminal_verify else self.num_lookahead_tokens,
                     )
 
                     if new_blocks is not None:
+                        if terminal_verify:
+                            p2.terminal_dispatched(request, num_new_tokens, held_target_pages)
                         # The request can be scheduled.
                         break
 

@@ -1233,6 +1233,74 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
+    def terminal_query(self, request, count):
+        if (not getattr(self, "_terminal_verify_first", False)
+                or request.max_tokens - request.num_output_tokens != 1
+                or request.num_computed_tokens != request.num_tokens - 1
+                or request.num_output_placeholders):
+            return False
+        ready = self.ready.get(request.request_id)
+        return bool(ready and ready["tokens"] and count == 1 + len(ready["tokens"])
+                    and list(request.spec_token_ids) == list(ready["tokens"]))
+
+    def online_target_reason(self, status, admitted):
+        reason = super().online_target_reason(status, admitted)
+        if (reason or not getattr(self, "_terminal_verify_first", False) or admitted
+                or status.get("prefill_pending") or not (self.s.waiting or self.draft_wait)
+                or not status["active_req_ids"]
+                or any(status["progress"][rid] >= self.max_k - 1
+                       for rid in status["active_req_ids"])):
+            return reason
+        costs = {rid: len(rec["tokens"]) + 1 for rid, rec in self.ready.items()}
+        costs.update({rid: status["progress"][rid] + 1 for rid in status["ready_req_ids"]})
+        terminal = {rid for rid in costs
+                    if self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens == 1}
+        if (not terminal or len(costs) > self.s.max_num_running_reqs
+                or sum(costs.values()) > self.s.max_num_scheduled_tokens):
+            return None
+        from dataclasses import replace
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        claims = self._safe_kv_claims()
+        projected = []
+        growth = 0
+        for claim in claims:
+            if claim.request_id in costs:
+                rid = claim.request_id
+                req = self.s.requests[rid]
+                if (req.status != RequestStatus.RUNNING or req.is_finished()
+                        or req.num_output_placeholders or req.num_computed_tokens != req.num_tokens - 1
+                        or req.num_computed_tokens + costs[rid] >= self.s.max_model_len):
+                    return None
+                lookahead = 0 if rid in terminal else self.s.num_lookahead_tokens
+                end = min(self.s.max_model_len, req.num_computed_tokens + costs[rid] + lookahead)
+                pages = (end + self.block_size - 1) // self.block_size
+                growth += max(0, pages - claim.target)
+                claim = replace(claim, target=max(claim.target, pages))
+            projected.append(claim)
+        ids = {c.request_id for c in claims}
+        free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        if (not costs.keys() <= ids or growth > free or progress_sequence(
+                free - growth, self.draft_pool.get_num_free_blocks(), projected,
+                margin=2 * self.s.max_num_running_reqs,
+                progress=self._live_progress_id(claims)) is None):
+            return None
+        logger.info("[CDB_TERMINAL_PHASE_ADVANCE] %s", json.dumps(dict(
+            ids=sorted(terminal), costs=costs, growth=growth, window=self.window,
+            active=list(status["active_req_ids"]), at_ns=time.monotonic_ns())))
+        return "terminal_ready_release"
+
+    def terminal_dispatched(self, request, count, held):
+        rid = request.request_id
+        after = len(self.s.kv_cache_manager.get_block_ids(rid)[0])
+        end = min(self.s.max_model_len, request.num_computed_tokens + count
+                  + self.s.num_lookahead_tokens)
+        nominal = (end + self.block_size - 1) // self.block_size
+        self._terminal_dispatched.add(rid)
+        logger.info("[CDB_TERMINAL_VERIFY_DISPATCH] %s", json.dumps(dict(
+            rid=rid, window=self.window, query=count, held=held, after=after,
+            avoided=max(0, nominal - after), at_ns=time.monotonic_ns())))
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1241,7 +1309,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if computed is None:
             computed = request.num_computed_tokens
         if lookahead is None:
-            lookahead = self.s.num_lookahead_tokens
+            lookahead = (0 if not waiting_admission and self.terminal_query(request, num_new_tokens)
+                         else self.s.num_lookahead_tokens)
         tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
@@ -1487,6 +1556,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
+        self._terminal_verify_first = is_enabled("CDB_AV_TERMINAL_VERIFY_FIRST", default=False)
+        self._terminal_dispatched = set()
         self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
@@ -1720,6 +1791,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.discard_cached(
                     [req.request_id], "aborted_during_verification"
                 )
+            if req.request_id in getattr(self, "_terminal_dispatched", ()):
+                self._terminal_dispatched.remove(req.request_id)
+                logger.info("[CDB_TERMINAL_FINISHED] %s", json.dumps(dict(
+                    rid=req.request_id, generated=len(generated), at_ns=time.monotonic_ns())))
             return
         if record is None:return
         if req.request_id not in self.cached_leases:raise RuntimeError('Verified request lost its cache lease')
