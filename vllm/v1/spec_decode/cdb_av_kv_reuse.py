@@ -955,10 +955,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return (fallback,)
         if getattr(self, "_batch_externality_shadow", False):
             self._externality_nominees = selected
-        if (getattr(self, "_online_mix_waiting_prefill", False)
-                and capacity > 1 and len(selected) == capacity
-                and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
-            return self._budgeted_mixed_verify(selected, token_budget)
+        if getattr(self, "_online_mix_waiting_prefill", False):
+            full_ready = capacity > 1 and len(selected) == capacity
+            if full_ready and self.online_prefill_fits(selected[:-1], occupied, token_budget):
+                return self._budgeted_mixed_verify(selected, token_budget)
+            budget = getattr(self, "_mixed_verify_budget", None)
+            if budget is not None and self.s.waiting:
+                budget.record_gate("prefill_not_admitted" if full_ready else "ready_width")
         return selected
 
     def _budgeted_mixed_verify(self, selected, token_budget):
@@ -974,16 +977,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (original is None or original.verify != set(retained) or original.fresh != {head.request_id}
                 or original.scheduled[head.request_id] != head.num_prompt_tokens
                 or len(original.scheduled) != len(selected)):
+            budget.record_gate("baseline_batch_unproved")
             return retained
         reserve = getattr(self, "_kv_progress_request_id", None)
         extra = selected[-1]
         extra_tokens = len(self.ready[extra]["tokens"]) + 1
         extra_context = scheduler.requests[extra].num_computed_tokens
         comparisons = []
+        has_matching_shape = False
         for victim in retained:
             if (victim == reserve or original.scheduled[victim] != extra_tokens
                     or scheduler.requests[victim].num_computed_tokens < extra_context):
                 continue
+            has_matching_shape = True
             probe = tuple(extra if rid == victim else rid for rid in retained)
             alternate = forecast_target(self, token_budget, selected=probe)
             wanted = {rid: work for rid, work in original.scheduled.items() if rid != victim}
@@ -992,6 +998,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and alternate.fresh == original.fresh and alternate.scheduled == wanted):
                 comparisons.append(alternate)
         if not comparisons:
+            budget.record_gate("alternate_batch_unproved" if has_matching_shape
+                               else "alternate_shape")
             return retained
         winner = budget.choose(original, comparisons, (*scheduler.running, *scheduler.waiting))
         return retained if winner is None else tuple(rid for rid in selected if rid in winner.verify)

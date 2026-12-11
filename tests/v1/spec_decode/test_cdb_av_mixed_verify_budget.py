@@ -11,7 +11,7 @@ from transformers import OPTConfig
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.spec_decode import cdb_av_mixed_verify_budget
+from vllm.v1.spec_decode import cdb_av_mixed_verify_budget, cdb_av_refill
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_mixed_verify_budget import MixedVerifyBudget
@@ -80,13 +80,26 @@ def test_unexecuted_choice_does_not_count_as_a_dispatch_or_commit(monkeypatch):
     assert model.expected_target is None
 
 
+def test_gate_counts_do_not_move_the_low_log_checkpoint(monkeypatch):
+    monkeypatch.setenv("CDB_AV_LOW_LOG", "1")
+    monkeypatch.setenv("CDB_AV_REFILL_TRACE", "0")
+    counts = cdb_av_refill.Counter({"__total__": 1023})
+    monkeypatch.setattr(cdb_av_refill, "_LOW_LOG_COUNTS", counts)
+    MixedVerifyBudget("shadow", Budget(1., .1, 2.)).record_gate("ready_width")
+    assert counts == {"__total__": 1023, "p2_mixed_verify_budget_gate:ready_width": 1}
+
+
 @pytest.mark.parametrize(
-    "mode,long_challenger,expected",
-    [("off", False, False), ("shadow", False, False),
-     ("active", True, False), ("active", False, True)],
+    "mode,long_challenger,expected,gate",
+    [("off", False, False, None), ("shadow", False, False, None),
+     ("active", True, False, "alternate_shape"), ("active", False, True, None),
+     ("active", False, False, "delivery_history"),
+     ("active", False, False, "stream_ledger"),
+     ("active", False, False, "verify_yield_history"),
+     ("active", False, False, "target_shape_history")],
 )
 def test_same_prefill_admission_with_budgeted_verify(
-    tmp_path, monkeypatch, mode, long_challenger, expected,
+    tmp_path, monkeypatch, mode, long_challenger, expected, gate,
 ):
     monkeypatch.setenv("CDB_AV_MIXED_VERIFY_BUDGET_MODE", mode)
     monkeypatch.setenv("CDB_AV_MIXED_VERIFY_BUDGET_S", "2,0.1,1")
@@ -141,8 +154,15 @@ def test_same_prefill_admission_with_budgeted_verify(
     scheduler.add_request(fresh)
 
     budget = queue._mixed_verify_budget = MixedVerifyBudget.from_environment()
-    choices = []
-    monkeypatch.setattr(cdb_av_mixed_verify_budget, "emit", lambda kind, **data: choices.append(kind))
+    choices, gates = [], []
+
+    def capture(kind, **data):
+        if kind == "p2_mixed_verify_budget_gate":
+            gates.append(data["reason"])
+        else:
+            choices.append(kind)
+
+    monkeypatch.setattr(cdb_av_mixed_verify_budget, "emit", capture)
     if budget is not None:
         query_tokens = 16 + 3 * 3
         budget.elapsed[4, 3, query_tokens.bit_length()].extend([0.01] * 8)
@@ -152,6 +172,14 @@ def test_same_prefill_admission_with_budgeted_verify(
             budget.streams[request.request_id] = Stream(
                 request.arrival_time, request.max_tokens,
             ).delivered(now - 0.04, 1)
+        if gate == "delivery_history":
+            budget.deliveries.clear()
+        elif gate == "stream_ledger":
+            budget.streams.clear()
+        elif gate == "verify_yield_history":
+            budget.yields.clear()
+        elif gate == "target_shape_history":
+            budget.elapsed.clear()
 
     scheduled = scheduler.schedule()
     verify = set(scheduled.scheduled_spec_decode_tokens)
@@ -164,6 +192,7 @@ def test_same_prefill_admission_with_budgeted_verify(
         assert "p2_mixed_verify_budget_choice" in choices
     else:
         assert not choices
+    assert gates == ([gate] if gate else [])
     assert ("p2_mixed_verify_budget_reordered" in choices) == expected
 
     if expected:

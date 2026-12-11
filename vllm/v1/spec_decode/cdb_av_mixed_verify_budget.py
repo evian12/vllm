@@ -47,6 +47,9 @@ class MixedVerifyBudget:
         self.dispatch = None
         self.expected_target = None
 
+    def record_gate(self, reason):
+        emit("p2_mixed_verify_budget_gate", reason=reason)
+
     def begin_schedule(self):
         if self.expected_target is not None:
             self.expected_target = None
@@ -111,12 +114,14 @@ class MixedVerifyBudget:
     def choose(self, original, plans, requests):
         now = time()
         if len(self.deliveries) < 32:
+            self.record_gate("delivery_history")
             return None
         rates = []
         recent = list(self.deliveries)
         for sample in (recent[-32:], recent):
             elapsed = now - sample[0][0]
             if elapsed <= 0:
+                self.record_gate("delivery_clock")
                 return None
             rates.append(sum(tokens for _, tokens in sample[1:]) / elapsed)
 
@@ -125,16 +130,19 @@ class MixedVerifyBudget:
             stream = self.streams.get(req.request_id, Stream(req.arrival_time, req.max_tokens))
             last = stream.last_at_s if stream.last_at_s is not None else stream.arrived_s
             if stream.delivered_tokens != req.num_output_tokens or last > now:
+                self.record_gate("stream_ledger")
                 return None
             states[req.request_id] = stream
         needed = {plan.scheduled[rid] for plan in (original, *plans) for rid in plan.verify}
         if any(len(self.yields[q]) < 8 for q in needed):
+            self.record_gate("verify_yield_history")
             return None
         tokens_by_query = {q: max(1, int(median(self.yields[q]))) for q in needed}
 
         shape = _shape(original.scheduled, original.verify)
         history = self.elapsed.get(shape, ())
         if len(history) < 8:
+            self.record_gate("target_shape_history")
             return None
         end = now + median(history)
         alternatives, actions = [], []
@@ -146,6 +154,7 @@ class MixedVerifyBudget:
                          for r in plan.verify]
             if any(tokens <= 0 for _, _, tokens in delivered):
                 if plan is original:
+                    self.record_gate("baseline_without_output")
                     return None
                 continue
             delivered.extend((r, end, 1) for r in plan.fresh)
@@ -153,6 +162,7 @@ class MixedVerifyBudget:
             actions.append(Outcome(end, tuple(delivered)))
 
         if len(actions) < 2:
+            self.record_gate("no_priced_alternative")
             return None
         best, *values = assess_same_end(states, self.budget, now, actions, rates)
         winner = None

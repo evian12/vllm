@@ -48,6 +48,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_target_coalesce',
     'target_ready_select',
     'p2_ready_progress_handoff',
+    'p2_mixed_verify_budget_gate',
     'p2_mixed_verify_budget_compared',
     'p2_mixed_verify_budget_choice',
     'p2_mixed_verify_budget_reordered',
@@ -89,6 +90,10 @@ def emit(event, **data):
     # unchanged and remains the default for correctness audits.
     if (os.getenv('CDB_AV_LOW_LOG', '0') == '1'
             and os.getenv('CDB_AV_REFILL_TRACE', '0') != '1'):
+        if event == "p2_mixed_verify_budget_gate":
+            # Include the reasons in regular checkpoints without moving their cadence.
+            _LOW_LOG_COUNTS[f"{event}:{data['reason']}"] += 1
+            return
         if event in _REFILL_SUMMARY_EVENTS or event == "p2_target_work_shadow":
             key = event
             if event == "p2_target_work_shadow":
