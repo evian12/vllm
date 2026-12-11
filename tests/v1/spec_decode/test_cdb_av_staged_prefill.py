@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+from vllm.v1.spec_decode.cdb_av_staged_prefill import (
+    DraftHolding,
+    cohort_room,
+    project_first_draft,
+)
+
+
+def test_first_draft_waits_for_the_same_finisher_or_minimum_reclaim():
+    claims = [
+        KVClaim("pin", 4, 6, 9, 9),
+        KVClaim("ready", 6, 12, 12, 20),
+        KVClaim("carry", 6, 12, 12, 20),
+        KVClaim("new", 0, 0, 9, 16),
+    ]
+    holdings = [
+        DraftHolding("ready", "ready", 170, 20, 8),
+        DraftHolding("carry", "carry", 120, 10, 3),
+        DraftHolding("pin", "ready", 96, 1, 2),
+    ]
+    proof = project_first_draft(
+        (24, 12), claims, "new", target=9, draft=14, margin=2,
+        progress="pin", holdings=holdings, block=16)
+    assert proof["target_order"][0] == "pin"
+    assert not proof["first_draft_order"]
+    assert proof["draft_deficit_pages"] == 2
+    assert proof["after_finisher_free"] == (28, 18)
+    assert proof["after_finisher_order"][0] == "new"
+    ready, carry = proof["reclaim"]
+    assert (ready["id"], carry["id"]) == ("ready", "carry")
+    assert ready["released_pages"] == carry["released_pages"] == 7
+    assert ready["restore_kv_inputs_upper"] == 90
+    assert carry["restore_kv_inputs_upper"] == 40
+    assert set(ready["order"]) == set(c.request_id for c in claims)
+    assert ready["order"][0] == "pin"
+    assert claims[1].draft == 12
+
+
+def test_margin_only_does_not_trigger_draft_reclaim():
+    claims = [KVClaim("pin", 3, 3, 3, 3), KVClaim("new", 0, 0, 7, 10)]
+    proof = project_first_draft(
+        (12, 11), claims, "new", target=7, draft=10, margin=2,
+        progress="pin", holdings=[], block=16)
+    assert proof["target_order"] and proof["draft_fits_physical"]
+    assert proof["draft_deficit_with_margin_pages"] == 1
+    assert proof["first_draft_order"] is None and proof["reclaim"] == []
+    assert proof["after_finisher_order"] == ("new",)
+
+
+def test_shadow_preserves_the_actual_fifo_rejection():
+    resident = SimpleNamespace(
+        request_id="pin", max_tokens=900, num_output_tokens=54,
+        num_prompt_tokens=16)
+    newcomer = SimpleNamespace(
+        request_id="new", max_tokens=120, num_output_tokens=0,
+        num_prompt_tokens=16)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = SimpleNamespace(
+        running=[resident], max_num_running_reqs=4, num_lookahead_tokens=8,
+        max_model_len=1024, kv_cache_manager=SimpleNamespace(
+            block_pool=SimpleNamespace(get_num_free_blocks=lambda: 80)))
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = SimpleNamespace(get_num_free_blocks=lambda: 14)
+    queue._preserve_prefill_kv_headroom = True
+    queue._staged_prefill_shadow = True
+    queue._kv_progress_request_id = "pin"
+    queue.block_size = 16
+    queue.max_k = 8
+    claims = [KVClaim("pin", 6, 4, 59, 58), KVClaim("new", 0, 0, 10, 9)]
+    queue._safe_kv_claims = lambda request: claims
+    queue._observe_staged_prefill = Mock()
+    assert not queue.target_allocation_fits_kv(newcomer, 16, computed=0, lookahead=0)
+    queue._observe_staged_prefill.assert_called_once_with(newcomer, claims, (80, 14), 1, 16)
+    assert cohort_room(
+        (80, 14), claims, (resident, newcomer), block=16, context=1024,
+        k=8, lookahead=8) == ((63, -4), 120)

@@ -1140,6 +1140,64 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
         return True
 
+    def _observe_staged_prefill(self, request, claims, free, target, count):
+        from vllm.v1.spec_decode.cdb_av_staged_prefill import (
+            DraftHolding, cohort_room, project_first_draft,
+        )
+
+        if count != request.num_prompt_tokens:
+            logger.info("[CDB_STAGED_PREFILL] %s", json.dumps(dict(
+                event="partial_prefill", id=request.request_id,
+                at_ns=time.monotonic_ns(), count=count)))
+            return
+        block = self.block_size
+        context = self.s.max_model_len
+        margin = 2 * self.s.max_num_running_reqs
+        members = (*self.s.running, request)
+        room, horizon = cohort_room(
+            free, claims, members, block=block, context=context, k=self.max_k,
+            lookahead=self.s.num_lookahead_tokens, margin=margin)
+        assert min(room) < margin
+        draft = (min(count + 1 + self.max_k, context) + block - 1) // block
+        pin = self._live_progress_id(claims)
+        holdings = []
+        for resident, claim in zip(self.s.running, claims[:-1], strict=True):
+            rid = resident.request_id
+            if not claim.draft or rid in self.inflight or rid == pin:
+                continue
+            blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
+            if any(b.is_null or b.ref_cnt != 1 for b in blocks):
+                continue
+            ready = self.ready.get(rid)
+            carry = self.carry.get(rid)
+            if ready is not None and rid in self.cached_leases:
+                candidates = len(ready["tokens"])
+                phase = "ready"
+                valid_inputs = ready["context_tokens"] + candidates - 1
+            elif carry is not None and rid in self.leases and carry["progress"]:
+                candidates = len(carry["tokens"])
+                phase = "carry"
+                valid_inputs = carry.get("prefill_cursor", carry["next_position"])
+            elif rid in self.cached_leases and ready is carry is None:
+                candidates = 0
+                phase = "parked"
+                valid_inputs = resident.num_tokens
+            else:
+                continue
+            holdings.append(DraftHolding(
+                rid, phase, min(valid_inputs, claim.draft * block),
+                resident.max_tokens - resident.num_output_tokens, candidates))
+        proof = project_first_draft(
+            free, claims, request.request_id, target=target, draft=draft,
+            margin=margin, progress=pin, holdings=holdings, block=block)
+        logger.info("[CDB_STAGED_PREFILL] %s", json.dumps(dict(
+            event="cohort_reject", id=request.request_id, at_ns=time.monotonic_ns(),
+            wall_s=time.time(), prompt_tokens=count,
+            window=self.window, free=free, target=target, first_draft=draft,
+            cohort_room_before_margin=room, horizon=horizon, margin=margin,
+            pin=pin, active_carry=len(self.carry), ready=len(self.ready),
+            resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1170,6 +1228,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
                     and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
+                if getattr(self, "_staged_prefill_shadow", False):
+                    self._observe_staged_prefill(
+                        request, claims, (target_free, draft_free),
+                        max(0, pages - claim.target), num_new_tokens)
                 return False
             order = progress_after_growth(
                 target_free, draft_free, claims, request.request_id,
@@ -1389,6 +1451,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
+        self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (
@@ -1444,8 +1507,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def discard_cached(self,ids,reason):
         if not ids:return
+        observe = getattr(self, "_staged_prefill_shadow", False)
+        if observe:
+            start_ns = time.monotonic_ns()
         ack=self.rpc('drop',{'ids':ids})
         if ack['dropped']!=ids:raise RuntimeError('Cache drop acknowledgement mismatch')
+        if observe:
+            ack_ns = time.monotonic_ns()
+            released = {}
         for rid in ids:
             # Keep the cache ownership record until validation and allocator
             # release both succeed. This makes failed cleanup retryable/auditable.
@@ -1456,6 +1525,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.cached_leases.pop(rid)
             self.commits.pop(rid,None)
             emit('reuse_lease_release',req_id=rid,reason=reason,blocks=[b.block_id for b in bs])
+            if observe:
+                released[rid] = len(bs)
+        if observe:
+            logger.info("[CDB_STAGED_PREFILL] %s", json.dumps(dict(
+                event="natural_cached_release", reason=reason,
+                at_ns=time.monotonic_ns(), ack_ns=ack_ns, rpc_start_ns=start_ns,
+                released=released, draft_free=self.draft_pool.get_num_free_blocks())))
 
     def reconcile(self):
         super().reconcile()
