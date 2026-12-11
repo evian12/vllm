@@ -1164,39 +1164,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ready_pages = []
         for resident, claim in zip(self.s.running, claims[:-1], strict=True):
             rid = resident.request_id
-            if not claim.draft or rid in self.inflight or rid == pin:
-                continue
-            blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
-            if any(b.is_null or b.ref_cnt != 1 for b in blocks):
-                continue
             ready = self.ready.get(rid)
-            carry = self.carry.get(rid)
-            if ready is not None and rid in self.cached_leases:
-                candidates = len(ready["tokens"])
-                phase = "ready"
-                valid_inputs = ready["context_tokens"] + candidates - 1
-            elif carry is not None and rid in self.leases and carry["progress"]:
-                candidates = len(carry["tokens"])
-                phase = "carry"
-                valid_inputs = carry.get("prefill_cursor", carry["next_position"])
-            elif rid in self.cached_leases and ready is carry is None:
-                candidates = 0
-                phase = "parked"
-                valid_inputs = resident.num_tokens
-            else:
+            if (ready is None or not claim.draft or rid == pin
+                    or rid in self.inflight or rid in self.leases):
                 continue
-            valid_inputs = min(valid_inputs, claim.draft * block)
-            confirmed_inputs = min(
-                valid_inputs, ready["context_tokens"] if ready is not None else resident.num_tokens)
-            if phase == "ready":
-                prefix, candidate, unused = draft_page_partition(
-                    claim.draft, valid_inputs, confirmed_inputs, block)
-                ready_pages.append(dict(
-                    id=rid, prefix_pages=prefix, candidate_only_pages=candidate,
-                    unused_reserved_pages=unused, candidate_tokens=candidates))
+            blocks = self.cached_leases.get(rid)
+            if not blocks or any(b.is_null or b.ref_cnt != 1 for b in blocks):
+                continue
+            candidates = len(ready["tokens"])
+            confirmed = ready["context_tokens"]
+            valid = confirmed + candidates - 1
+            prefix, candidate, unused = draft_page_partition(claim.draft, valid, confirmed, block)
+            ready_pages.append(dict(
+                id=rid, prefix_pages=prefix, candidate_only_pages=candidate,
+                unused_reserved_pages=unused, candidate_tokens=candidates))
             holdings.append(DraftHolding(
-                rid, phase, valid_inputs, resident.max_tokens - resident.num_output_tokens,
-                candidates, confirmed_inputs))
+                rid, "ready", valid, resident.max_tokens - resident.num_output_tokens,
+                candidates, confirmed))
         proof = project_first_draft(
             free, claims, request.request_id, target=target, draft=draft,
             margin=margin, progress=pin, holdings=holdings, block=block)
