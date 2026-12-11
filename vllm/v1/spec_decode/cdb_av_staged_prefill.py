@@ -13,6 +13,16 @@ class DraftHolding:
     valid_inputs_upper: int
     remaining_output: int
     candidate_tokens: int
+    confirmed_inputs: int | None = None
+
+
+def draft_page_partition(held_pages, valid_inputs, confirmed_inputs, block):
+    """Count distinct full physical pages at the end of a Draft block table."""
+    if not 0 <= confirmed_inputs <= valid_inputs <= held_pages * block or block <= 0:
+        raise ValueError("Draft KV coverage exceeds its physical page table")
+    confirmed_pages = (confirmed_inputs + block - 1) // block
+    materialized_pages = (valid_inputs + block - 1) // block
+    return confirmed_pages, materialized_pages - confirmed_pages, held_pages - materialized_pages
 
 
 def cohort_room(free, claims, members, *, block, context, k, lookahead):
@@ -92,14 +102,24 @@ def project_first_draft(free, claims, newcomer, *, target, draft, margin,
                 right = middle
             else:
                 left = middle + 1
-        restoration = max(0, victim.valid_inputs_upper - (held.draft - left) * block)
+        retained = held.draft - left
+        restoration = max(0, victim.valid_inputs_upper - retained * block)
+        confirmed = (victim.valid_inputs_upper if victim.confirmed_inputs is None
+                     else victim.confirmed_inputs)
+        prefix_pages, candidate_pages, unused_pages = draft_page_partition(
+            held.draft, victim.valid_inputs_upper, confirmed, block)
         result["reclaim"].append(dict(
             id=rid, phase=victim.phase, released_pages=left,
-            retained_pages=held.draft-left, candidate_tokens=victim.candidate_tokens,
+            retained_pages=retained, candidate_tokens=victim.candidate_tokens,
+            complete_candidate_only_pages=candidate_pages,
+            unused_reserved_pages=unused_pages,
+            max_pages_preserving_confirmed_prefix=candidate_pages + unused_pages,
+            confirmed_prefix_pages_released=max(0, prefix_pages - retained),
             restore_kv_inputs_upper=restoration,
             remaining_output=victim.remaining_output, order=prove_release(left)))
     rank = {"ready": 0, "carry": 1, "parked": 2}
     result["reclaim"].sort(key=lambda row: (
-        rank[row["phase"]], row["restore_kv_inputs_upper"],
+        rank[row["phase"]], row["confirmed_prefix_pages_released"] > 0,
+        row["restore_kv_inputs_upper"],
         -row["remaining_output"], row["id"]))
     return result

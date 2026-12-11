@@ -1142,7 +1142,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _observe_staged_prefill(self, request, claims, free, target, count):
         from vllm.v1.spec_decode.cdb_av_staged_prefill import (
-            DraftHolding, cohort_room, project_first_draft,
+            DraftHolding, cohort_room, draft_page_partition, project_first_draft,
         )
 
         if count != request.num_prompt_tokens:
@@ -1161,6 +1161,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         draft = (min(count + 1 + self.max_k, context) + block - 1) // block
         pin = self._live_progress_id(claims)
         holdings = []
+        ready_pages = []
         for resident, claim in zip(self.s.running, claims[:-1], strict=True):
             rid = resident.request_id
             if not claim.draft or rid in self.inflight or rid == pin:
@@ -1184,9 +1185,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 valid_inputs = resident.num_tokens
             else:
                 continue
+            valid_inputs = min(valid_inputs, claim.draft * block)
+            confirmed_inputs = min(
+                valid_inputs, ready["context_tokens"] if ready is not None else resident.num_tokens)
+            if phase == "ready":
+                prefix, candidate, unused = draft_page_partition(
+                    claim.draft, valid_inputs, confirmed_inputs, block)
+                ready_pages.append(dict(
+                    id=rid, prefix_pages=prefix, candidate_only_pages=candidate,
+                    unused_reserved_pages=unused, candidate_tokens=candidates))
             holdings.append(DraftHolding(
-                rid, phase, min(valid_inputs, claim.draft * block),
-                resident.max_tokens - resident.num_output_tokens, candidates))
+                rid, phase, valid_inputs, resident.max_tokens - resident.num_output_tokens,
+                candidates, confirmed_inputs))
         proof = project_first_draft(
             free, claims, request.request_id, target=target, draft=draft,
             margin=margin, progress=pin, holdings=holdings, block=block)
@@ -1196,6 +1206,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             window=self.window, free=free, target=target, first_draft=draft,
             cohort_room_before_margin=room, horizon=horizon, margin=margin,
             pin=pin, active_carry=len(self.carry), ready=len(self.ready),
+            ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
     def target_allocation_fits_kv(self, request, num_new_tokens, *,

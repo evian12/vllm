@@ -80,3 +80,36 @@ def test_shadow_preserves_the_actual_fifo_rejection():
     assert cohort_room(
         (80, 14), claims, (resident, newcomer), block=16, context=1024,
         k=8, lookahead=8) == ((63, -4), 120)
+
+
+def test_eight_ready_tokens_do_not_imply_a_separate_candidate_page():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import draft_page_partition
+
+    # L=25, K=8. Only seven candidates have Draft KV. They fill the
+    # existing prefix page exactly. The separately reserved page is unused.
+    assert draft_page_partition(3, 25 + 8 - 1, 25, 16) == (2, 0, 1)
+    assert draft_page_partition(2, 25 + 8 - 1, 25, 16) == (2, 0, 0)
+    # Move the prefix one token. The last materialized candidate now spills.
+    assert draft_page_partition(3, 26 + 8 - 1, 26, 16) == (2, 1, 0)
+    # Aligned confirmed prefix: even one materialized candidate opens a page.
+    assert draft_page_partition(3, 32 + 2 - 1, 32, 16) == (2, 1, 0)
+
+
+def test_ready_with_real_suffix_page_ranks_ahead_even_with_fewer_candidates():
+    claims = [
+        KVClaim("pin", 4, 6, 4, 6),
+        KVClaim("shared", 4, 2, 4, 3),
+        KVClaim("separate", 4, 2, 4, 3),
+        KVClaim("new", 0, 0, 4, 7),
+    ]
+    proof = project_first_draft(
+        (12, 6), claims, "new", target=4, draft=7, margin=0, progress="pin",
+        holdings=[
+            DraftHolding("shared", "ready", 32, 10, 8, 25),
+            DraftHolding("separate", "ready", 17, 10, 2, 16),
+        ], block=16)
+    separate, shared = proof["reclaim"]
+    assert separate["candidate_tokens"] < shared["candidate_tokens"]
+    assert separate["id"] == "separate" and separate["released_pages"] == 1
+    assert separate["confirmed_prefix_pages_released"] == 0
+    assert shared["id"] == "shared" and shared["confirmed_prefix_pages_released"] == 1
