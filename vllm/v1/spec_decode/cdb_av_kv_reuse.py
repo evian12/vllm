@@ -943,6 +943,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or request.num_tokens + progress + 2 > self.s.max_model_len
                     or not self.draft_allocation_fits_kv(request, 0)):
                 continue
+            if (getattr(self, "_draft_on_demand", False)
+                    and request.num_tokens - 1 + progress >= len(self.leases[rid]) * self.block_size):
+                continue
             self._draft_extension_pending = (tuple(ticket), self._draft_extension_snapshot())
             return
 
@@ -1555,8 +1558,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
-        if self._draft_on_demand and self._draft_extension_enabled:
-            raise ValueError("On-demand Draft pages and Draft Extension require separate trials")
         if self._draft_extension_enabled and (
                 not self.progress_kv_enabled
                 or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
@@ -2133,12 +2134,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         on_demand = operation == "step" and getattr(self, "_draft_on_demand", False)
         page_plan = None
         if on_demand:
-            if payload:
-                raise RuntimeError("On-demand Draft pages cannot be combined with Draft Extension")
             rows = self._prepare_next_draft_pages()
             if rows:
                 page_plan = dict(window=self.window, step=self._p3_steps, rows=rows)
-                payload = dict(draft_page_plan=page_plan)
+                payload = dict(payload or {}, draft_page_plan=page_plan)
+                if any(row[-1] is None for row in rows):
+                    # Early READY may remove the normal row whose existing
+                    # forward made optional extension worthwhile.
+                    payload.pop("draft_extension", None)
         started = time.monotonic() if measure_step else 0
         result=super().rpc(operation,payload)
         if on_demand:
