@@ -2,6 +2,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
@@ -151,3 +152,87 @@ def test_live_donor_must_be_ready_in_current_worker_step(monkeypatch):
             session.trim_ready_pages("r", "fp", None, [3], 0,
                                      window=2, step=step, candidate_count=2)
     sync.assert_not_called()
+
+
+@pytest.mark.parametrize("has_peer,target_fits,bad_ack", [
+    (True, True, False), (True, True, True), (True, False, False), (False, True, False)])
+def test_temporary_page_is_returned_before_another_operation(has_peer, target_fits, bad_ack):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._model_domain_pool = DraftDomainBlockPool(11, False, 16)
+    queue._kv_reservation_policy = "domain_refill"
+    pool = queue.draft_pool
+    receiver, peer = pool.get_new_blocks(2)
+    queue.leases = {"receiver": [receiver], "peer": [peer]}
+    queue.block_size, queue.max_k, queue.window, queue._p3_steps = 16, 8, 3, 3
+    queue._demand_draft_progress = (3, {"receiver": 3, **({"peer": 3} if has_peer else {})})
+    queue._verify_cache_debt = {"receiver": 1}
+    context = {"context_tokens": 14, "fingerprint": "fp"}
+    queue.contexts = {"receiver": {"context": context}}
+    queue._window_ready_trims, queue.history_pages = {}, set()
+    request = NS(num_tokens=14, max_tokens=32, num_output_tokens=4, num_computed_tokens=12)
+    queue.s = NS(requests={"receiver": request, "peer": NS(num_tokens=10)}, max_model_len=128,
+                 max_num_running_reqs=4, max_num_scheduled_tokens=24)
+    queue.draft_allocation_fits_kv = Mock(return_value=False)
+    queue._fund_blocked_resident_draft = Mock(return_value=False)
+    queue.target_allocation_fits_kv = Mock(return_value=target_fits)
+    temporary = {}
+    row, = queue._prepare_next_draft_pages(temporary)
+    if not (has_peer and target_fits):
+        assert row == ("receiver", 16, [receiver.block_id], None)
+        assert not temporary and pool.get_num_free_blocks() == 8
+        return
+    queue.target_allocation_fits_kv.assert_called_once_with(request, 6, lookahead=0)
+    assert temporary == {"request": "receiver", "page": row[-1], "kv_valid_upto": 16, "count": 4}
+    assert pool.get_num_free_blocks() == 7
+    tokens = [17, 18, 19, 20]
+    status = {"window": 3, "steps_completed": 4, "ready_req_ids": ["receiver"],
+              "active_req_ids": ["peer"], "progress": {"receiver": 4},
+              "temporary_draft_ack": {"request": "receiver", "page": row[-1],
+                                      "kv_valid_upto": 16, "fingerprint": "fp", "tokens": tokens}}
+    if bad_ack:
+        status["temporary_draft_ack"]["page"] += 1
+        with pytest.raises(RuntimeError, match="ownership acknowledgement"):
+            queue._settle_temporary_draft_page(temporary, status)
+        assert pool.get_num_free_blocks() == 7 and len(queue.leases["receiver"]) == 2
+        return
+    queue._settle_temporary_draft_page(temporary, status)
+    assert pool.get_num_free_blocks() == 8 and queue.leases["receiver"] == [receiver]
+    record = {"req_id": "receiver", **context, "tokens": tokens}
+    queue._publish_window_ready_trims({"records": [record]})
+    assert record["kv_valid_upto"] == 16 and record["packed_ready_recovery"]
+
+
+def test_worker_temporary_page_writes_once_and_becomes_ready(monkeypatch):
+    session = ReuseDraftSession.__new__(ReuseDraftSession)
+    session.window, session.steps_completed, session.block_size = 3, 3, 16
+    session.p = NS(device=torch.device("cpu"))
+    session.horizon, session.capacity = None, 4
+    session.initialized, session.done = True, False
+    session.policy, session._draft_stage_pending = "manual", None
+    session.cached, session.suspended, session.pending_prefill = {}, {}, []
+    session.active = ["receiver", "peer"]
+    session.members = {}
+    for rid, length, page in (("receiver", 14, 3), ("peer", 10, 4)):
+        prefix, tokens = list(range(length)), [17, 18, 19]
+        session.members[rid] = dict(
+            req_id=rid, context_tokens=length, prefix=prefix, cap=8, source="target_first",
+            fingerprint="fp", blocks=[page], draft_on_demand=True, ready=False, progress=3,
+            next_position=length + 2, next_token=19, tokens=tokens,
+            kv_inputs=prefix + tokens[:-1])
+    monkeypatch.setattr("torch.cuda.current_stream", Mock(return_value=Mock()))
+    session._metadata = Mock(return_value=NS())
+    session._forward = Mock(return_value=torch.tensor([[0., 1.], [1., 0.]]))
+    plan = dict(window=3, step=3, rows=[("receiver", 16, [3], 5)], temporary="receiver")
+    session.pending_prefill = [object()]
+    with pytest.raises(RuntimeError, match="requires another backed Decode row"):
+        session.step(draft_page_plan=plan)
+    assert session.members["receiver"]["blocks"] == [3]
+    session.pending_prefill = []
+    status = session.step(draft_page_plan=plan)
+    assert status["ready_req_ids"] == status["newly_completed_req_ids"] == ["receiver"]
+    assert status["active_req_ids"] == ["peer"] and status["page_limited_ready"] == ["receiver"]
+    assert status["temporary_draft_ack"] == {
+        "request": "receiver", "page": 5, "kv_valid_upto": 16, "fingerprint": "fp",
+        "tokens": [17, 18, 19, 1]}
+    assert session.members["receiver"]["blocks"] == [3]
+    assert session._forward.call_count == 1

@@ -1031,6 +1031,8 @@ class RefillSession:
                 k_actual[rid] = m['progress']
 
                 reason = get_k_stop_reason(m['progress'], m['cap'], stop)
+                if m.pop('stop_after_temporary_page', False):
+                    reason = reason or 'draft_temporary_page'
                 extension_ready_at = m.pop('extension_ready_at', None)
                 if reason is not None or extension_ready_at is not None:
                     reason = reason or 'extension_step'

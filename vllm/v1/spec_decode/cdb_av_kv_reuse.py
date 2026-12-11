@@ -725,6 +725,7 @@ class ReuseDraftSession(PersistentDraftSession):
         owned.update(block for member in self.cached.values() for block in member["blocks"])
         owned.update(block for member in self.suspended.values() for block in member["blocks"])
         ids = set()
+        temporary = plan.get("temporary")
         for rid, position, old, new in plan["rows"]:
             member = self.members.get(rid)
             if (rid in ids or rid not in self.active or member is None
@@ -736,6 +737,11 @@ class ReuseDraftSession(PersistentDraftSession):
             ids.add(rid)
             if new is not None:
                 owned.add(new)
+        if temporary is not None:
+            receivers = [rid for rid, _, _, new in plan["rows"] if new is not None]
+            if (temporary not in receivers or self.pending_prefill
+                    or not any(rid not in ids for rid in self.active)):
+                raise RuntimeError("Temporary Draft page requires another backed Decode row")
 
         stopped = []
         for rid, position, _, new in plan["rows"]:
@@ -752,9 +758,12 @@ class ReuseDraftSession(PersistentDraftSession):
                      k_actual=member["progress"])
             else:
                 member["blocks"].append(new)
+                if rid == temporary:
+                    member["stop_after_temporary_page"] = True
         return stopped
 
     def step(self, draft_extension=None, draft_page_plan=None):
+        temporary = draft_page_plan.get("temporary") if draft_page_plan is not None else None
         stopped = self._apply_draft_page_plan(draft_page_plan) if draft_page_plan is not None else []
         if draft_extension is not None:
             draft_extension = tuple(draft_extension)
@@ -806,6 +815,21 @@ class ReuseDraftSession(PersistentDraftSession):
         for rid, (_, token) in decode_inputs.items():
             self.members[rid]['kv_inputs'].append(token)
 
+        if temporary is not None:
+            member = self.members[temporary]
+            if (temporary not in status["newly_completed_req_ids"]
+                    or not member["ready"] or temporary in self.active):
+                raise RuntimeError("Temporary Draft page escaped its forward")
+            # The parent has already waited for the sampled logits on this stream.
+            page = member["blocks"].pop()
+            valid = len(member["blocks"]) * self.block_size
+            if len(member["kv_inputs"]) != valid + 1:
+                raise RuntimeError("Temporary Draft page wrote more than one position")
+            member["kv_valid_upto"] = valid
+            status["temporary_draft_ack"] = dict(
+                request=temporary, page=page, kv_valid_upto=valid,
+                fingerprint=member["fingerprint"], tokens=list(member["tokens"]))
+
         # Prefill rows now have valid KV through end-1. Only now clear any stale
         # old suffix beyond end; never zero slots before the forward that rewrites
         # the accepted-prefix extension.
@@ -832,12 +856,13 @@ class ReuseDraftSession(PersistentDraftSession):
             self._fresh_extension_offers = tuple(
                 (rid, self.window, self.steps_completed, status['progress'][rid])
                 for rid in status['newly_completed_req_ids']
-                if rid != extended_id
+                if rid != extended_id and rid != temporary
                 and 0 < status['progress'][rid] < self.members[rid]['cap'])
             status['draft_extension_offers'] = self._fresh_extension_offers
         if stopped:
             status["newly_completed_req_ids"].extend(stopped)
-            status["page_limited_ready"] = stopped
+        if stopped or temporary is not None:
+            status["page_limited_ready"] = stopped if temporary is None else [*stopped, temporary]
         if draft_page_plan is not None:
             status["draft_pages_ack"] = draft_page_plan["rows"]
         if getattr(self, "_draft_boundary_delivery", False):
@@ -2393,6 +2418,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._packed_ready_recovery = is_enabled("CDB_AV_PACKED_READY_RECOVERY")
         self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
         self._same_window_ready_funding = is_enabled("CDB_AV_SAME_WINDOW_READY_FUNDING")
+        self._temporary_draft_page = is_enabled("CDB_AV_TEMPORARY_DRAFT_PAGE")
         self._window_ready_trims = {}
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
@@ -2460,6 +2486,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._same_window_ready_funding and (not self._draft_on_demand
                                                or not self._joint_reclaim_batch):
             raise ValueError("Same-window READY funding requires on-demand Draft and joint reclaim")
+        if self._temporary_draft_page and (not self._draft_on_demand
+                                           or not self._joint_reclaim_batch):
+            raise ValueError("Temporary Draft pages require on-demand Draft and joint reclaim")
         if self._packed_ready_recovery and (
                 not self._resident_draft_funding or not self.online_phase_enabled
                 or not self._uses_mixed_prefill or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3144,7 +3173,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 record["packed_ready_recovery"] = True
         trims.clear()
 
-    def _prepare_next_draft_pages(self):
+    def _prepare_next_draft_pages(self, temporary=None):
         previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         if previous_window != self.window:
             progress = {rid: state["progress"] for rid, state in self.carry.items()}
@@ -3184,7 +3213,56 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.history_pages.add(block.block_id)
                 replacement = block.block_id
             plan.append((rid, position, old, replacement))
+        if (temporary is not None and backed_peer and previous_window == self.window
+                and self.draft_pool.get_num_free_blocks() > 0):
+            for index, (rid, position, old, replacement) in enumerate(plan):
+                if replacement is not None:
+                    continue
+                request = self.s.requests[rid]
+                count = progress[rid]
+                # Pay only for a candidate the following exact Verify can use.
+                query = count + 2 + self._verify_cache_debt.get(rid, 0)
+                if (request.max_tokens - request.num_output_tokens <= count + 1
+                        or request.num_computed_tokens + query > self.s.max_model_len - 1
+                        or query > self.s.max_num_scheduled_tokens
+                        or self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs < 2
+                        or not self.target_allocation_fits_kv(request, query, lookahead=0)):
+                    continue
+                block, = self.draft_pool.get_new_blocks(1)
+                self.leases[rid].append(block)
+                self.history_pages.add(block.block_id)
+                plan[index] = rid, position, old, block.block_id
+                temporary.update(request=rid, page=block.block_id, kv_valid_upto=position,
+                                 count=count + 1)
+                break
         return plan
+
+    def _settle_temporary_draft_page(self, expected, status):
+        rid = expected["request"]
+        context = self.contexts[rid]["context"]
+        ack = status.get("temporary_draft_ack") or {}
+        tokens = ack.get("tokens")
+        if (status["window"] != self.window or status["steps_completed"] != self._p3_steps + 1
+                or rid not in status["ready_req_ids"] or rid in status["active_req_ids"]
+                or status["progress"].get(rid) != expected["count"]
+                or not isinstance(tokens, list) or len(tokens) != expected["count"]
+                or any(type(token) is not int or token < 0 for token in tokens)):
+            raise RuntimeError("Invalid temporary Draft page acknowledgement")
+        valid = expected["kv_valid_upto"]
+        proof = dict(request=rid, page=expected["page"], kv_valid_upto=valid,
+                     fingerprint=context["fingerprint"], tokens=tokens)
+        blocks = self.leases[rid]
+        if (ack != proof or blocks[-1].block_id != expected["page"]
+                or (len(blocks) - 1) * self.block_size != valid):
+            raise RuntimeError("Temporary Draft page ownership acknowledgement mismatch")
+        self.draft_pool.validate_owned(blocks[-1:])
+        self.draft_pool.free_blocks(blocks[-1:])
+        blocks.pop()
+        self._window_ready_trims[rid] = {
+            **context, "tokens": tokens, "kv_valid_upto": valid, "packed_ready_recovery": True}
+        logger.info("[CDB_TEMPORARY_DRAFT_PAGE_RETURN] %s", json.dumps(dict(
+            request=rid, page=expected["page"], k_actual=len(tokens), window=self.window,
+            step=self._p3_steps + 1, recovery_inputs=1)))
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
@@ -3502,11 +3580,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         measure_step = operation == "step" and deadline is not None
         on_demand = operation == "step" and getattr(self, "_draft_on_demand", False)
         same_window_funding = getattr(self, "_same_window_ready_funding", False)
+        temporary_draft = getattr(self, "_temporary_draft_page", False)
+        temporary = None
         page_plan = None
         if on_demand:
-            rows = self._prepare_next_draft_pages()
+            if temporary_draft and not getattr(self, "_draft_prefill_pending", False):
+                temporary = {}
+            rows = (self._prepare_next_draft_pages() if temporary is None
+                    else self._prepare_next_draft_pages(temporary))
             if rows:
                 page_plan = dict(window=self.window, step=self._p3_steps, rows=rows)
+                if temporary:
+                    page_plan["temporary"] = temporary["request"]
                 payload = dict(payload or {}, draft_page_plan=page_plan)
                 if any(row[-1] is None for row in rows):
                     # Early READY may remove the normal row whose existing
@@ -3543,12 +3628,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if page_plan is not None:
                 if result.get("draft_pages_ack") != page_plan["rows"]:
                     raise RuntimeError("Draft page plan acknowledgement mismatch")
+                if temporary:
+                    self._settle_temporary_draft_page(temporary, result)
                 stopped = sum(row[-1] is None for row in rows)
                 logger.info("[CDB_DRAFT_ON_DEMAND] %s", json.dumps(dict(
                     window=self.window, rows=[dict(id=r, position=p, page=b) for r,p,_,b in rows],
                     stops=stopped)))
             self._demand_draft_progress = (
                 self.window, {rid: result["progress"][rid] for rid in result["active_req_ids"]})
+            if temporary_draft:
+                self._draft_prefill_pending = result.get("prefill_pending", False)
             if same_window_funding:
                 if result["window"] != self.window or result["steps_completed"] != self._p3_steps + 1:
                     raise RuntimeError("Stale Worker step for same-window READY funding")
@@ -3557,7 +3646,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                        for rid, count in ready.items()):
                     raise RuntimeError("Invalid Worker READY candidates for Draft funding")
                 self._window_ready_counts = self.window, self._p3_steps + 1, ready
-        if operation == "boundary" and same_window_funding and self._window_ready_trims:
+        if (operation == "boundary" and (same_window_funding or temporary_draft)
+                and self._window_ready_trims):
             self._publish_window_ready_trims(result)
 
         if (measure_step and not result.get("prefill_pending")
@@ -3570,6 +3660,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     f'Incomplete Worker Prepare acknowledgement: expected={expected}, '
                     f'prepared={result.get("prepared")}'
                 )
+            if temporary_draft and expected:
+                self._draft_prefill_pending = True
             if priced:
                 for rid in self._first_target_commit.keys() & set(expected):
                     self._first_draft_started[rid] = (
