@@ -132,3 +132,24 @@ def test_ready_shared_page_restore_charges_only_verified_suffix_inputs():
     assert ready_rebuild_query(25, 8, 8, 1, 16) == (2, 18)
     assert ready_rebuild_query(25, 8, 8, 2, 16) == (2, 2)
     assert ready_rebuild_query(26, 8, 8, 2, 16) == (2, 3)
+
+
+def test_joint_reclaim_recovers_a_previously_failed_target_order():
+    # Target has ample slack; the old pre-transfer order failed on Draft.
+    claims = [KVClaim("pin", 2, 1, 4, 8), KVClaim("r", 5, 12, 9, 14),
+              KVClaim("new", 0, 0, 4, 4)]
+    proof = project_first_draft((18, 3), claims, "new", target=3, draft=4,
+        margin=2, progress="pin", holdings=[DraftHolding("r","ready",180,40,2)], block=16)
+    assert proof["target_order"] is None and proof["reclaim"][0]["order"][0]=="pin"
+
+
+def test_joint_resident_funding_checks_both_successor_verifies():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_funding_plan
+    claims = [KVClaim("pin",2,2,5,8), KVClaim("r",4,3,8,8),
+              KVClaim("d1",4,4,8,8), KVClaim("d2",4,4,8,8)]
+    offers = [("d1",1,0),("d2",1,0)]
+    plan = ready_funding_plan((9,8), claims,"r",2, offers,margin=2,progress="pin",target_growth=1)
+    assert plan == (("d1",3),("d2",3))
+    assert not ready_funding_plan((5,8), claims,"r",2, offers,margin=2,progress="pin",target_growth=1)
+    assert not ready_funding_plan((9,10), claims,"r",2,offers,margin=2,progress="pin")
+    assert not ready_funding_plan((9,8), claims,"r",2,[("pin",2,0)],margin=2,progress="pin")

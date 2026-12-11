@@ -646,7 +646,12 @@ class ReuseDraftSession(PersistentDraftSession):
         # requests without audit leases use the mixed Prefill+Decode path.
         if any(plan.get('audit_blocks') for plan in plans):
             return self._prepare_legacy(plans, requests)
-        return self._prepare_mixed(plans, requests)
+        result = self._prepare_mixed(plans, requests)
+        for plan in plans:
+            if plan.get('ready_funded') or 'kv_valid_upto' in (plan.get('commit') or {}):
+                self.members[plan['req_id']]['funding_trace'] = (
+                    'receiver' if plan.get('ready_funded') else 'restored_donor')
+        return result
 
     def _continue_long_prefill(self):
         """Advance one KV-only chunk without consuming a proposal token."""
@@ -729,6 +734,12 @@ class ReuseDraftSession(PersistentDraftSession):
 
         # Parent executes one packed forward and updates token/progress state.
         status = super().step()
+        for _, start, end, _, rid, _ in pending:
+            role = self.members[rid].pop('funding_trace', None)
+            if role:
+                logger.info('[CDB_DRAFT_FUNDING_FORWARD] %s', json.dumps(dict(
+                    id=rid, role=role, inputs=end-start, window=self.window,
+                    decode_rows=len(decode_inputs), prefill_rows=len(pending))))
 
         # The old worker cache remains visible during Prepare/Forward so its
         # KV can be reused. Retire its metadata only after the mixed Forward
@@ -1476,6 +1487,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
+        self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (
@@ -1529,14 +1541,71 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.contexts.pop(rid,None);self.carry.pop(rid,None)
         emit('reuse_lease_park',window=self.window,req_id=rid,blocks=[b.block_id for b in blocks])
 
+    def _fund_blocked_resident_draft(self, request, extra, cap):
+        """Try READY-only recovery after the ordinary Draft plan was actually denied."""
+        from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_funding_plan
+
+        if not self.progress_kv_enabled or not self._uses_mixed_prefill or not extra:
+            return False
+        rid = request.request_id
+        claims = self._safe_kv_claims()
+        pin = self._live_progress_id(claims)
+        owners = {claim.request_id: claim for claim in claims}
+        free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks())
+        margin = 2 * self.s.max_num_running_reqs
+        def verify_growth(req, candidates):
+            end = min(self.s.max_model_len, req.num_computed_tokens + candidates + 1
+                      + self.s.num_lookahead_tokens)
+            return max(0, (end+self.block_size-1)//self.block_size - owners[req.request_id].target)
+        offers = []
+        for did, row in self.ready.items():
+            req = self.s.requests.get(did)
+            pages = self.cached_leases.get(did)
+            if (not pages or did not in owners or req is None or req.is_finished()
+                    or did in self.leases or did in self.inflight or did == pin
+                    or 'kv_valid_upto' in row or not row['tokens']
+                    or any(b.ref_cnt != 1 or b.is_null for b in pages)):
+                continue
+            valid = row['context_tokens'] + len(row['tokens']) - 1
+            keep = (valid+self.block_size-1)//self.block_size
+            terminal = req.max_tokens - req.num_output_tokens == 1
+            expendable = len(pages) if terminal else len(pages)-keep
+            if expendable > 0:
+                offers.append((did, expendable, verify_growth(req, len(row['tokens']))))
+        plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
+                                  progress=pin, target_growth=verify_growth(request,cap))
+        marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan))
+        if getattr(request, '_cdb_ready_funding_offer', None) != marker:
+            request._cdb_ready_funding_offer = marker
+            logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
+                id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
+                offers=offers, plan=plan, pin=pin, physical=extra>free[1])))
+        if not plan:
+            return False
+        for did, keep in plan:
+            ack = self._ack_ready_suffix(did, keep, physical_requirement=None)
+            if ack is None:
+                raise RuntimeError('Prechecked READY Draft funding lost ownership')
+            logger.info('[CDB_DRAFT_FUNDING_ACK] %s', json.dumps(dict(
+                donor=did, receiver=rid, keep=keep, pages=ack['released'],
+                terminal=self.s.requests[did].max_tokens-self.s.requests[did].num_output_tokens==1,
+                valid=ack['valid_inputs'], position=request.num_tokens)))
+        if not self.draft_allocation_fits_kv(request, extra):
+            raise RuntimeError('Post-ACK Draft funding proof changed')
+        return True
+
     def trim_ready_draft_pages(self, rid, keep, required_draft_pages):
         """Release a READY Draft suffix against an actual physical shortage.
 
         The caller must establish a benefit for the proposed next action.
         Check the current proof and ownership again before sending the RPC.
         """
-        from dataclasses import replace
+        return self._ack_ready_suffix(rid, keep, physical_requirement=required_draft_pages)
 
+    def _ack_ready_suffix(self, rid, keep, *, physical_requirement):
+        """Detach an exclusive suffix after a physical or joint action check."""
+        from dataclasses import replace
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         if (not self.progress_kv_enabled or not self._uses_mixed_prefill
@@ -1554,7 +1623,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
         released = len(blocks) - keep
-        if not draft_free < required_draft_pages <= draft_free + released:
+        if physical_requirement is not None and not draft_free < physical_requirement <= draft_free + released:
             return None
         revised = [replace(c, draft=keep) if c.request_id == rid else c for c in claims]
         if progress_sequence(
@@ -1816,11 +1885,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             n=(req.num_tokens+cap+self.block_size-1)//self.block_size
             extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
-            if pool.get_num_free_blocks()<extra+(n if audit else 0)+self.s.max_num_running_reqs*2:
-                self.discard_cached([rid] if cached_owner is not None else [],'capacity_fallback');continue
-
-            if self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra):
-                continue
+            short = pool.get_num_free_blocks() < extra + (n if audit else 0) + self.s.max_num_running_reqs * 2
+            denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
+            funded = False
+            if denied:
+                if (getattr(self, '_resident_draft_funding', False) and not audit
+                        and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
+                    funded = self._fund_blocked_resident_draft(req, extra, cap)
+                if not funded:
+                    if short:
+                        self.discard_cached([rid] if cached_owner is not None else [], 'capacity_fallback')
+                    continue
 
             # Stage all fallible work before transferring cached lease ownership,
             # publishing an active lease, or consuming the commit certificate.
@@ -1869,6 +1944,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if rid == swapped_id:
                 plan["deadline_reordered"] = True
             plans.append(plan)
+            if funded:
+                plan['ready_funded'] = True
+                logger.info('[CDB_DRAFT_FUNDING_PLAN] %s', json.dumps(dict(
+                    receiver=rid, position=req.num_tokens, window=self.window,
+                    forward_inputs=prefill_cost, growth=extra, cap=cap)))
             planned_prefill_tokens+=prefill_cost
         return plans
 

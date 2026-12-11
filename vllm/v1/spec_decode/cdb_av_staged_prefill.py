@@ -77,7 +77,9 @@ def project_first_draft(free, claims, newcomer, *, target, draft, margin,
         "after_finisher_order": None,
         "reclaim": [],
     }
-    if not result["target_order"]:
+    # No Draft transfer can repair a Target physical or margin deficit.
+    # Other failed two-pool checks must be retried using the revised claims.
+    if free[0] - target < margin:
         return result
     order = result["first_draft_order"] = proof(free, claims, draft, progress)
     if order:
@@ -146,3 +148,57 @@ def project_first_draft(free, claims, newcomer, *, target, draft, margin,
         row["restore_kv_inputs_upper"],
         -row["remaining_output"], row["id"]))
     return result
+
+
+def ready_funding_plan(free, claims, receiver, draft_growth, offers, *, margin, progress,
+                       target_growth=0):
+    """Fund a blocked admission from READY suffixes, keeping the original finisher.
+
+    Each offer gives (request id, expendable page count, ordinary Verify growth).
+    A terminal READY can lend its full lease. Other offers exclude every valid KV input.
+    Reserve the receiver's upcoming Target growth as well as the donors' Verify growth.
+    """
+    from itertools import combinations
+    from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+    owners = {c.request_id: c for c in claims}
+    if progress not in owners or receiver not in owners or draft_growth <= 0:
+        return ()
+    rec = owners[receiver]
+    if rec.draft + draft_growth > rec.max_draft or rec.target + target_growth > rec.max_target:
+        return ()
+    if progress_after_growth(*free, claims, receiver, draft=draft_growth,
+                             margin=margin, progress=progress) is not None:
+        return ()
+    pin = owners[progress]
+    needed = max(1, margin + draft_growth - free[1] + pin.max_draft - pin.draft
+                 - (draft_growth if progress == receiver else 0))
+    eligible = sorted((rid, pages, growth) for rid, pages, growth in offers
+                      if rid not in (receiver, progress) and 0 < pages <= owners[rid].draft
+                      and owners[rid].target + growth <= owners[rid].max_target)
+    if sum(pages for _, pages, _ in eligible) < needed:
+        return ()
+    for size in range(1, len(eligible) + 1):
+        for group in combinations(eligible, size):
+            if sum(item[1] for item in group) < needed:
+                continue
+            revised = owners.copy()
+            revised[receiver] = replace(rec, target=rec.target + target_growth,
+                                        draft=rec.draft + draft_growth)
+            left = needed
+            plan = []
+            total_target = target_growth
+            for rid, pages, growth in group:
+                if not left:
+                    break
+                take = min(left, pages)
+                c = revised[rid]
+                revised[rid] = replace(c, draft=c.draft-take, target=c.target+growth)
+                total_target += growth
+                plan.append((rid, c.draft-take))
+                left -= take
+            if total_target <= free[0] and progress_sequence(
+                    free[0]-total_target, free[1]+needed-draft_growth, revised.values(),
+                    margin=margin, progress=progress) is not None:
+                return tuple(plan)
+    return ()
