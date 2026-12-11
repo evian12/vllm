@@ -1284,6 +1284,80 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     lookahead=lookahead, clipped=clipped, ack_us=(ack_ns-started)/1000)))
         return blocks
 
+    def _ready_fill_candidates(self, denied, token_room, claims):
+        scheduler = self.s
+        for req, count in denied:
+            rid = req.request_id
+            record = self.ready.get(rid)
+            if (not record or rid not in claims or req.status != RequestStatus.RUNNING
+                    or req.is_finished() or req.num_output_placeholders or req.has_encoder_inputs
+                    or req.lora_request is not None or rid in self.leases or rid in self.inflight):
+                continue
+            candidates = req.spec_token_ids
+            if (not candidates or list(candidates) != list(record["tokens"])
+                    or count != len(candidates) + 1 or count > token_room
+                    or req.num_computed_tokens != req.num_tokens - 1):
+                continue
+            end = req.num_computed_tokens + count
+            claim = claims[rid]
+            # Charge full acceptance, the bonus and the next bounded Draft.
+            next_end = min(scheduler.max_model_len, end + 1 + self.max_k)
+            next_pages = (next_end + self.block_size - 1) // self.block_size
+            if next_pages > claim.max_draft:
+                continue
+            if end > scheduler.max_model_len:
+                continue
+            yield req, count, end, claim, max(0, next_pages - claim.draft)
+
+    def try_fill_ready_batch(self, denied, token_room, row_room):
+        """Cover the next bounded Draft of every added row in one resource proof."""
+        from dataclasses import replace
+        from itertools import combinations
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        if row_room < 2:
+            return ()
+        claims = self._safe_kv_claims()
+        pin = self._live_progress_id(claims)
+        if pin is None:
+            return ()
+        manager = self.s.kv_cache_manager
+        target_free = manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        margin = 2 * self.s.max_num_running_reqs
+        local = [(req, count, growth) for req, count, end, claim, growth in
+                 self._ready_fill_candidates(denied, token_room,
+                                             {c.request_id: c for c in claims})
+                 if end <= claim.target * self.block_size]
+
+        for width in range(min(row_room, len(local)), 1, -1):
+            for group in combinations(local, width):
+                if sum(count for _, count, _ in group) > token_room:
+                    continue
+                growth = {req.request_id: pages for req, _, pages in group}
+                left = draft_free - sum(growth.values())
+                if left < 0:
+                    continue
+                after = [replace(c, draft=c.draft + growth[c.request_id])
+                         if c.request_id in growth else c for c in claims]
+                if progress_sequence(target_free, left, after,
+                                     margin=margin, progress=pin) is None:
+                    continue
+
+                selected = []
+                for req, count, _ in group:
+                    blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
+                    if blocks is None or manager.block_pool.get_num_free_blocks() != target_free:
+                        raise RuntimeError("Locally funded READY batch changed Target page usage")
+                    self._target_selected_ready.add(req.request_id)
+                    selected.append((req, count, blocks))
+                logger.info("[CDB_JOINT_READY_FILL] %s", json.dumps(dict(
+                    ids=list(growth), query_tokens=[count for _, count, _ in group],
+                    draft_growth=growth, input_room=row_room, pin=pin)))
+                return selected
+        return ()
+
     def try_ready_query_fill(self, denied, token_room):
         """Append one whole READY query on its existing pages after both scheduling passes."""
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
@@ -1297,32 +1371,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         by_id = {claim.request_id: claim for claim in claims}
         free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
         short_queries = []
-        for req, count in denied:
+        for req, count, end, claim, draft_growth in self._ready_fill_candidates(denied, token_room, by_id):
             rid = req.request_id
-            record = self.ready.get(rid)
-            if (not record or rid not in by_id or req.status != RequestStatus.RUNNING
-                    or req.is_finished() or req.num_output_placeholders or req.has_encoder_inputs
-                    or req.lora_request is not None or rid in self.leases or rid in self.inflight):
-                continue
-            candidates = req.spec_token_ids
-            if (not candidates or list(candidates) != list(record["tokens"])
-                    or count != len(candidates) + 1 or count > token_room
-                    or req.num_computed_tokens != req.num_tokens - 1):
-                continue
-            end = req.num_computed_tokens + count
-            claim = by_id[rid]
-            # Charge full acceptance, the bonus and the next bounded Draft.
-            next_end = min(scheduler.max_model_len, end + 1 + self.max_k)
-            next_pages = (next_end + self.block_size - 1) // self.block_size
-            if next_pages > claim.max_draft:
-                continue
-            if end > scheduler.max_model_len:
-                continue
             if end > claim.target * self.block_size:
                 if getattr(self, "target_tail_joint", False):
-                    short_queries.append((req, count, max(0, next_pages - claim.draft)))
+                    short_queries.append((req, count, draft_growth))
                 continue
-            if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
+            if progress_after_growth(*free, claims, rid, draft=draft_growth,
                                      margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
                 continue
             blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
@@ -1635,6 +1690,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
+        self.joint_ready_fill = self.ready_query_fill and is_enabled("CDB_AV_JOINT_READY_FILL", default=False)
         self.target_tail_joint = is_enabled("CDB_AV_TARGET_TAIL_JOINT")
         self._target_trim_serial = 0
         if self.target_tail_joint and not self.ready_query_fill:
