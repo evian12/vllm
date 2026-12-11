@@ -350,7 +350,38 @@ class PersistentDraftSession(RefillSession):
         }
 
 
+def trim_target_tail(runner, payload):
+    """Synchronously detach an unused Target suffix from cached Worker mappings."""
+    import torch
+    rid, operation = payload["request"], payload["serial"]
+    expected = payload["pages"]
+    ack = {"serial": operation, "request": rid, "page": expected[-1]}
+    last = getattr(runner, "_cdb_last_target_trim", None)
+    if last == (payload, ack):
+        return ack
+    state = runner.requests.get(rid)
+    if state is None or len(state.block_ids) != 1 or list(state.block_ids[0]) != expected:
+        return {"declined": True, "serial": operation}
+    index = runner.input_batch.req_id_to_index.get(rid)
+    if index is not None:
+        table, = runner.input_batch.block_table.block_tables
+        if (table.use_hybrid_blocks or table.num_blocks_per_row[index] != len(expected)
+                or table.block_table.np[index, :len(expected)].tolist() != expected):
+            return {"declined": True, "serial": operation}
+    torch.cuda.synchronize()
+    if index is not None:
+        table.add_row(expected[:-1], index)
+        table.block_table.np[index, len(expected)-1] = 0
+        table.commit_block_table(runner.input_batch.num_reqs)
+        torch.cuda.synchronize()
+    state.block_ids[0].pop()
+    runner._cdb_last_target_trim = (payload, ack)
+    return ack
+
+
 def worker_rpc(runner, operation, payload):
+    if operation == "p2_trim_target_tail":
+        return trim_target_tail(runner, payload)
     if operation == 'p2_kv_domains':
         from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
         return worker_domain_layout(runner)

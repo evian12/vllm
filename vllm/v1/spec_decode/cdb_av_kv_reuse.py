@@ -1193,6 +1193,82 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
+    def _fund_normal_ready_query(self, request, count, claims, free, pin, draft_growth):
+        """Transfer one unused Target tail, retaining normal lookahead and the same finisher."""
+        from dataclasses import replace
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        manager = self.s.kv_cache_manager
+        rid = request.request_id
+        owners = {claim.request_id: claim for claim in claims}
+        cap = self.block_size
+        end = request.num_computed_tokens + count
+        nominal = min(self.s.max_model_len, end + self.s.num_lookahead_tokens)
+        if (nominal + cap - 1) // cap - owners[rid].target != 1:
+            return None
+        margin = 2 * self.s.max_num_running_reqs
+        def fits(resources, revised):
+            return progress_after_growth(*resources, revised, rid, target=1, draft=draft_growth,
+                                         margin=margin, progress=pin) is not None
+
+        if fits(free, claims):
+            return None
+        choices = []
+        for donor in self.s.running:
+            did = donor.request_id
+            if (did == pin or did in self.ready or did in self.inflight
+                    or donor.is_finished() or donor.num_output_tokens < 1
+                    or getattr(donor, "_cdb_tail_donated", False)):
+                continue
+            claim = owners[did]
+            retained = (claim.target - 1) * cap
+            valid = max(donor.num_tokens - 1, donor.num_computed_tokens)
+            if valid > retained:
+                continue
+            pages, = manager.coordinator.get_blocks(did)
+            if (len(pages) != claim.target or not pages or pages[-1].is_null
+                    or pages[-1].ref_cnt != 1):
+                continue
+            revised = dict(owners)
+            revised[did] = replace(claim, target=claim.target - 1)
+            if fits((free[0]+1, free[1]), revised.values()):
+                choices.append((valid-retained, did, donor, pages))
+        marker = (end, bool(choices))
+        if getattr(request, "_tail_joint_last_offer", None) != marker:
+            request._tail_joint_last_offer = marker
+            logger.info("[CDB_TARGET_TAIL_OFFER] %s", json.dumps(dict(
+                receiver=rid, end=end, donors=len(choices), needed=1)))
+        if not choices:
+            return None
+        _, did, donor, pages = min(choices, key=lambda item: item[:2])
+        self._target_trim_serial += 1
+        serial = self._target_trim_serial
+        payload = dict(serial=serial, request=did, pages=[p.block_id for p in pages])
+        started = time.monotonic_ns()
+        try:
+            ack = self.rpc("trim_target_tail", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("trim_target_tail", payload)
+        ack_ns = time.monotonic_ns()
+        if ack == {"declined": True, "serial": serial}:
+            return None
+        tail = pages[-1]
+        if ack != {"serial":serial, "request":did, "page":tail.block_id}:
+            raise RuntimeError("Target trim ACK mismatch")
+        owned, = manager.coordinator.get_blocks(did)
+        if owned is not pages or tail.ref_cnt != 1 or owned[-1] is not tail:
+            raise RuntimeError("Target tail ownership changed during trim")
+        manager.block_pool.free_blocks([owned.pop()])
+        donor._cdb_tail_donated = True
+        donor._cdb_tail_wait_started = started
+        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=self.s.num_lookahead_tokens)
+        if blocks is None or manager.block_pool.get_num_free_blocks() != free[0]:
+            raise RuntimeError("Target trim transfer did not fund exactly one page")
+        logger.info("[CDB_TARGET_TAIL_TRANSFER] %s", json.dumps(dict(serial=serial, donor=did,
+                    receiver=rid, page=tail.block_id, held=len(owned), valid=max(donor.num_tokens-1, donor.num_computed_tokens), count=count,
+                    ack_us=(ack_ns-started)/1000)))
+        return blocks
+
     def try_ready_query_fill(self, denied, token_room):
         """Append one whole READY query on its existing pages after both scheduling passes."""
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
@@ -1219,12 +1295,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             end = req.num_computed_tokens + count
             claim = by_id[rid]
-            if end > min(scheduler.max_model_len, claim.target * self.block_size):
-                continue
             # Charge full acceptance, the bonus and the next bounded Draft.
             next_end = min(scheduler.max_model_len, end + 1 + self.max_k)
             next_pages = (next_end + self.block_size - 1) // self.block_size
             if next_pages > claim.max_draft:
+                continue
+            if getattr(self, "target_tail_joint", False) and end <= scheduler.max_model_len:
+                blocks = self._fund_normal_ready_query(req, count, claims, free, pin,
+                                                       max(0, next_pages - claim.draft))
+                if blocks is not None:
+                    self._target_selected_ready.add(rid)
+                    logger.info("[CDB_READY_QUERY_FILL] %s", rid)
+                    return req, count, blocks
+            if end > min(scheduler.max_model_len, claim.target * self.block_size):
                 continue
             if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
                                      margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
@@ -1320,6 +1403,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
                 request.request_id, target=max(0, pages-claim.target),
                 margin=2*self.s.max_num_running_reqs)
+        started = getattr(request, "_cdb_tail_wait_started", None)
+        if started is not None and not waiting_admission and request.request_id in self.ready:
+            logger.info("[CDB_TARGET_DONOR_PROOF] %s", json.dumps(dict(
+                id=request.request_id, allowed=order is not None,
+                since_transfer_ms=(time.monotonic_ns()-started)/1e6)))
+            if order is not None:
+                del request._cdb_tail_wait_started
         if order is None and not self.s.running:
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
@@ -1524,6 +1614,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
+        self.target_tail_joint = is_enabled("CDB_AV_TARGET_TAIL_JOINT")
+        self._target_trim_serial = 0
+        if self.target_tail_joint and not self.ready_query_fill:
+            raise ValueError("Target tail donation requires READY query fill")
+
         if self.ready_query_fill and not (self.online_phase_enabled and self.progress_kv_enabled):
             raise ValueError("READY query fill requires online phase and independent progress KV")
         self._bounded_staged_prefill = is_enabled("CDB_AV_BOUNDED_STAGED_PREFILL")
