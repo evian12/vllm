@@ -953,11 +953,62 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (token_budget is not None and count+1 <= token_budget
                     and self._carry_verify_fits(self.s.requests[fallback], count)):
                 return (fallback,)
+        if getattr(self, "_batch_externality_shadow", False):
+            self._record_batch_externalities(selected, token_budget)
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
         return selected
+
+    def _record_batch_externalities(self, selected, token_budget):
+        from vllm.v1.spec_decode.cdb_av_joint_kv import (
+            compare_target_reclaim, enumerate_target_batches,
+        )
+
+        def serialize(plan):
+            return dict(scheduled=plan.scheduled, verify=sorted(plan.verify),
+                        fresh=sorted(plan.fresh))
+
+        plans = enumerate_target_batches(self, selected, token_budget)
+        reclaim = compare_target_reclaim(self, selected, token_budget)
+        if not plans and not reclaim:
+            return
+        queued = {request.request_id: request.arrival_time for request in self.s.waiting}
+        requested = {rid for plan in plans for rid in plan.scheduled}
+        requested.update(rid for _, _, _, _, plan in reclaim for rid in plan.scheduled)
+        running = {req.request_id: {"arrival": req.arrival_time,
+                                    "committed": req.num_output_tokens,
+                                    "remaining": req.max_tokens - req.num_output_tokens}
+                   for req in self.s.running if req.request_id in requested}
+        self._externality_offers = dict(window=self.window, epoch=self.target_epoch,
+            at_ns=time.monotonic_ns(), wall_s=time.time(), plans=[serialize(p) for p in plans],
+            waiting=queued, running=running,
+            reclaim=[dict(id=rid, kind=kind, target_restore_inputs=target,
+                          draft_restore_inputs=draft, plan=serialize(plan))
+                     for rid, kind, target, draft, plan in reclaim])
+
+    def online_continue_target(self):
+        result = super().online_continue_target()
+        if (getattr(self, "_batch_externality_shadow", False)
+                and (self.ready or self.s.waiting
+                     or any(not req.num_output_tokens for req in self.s.running))):
+            from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
+            from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_target
+
+            capacity = self.s.max_num_running_reqs
+            budget = self.s.max_num_scheduled_tokens
+            selected = select_progress_ready(
+                [r.request_id for r in self.s.running], self.ready, set(self.leases).union(self.draft_wait),
+                capacity, costs={rid: len(r["tokens"]) + 1 for rid, r in self.ready.items()},
+                token_budget=budget, progress=getattr(self, "_kv_progress_request_id", None))
+            plan = forecast_target(self, budget, selected=selected)
+            logger.info("[CDB_BATCH_EXTERNALITY_PHASE] %s", json.dumps(dict(
+                at_ns=time.monotonic_ns(), epoch=self.target_epoch, original_target=result,
+                next_target=plan.scheduled if plan is not None else None,
+                next_verify=sorted(plan.verify) if plan is not None else None,
+                carry=sorted(self.carry), draft_wait=len(self.draft_wait), waiting=len(self.s.waiting))))
+        return result
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -1350,6 +1401,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             "CDB_AV_KV_CHECK_REUSE", default=False)
         self._joint_target_shadow = is_enabled(
             "CDB_AV_JOINT_TARGET_SHADOW", default=False)
+        self._batch_externality_shadow = is_enabled("CDB_AV_BATCH_EXTERNALITY_SHADOW")
         super().__init__(engine)
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
@@ -1442,6 +1494,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.discard_cached(invalid,'ended_or_preempted')
 
     def before_target(self,output):
+        offers = self.__dict__.pop("_externality_offers", None)
+        if offers is not None:
+            offers["selected"] = dict(scheduled=output.num_scheduled_tokens,
+                verify=sorted(output.scheduled_spec_decode_tokens),
+                fresh=sorted(req.req_id for req in output.scheduled_new_reqs))
+            logger.info("[CDB_BATCH_EXTERNALITY_TARGET] %s", json.dumps(offers))
         super().before_target(output)
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.

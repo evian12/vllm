@@ -2,6 +2,7 @@
 """Read-only KV proofs for one concrete Draft or Target batch."""
 
 from dataclasses import dataclass, replace
+from itertools import combinations
 
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
@@ -136,7 +137,7 @@ class TargetPlan:
     fresh: frozenset[str]
 
 
-def forecast_target(queue, token_budget):
+def forecast_target(queue, token_budget, *, selected=None, reclaim=None):
     """Project the complete synchronous text Target pass without allocation."""
     from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
@@ -156,11 +157,34 @@ def forecast_target(queue, token_budget):
     free = (manager.block_pool.get_num_free_blocks(), queue.draft_pool.get_num_free_blocks())
     progress = queue._live_progress_id(claims)
     by_id = {claim.request_id: claim for claim in claims}
+    running = scheduler.running
     frozen = queue.frozen
+    if selected is not None:
+        from vllm.v1.spec_decode.cdb_av_config import get_frozen_request_ids
+
+        selected = frozenset(selected)
+        frozen = set(queue.draft_wait) | get_frozen_request_ids(queue.leases, queue.ready, selected)
+        running = sorted(running, key=lambda request: request.request_id not in selected)
+    if reclaim is not None:
+        rid = reclaim.request_id
+        owner = by_id.get(rid)
+        if owner is None or rid == progress or rid in queue.preempt_protected:
+            return None
+        keep = reclaim.draft_pages_to_keep
+        if keep is None:
+            free = free[0] + owner.target, free[1] + owner.draft
+            del by_id[rid]
+            running = [request for request in running if request.request_id != rid]
+        elif 0 <= keep < owner.draft:
+            free = free[0], free[1] + owner.draft - keep
+            by_id[rid] = replace(owner, draft=keep)
+        else:
+            return None
+        claims = tuple(by_id.values())
     verified = set()
     scheduled = []
     remaining = token_budget
-    for request in scheduler.running:
+    for request in running:
         if not remaining or len(scheduled) == capacity:
             break
         rid = request.request_id
@@ -198,7 +222,7 @@ def forecast_target(queue, token_budget):
         for row in scheduled:
             claim = by_id[row.request_id]
             by_id[row.request_id] = replace(claim, target=claim.target + row.target_pages)
-        resident = list(scheduler.running)
+        resident = list(running)
         # The real WAITING pass freezes Ready rows that did not allocate.
         unfrozen = sum(req.request_id not in frozen and
                        (req.request_id not in queue.ready or req.request_id in verified)
@@ -256,3 +280,62 @@ def _waiting_demand(queue, claims, free):
         capacity, active, staged, progress=getattr(queue, "_kv_progress_request_id", None),
         fully_reserved=complete_reservations_fit(*free, claims.values(), margin=2 * capacity),
     )
+
+
+
+def enumerate_target_batches(queue, selected, token_budget):
+    """Enumerate executable subsets of the current Ready selection and FIFO Prefill.
+
+    This projection uses the original per-request budgets and the live shared
+    completion order. Only the original selection can reach the worker.
+    """
+    selected = tuple(selected)
+    progress = getattr(queue, "_kv_progress_request_id", None)
+    seen = set()
+    plans = []
+    for count in range(len(selected), -1, -1):
+        for keep in combinations(selected, count):
+            if progress in selected and progress not in keep:
+                continue
+            plan = forecast_target(queue, token_budget, selected=keep)
+            if plan is None or not plan.scheduled:
+                continue
+            key = (tuple(plan.scheduled.items()), plan.verify, plan.fresh)
+            if key not in seen:
+                seen.add(key)
+                plans.append(plan)
+    return plans
+
+
+def compare_target_reclaim(queue, selected, token_budget):
+    """Describe scalar-cost victims that unlock extra work in a projected Target.
+
+    No operation changes page tables or ACK state. Full suspension is considered
+    only for an unprotected request and keeps the current completion witness.
+    """
+    base = forecast_target(queue, token_budget, selected=selected)
+    if base is None:
+        return []
+    coverage = base.verify, base.fresh
+    if len(base.scheduled) == queue.s.max_num_running_reqs:
+        return []
+    claims = queue._safe_kv_claims()
+    candidates = []
+    for claim in claims:
+        rid = claim.request_id
+        if rid in queue.preempt_protected or rid in base.scheduled:
+            continue
+        if claim.draft and rid in queue.cached_leases:
+            remapped = forecast_target(queue, token_budget, selected=selected, reclaim=Reclaim(rid, 0))
+            if remapped and coverage[0] <= remapped.verify and coverage[1] <= remapped.fresh and (
+                    coverage != (remapped.verify, remapped.fresh)):
+                request = queue.s.requests[rid]
+                candidates.append((rid, "draft_cache", 0, request.num_tokens, remapped))
+                continue
+        if claim.target or claim.draft:
+            suspended = forecast_target(queue, token_budget, selected=selected, reclaim=Reclaim(rid, None))
+            if suspended and coverage[0] <= suspended.verify and coverage[1] <= suspended.fresh and (
+                    coverage != (suspended.verify, suspended.fresh)):
+                request = queue.s.requests[rid]
+                candidates.append((rid, "suspend", request.num_tokens, request.num_tokens, suspended))
+    return candidates
