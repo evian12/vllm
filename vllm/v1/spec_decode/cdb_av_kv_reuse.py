@@ -1015,9 +1015,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and self.online_prefill_fits(
                         planned[:-1], occupied, token_budget, replacing_verify=True)):
                 incumbent = self._prefill_incumbent((planned[-1],))
-                if incumbent is None:
+                if incumbent is None and not self._prefer_priced_target(
+                        planned[:-1], planned, {}, 0.):
                     candidates = planned[:-1]
-                else:
+                elif incumbent is not None:
                     self._defer_prefill_for(incumbent, "durable_verify")
             rank = {rid: index for index, rid in enumerate(candidates)}
             self.s.running.sort(key=lambda req: rank.get(req.request_id, len(rank)))
@@ -1299,6 +1300,95 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if age is not None and age >= self._joint_prefill_tpot:
                 return head, rid, age
         return None
+
+    def _prefer_priced_target(self, mixed, pure, carry, draft_seconds):
+        """Compare only already-proved Target work and bound the displaced first token."""
+        costs = getattr(self, "_target_batch_cost", None)
+        if costs is None or not self.s.waiting:
+            return False
+        request = self.s.waiting.peek_request()
+        head = request.request_id
+        if head in self._mixed_price_deferred:
+            return False
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        threshold = self.s.scheduler_config.long_prefill_token_threshold
+        prefill = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
+        verify = {}
+        for rid in pure:
+            req = self.s.requests[rid]
+            record = self.ready.get(rid, {})
+            k = carry[rid] if rid in carry else len(record["tokens"])
+            expected = projected_tokens(
+                self._draft_deadline.service.get(rid), k,
+                req.max_tokens-req.num_output_tokens)
+            if expected is None:
+                return False
+            verify[rid] = k+1+self.target_rebuild_inputs(rid, record), expected
+        pure_inputs = sum(verify[r][0] for r in pure)
+        mixed_inputs = sum(verify[r][0] for r in mixed)
+        mixed_time = costs.estimate(len(mixed), mixed_inputs, prefill)
+        pure_time = costs.estimate(len(pure), pure_inputs, 0)
+        if mixed_time is None or pure_time is None:
+            return False
+        wait = max(0., time.time()-request.arrival_time)
+        alternative = pure_time+draft_seconds
+        # Give waiting heads which can still meet TTFT the existing mixed path.
+        deadline = self._mixed_price_ttft
+        protects_ttft = wait+mixed_time <= deadline < wait+mixed_time+alternative
+        immediate_tokens = sum(verify[r][1] for r in mixed)+int(prefill == request.num_prompt_tokens)
+        pure_tokens = sum(verify[r][1] for r in pure)
+        selected = not protects_ttft and pure_tokens/alternative > immediate_tokens/mixed_time
+        logger.info("[CDB_PRICED_TARGET_MIX] %s", json.dumps(dict(
+            id=head, mixed=mixed, pure=pure, carry=sorted(carry), prefill_inputs=prefill,
+            pure_inputs=pure_inputs, mixed_inputs=mixed_inputs, mixed_ms=mixed_time*1000,
+            pure_ms=pure_time*1000, draft_ms=draft_seconds*1000, mixed_tokens=immediate_tokens,
+            pure_tokens=pure_tokens, protects_ttft=protects_ttft, selected=selected,
+            window=self.window)))
+        if selected:
+            self._mixed_price_deferred.add(head)
+            self._mixed_price_target = head, tuple(pure), self.window+int(bool(carry))
+        return selected
+
+    def _prefer_backed_carry_to_mix(self, planned, budget):
+        """A short, owned Carry can compete with a mixed Target phase."""
+        if getattr(self, "_target_batch_cost", None) is None or not self.carry:
+            return False
+        step = self._draft_deadline.draft_step_s
+        if step is None:
+            return False
+        now = time.monotonic()
+        slack = min(self.ready[r]["ready_at"]+self._online_ready_wait-now for r in planned)
+        offers = []
+        for rid, state in self.carry.items():
+            if rid not in self.leases or "prefill_cursor" in state:
+                continue
+            prev = self._draft_deadline.last_commit.get(rid)
+            if prev is None or prev[1] < 1:
+                continue
+            req = self.s.requests[rid]
+            k = min(prev[1], state["cap"])
+            steps = max(1, k-state["progress"])
+            k = state["progress"]+steps
+            if (k > state["cap"] or steps > 2 or steps*step >= slack
+                    or state["next_position"]+steps > len(self.leases[rid])*self.block_size
+                    or req.num_tokens+k > len(
+                        self.s.kv_cache_manager.get_block_ids(rid)[0])*self.block_size):
+                continue
+            offers.append((steps, rid, k))
+        missing = self.s.max_num_running_reqs-len(planned)
+        additions = sorted(offers)[:missing]
+        if len(additions) != missing:
+            return False
+        ready = {rid:k for _,rid,k in additions}
+        full = self._durable_verify_batch((*planned,*ready), budget, worker_ready=ready)
+        if set(full) != {*planned,*ready}:
+            return False
+        steps = max(steps for steps,_,_ in additions)
+        if not self._prefer_priced_target(planned, full, ready, steps*step):
+            return False
+        self._mixed_price_episode = self.window+1, steps, frozenset(ready)
+        return True
 
     def _defer_prefill_for(self, incumbent, alternative):
         head, rid, age = incumbent
@@ -1879,6 +1969,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns
+        sample = self.__dict__.pop("_target_batch_observation", None)
+        if sample is not None:
+            settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
+            if settled is not None and sample.prefill:
+                logger.info("[CDB_SETTLED_TARGET_MIX] %s", json.dumps(settled))
 
     def has_confirmed_draft_context(self, req):
         if super().has_confirmed_draft_context(req):
@@ -2293,6 +2388,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
         self._balanced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_BALANCED")
         self._priced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_PRICED")
+        if is_enabled("CDB_AV_MIXED_TARGET_PRICE"):
+            from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (not self._joint_reclaim_batch or not self._online_mix_waiting_prefill
+                    or self._draft_deadline is None or self._draft_deadline.objective == "deadline"):
+                raise ValueError("Mixed Target pricing requires joint reclaim and delivery history")
+            self._target_batch_cost = TargetBatchCost()
+            self._mixed_price_ttft = online_wait_seconds("CDB_AV_JOINT_PREFILL_TTFT_MS", 0)
+            self._mixed_price_deferred = set()
         self._first_target_commit = {}
         self._first_draft_started = {}
         self._first_draft_ready = {}
@@ -2588,10 +2693,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 for rid in tuple(observations):
                     if rid not in self.s.requests:
                         del observations[rid]
+        if getattr(self, "_target_batch_cost", None) is not None:
+            self._mixed_price_deferred.intersection_update(self.s.requests.keys())
 
     def finish_window(self):
         super().finish_window()
         self.__dict__.pop("_priced_draft_episode", None)
+        self.__dict__.pop("_mixed_price_episode", None)
         if not getattr(self, "_joint_draft_boundary_shadow", False):
             return
         priced = self.__dict__.pop("_draft_delivery_priced", None)
@@ -2603,6 +2711,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        self.__dict__.pop("_mixed_price_episode", None)
+        priced_target = self.__dict__.pop("_mixed_price_target", None)
+        if priced_target is not None:
+            head, planned, window = priced_target
+            actual = tuple(output.scheduled_spec_decode_tokens)
+            prefill = tuple(output.num_scheduled_tokens.keys()-output.scheduled_spec_decode_tokens.keys())
+            logger.info("[CDB_PRICED_TARGET_MIX_EXECUTED] %s", json.dumps(dict(
+                id=head, planned=planned, verify=actual, prefill=prefill, window=self.window,
+                matched=window == self.window and set(actual) == set(planned) and not prefill)))
         episode = getattr(self, "_priced_draft_episode", None)
         if episode is not None and episode[0] > self.window:
             self.__dict__.pop("_priced_draft_episode", None)
@@ -2642,6 +2759,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
+        if getattr(self, "_target_batch_cost", None) is not None:
+            from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchObservation
+
+            verify = tuple(output.scheduled_spec_decode_tokens)
+            tokens = output.num_scheduled_tokens
+            prefill = tuple(tokens.keys()-output.scheduled_spec_decode_tokens.keys())
+            self.__dict__.pop("_target_batch_observation", None)
+            if verify and len(prefill) <= 1 and all(
+                    not self.s.requests[r].num_output_tokens for r in prefill):
+                self._target_batch_observation = TargetBatchObservation(
+                    verify, prefill, sum(tokens[r] for r in verify),
+                    sum(tokens[r] for r in prefill), time.monotonic())
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -2982,6 +3111,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 reason = "first_draft_quote_ready"
             elif self._p3_steps >= episode[1]:
                 reason = "first_draft_quote_expired"
+        mix_episode = getattr(self, "_mixed_price_episode", None)
+        if (reason in (None, "prefill_wait") and mix_episode is not None
+                and mix_episode[0] == self.window and (self.ready or status["ready_req_ids"])):
+            if mix_episode[2] <= set(status["ready_req_ids"]):
+                reason = "priced_carry_ready"
+            elif self._p3_steps >= mix_episode[1]:
+                reason = "priced_carry_wait_expired"
+            else:
+                reason = None
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
@@ -3081,6 +3219,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
             if (getattr(self, "_online_mix_waiting_prefill", False)
                     and self.online_prefill_fits(planned, occupied, budget)):
+                if not urgent and self._prefer_backed_carry_to_mix(planned, budget):
+                    return False
                 incumbent = None if urgent else self._prefill_incumbent(
                     self._prefill_draft_successors(planned, budget))
                 if incumbent is None:

@@ -154,6 +154,47 @@ class DraftDelivery:
     verify_tokens: int = 0
 
 
+@dataclass
+class TargetBatchCost:
+    """Service costs for actual settled Target work, grouped by input shape."""
+
+    profiles: dict[tuple[int, int, int], tuple[int, float]] = field(default_factory=dict)
+
+    @staticmethod
+    def _shape(rows, verify_inputs, prefill_inputs):
+        return rows, (verify_inputs-1)//32, (prefill_inputs+127)//128
+
+    def observe(self, rows, verify_inputs, prefill_inputs, seconds):
+        shape = self._shape(rows, verify_inputs, prefill_inputs)
+        count, previous = self.profiles.get(shape, (0, seconds))
+        self.profiles[shape] = count+1, DraftDeadline._mean(previous, seconds)
+
+    def estimate(self, rows, verify_inputs, prefill_inputs):
+        profile = self.profiles.get(self._shape(rows, verify_inputs, prefill_inputs))
+        return profile[1] if profile is not None and profile[0] >= 4 else None
+
+
+@dataclass
+class TargetBatchObservation:
+    """Only settle after the scheduler has officially applied every output row."""
+
+    verify: tuple[str, ...]
+    prefill: tuple[str, ...]
+    verify_inputs: int
+    prefill_inputs: int
+    started: float
+    received: dict[str, int] = field(default_factory=dict)
+
+    def settle(self, costs, at):
+        seconds = at-self.started
+        if seconds <= 0 or self.received.keys() != set((*self.verify, *self.prefill)):
+            return None
+        costs.observe(len(self.verify), self.verify_inputs, self.prefill_inputs, seconds)
+        return dict(verify=self.verify, prefill=self.prefill, verify_inputs=self.verify_inputs,
+                    prefill_inputs=self.prefill_inputs, elapsed_ms=seconds*1000,
+                    committed=sum(self.received.values()))
+
+
 @dataclass(frozen=True)
 class PhaseChoice:
     draft_wait_s: float

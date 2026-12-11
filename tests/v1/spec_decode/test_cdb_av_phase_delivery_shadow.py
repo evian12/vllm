@@ -286,3 +286,78 @@ def test_priced_handoff_preserves_rows_and_pays_for_real_hold(
     if expected:
         assert q._prefill_draft_priority == "first"
         assert q._priced_draft_episode == (9, 2, "first")
+
+
+def test_settled_target_service_uses_real_inputs_and_complete_official_outputs():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost, TargetBatchObservation
+
+    costs = TargetBatchCost()
+    for _ in range(4):
+        obs = TargetBatchObservation(("verify",), ("fresh",), 9, 150, 10.)
+        obs.received["verify"] = 3
+        assert obs.settle(costs, 10.040) is None
+        obs.received["fresh"] = 1
+        assert obs.settle(costs, 10.040)["committed"] == 4
+    assert costs.estimate(1, 9, 170) == pytest.approx(.040)
+    assert costs.estimate(1, 9, 75) is None
+    assert costs.estimate(1, 9, 0) is None
+    assert costs.estimate(1, 33, 170) is None
+
+
+@pytest.mark.parametrize("mixed_ms,first_wait,draft_ms,expected", [
+    (60, 2., 0, True),
+    (60, .010, 0, False),
+    (12, 2., 0, False),
+    (25, 2., 10, False),
+])
+def test_mixed_target_price_charges_prefill_and_waits_once(
+    monkeypatch, mixed_ms, first_wait, draft_ms, expected,
+):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost
+
+    monkeypatch.setattr("time.time", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window = 7
+    q._mixed_price_ttft = .080
+    q._mixed_price_deferred = set()
+    q._target_batch_cost = TargetBatchCost()
+    q._draft_deadline = DraftDeadline("shadow", .04)
+    q.ready = {r: {"tokens": [1, 2, 3]} for r in ("a", "b", "c", "d")}
+    waiting = Mock()
+    waiting.peek_request.return_value = NS(
+        request_id="new", num_prompt_tokens=140, arrival_time=10.-first_wait)
+    q.s = NS(waiting=waiting, requests={r: NS(max_tokens=128, num_output_tokens=9) for r in q.ready},
+             scheduler_config=NS(long_prefill_token_threshold=0))
+    q._draft_deadline.service = {r: (1, 3, 3) for r in q.ready}
+    for _ in range(4):
+        q._target_batch_cost.observe(3, 12, 140, mixed_ms/1000)
+        q._target_batch_cost.observe(4, 16, 0, .020)
+    assert q._prefer_priced_target(("a","b","c"), ("a","b","c","d"), {}, draft_ms/1000) is expected
+    if expected:
+        assert not q._prefer_priced_target(("a","b","c"), ("a","b","c","d"), {}, 0.)
+
+
+@pytest.mark.parametrize("owned_pages,complete_verify,expected", [
+    (2, True, True), (1, True, False), (2, False, False),
+])
+def test_mixed_target_can_wait_only_for_a_backed_full_carry_batch(
+    monkeypatch, owned_pages, complete_verify, expected,
+):
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.block_size, q._online_ready_wait = 7, 16, .050
+    q._target_batch_cost = Mock()
+    q._draft_deadline = DraftDeadline("shadow", .04)
+    q._draft_deadline.draft_step_s = .004
+    q._draft_deadline.last_commit["d"] = 9.95, 3
+    q.ready = {r: {"ready_at": 9.99} for r in ("a", "b", "c")}
+    q.carry = {"d": {"progress": 1, "cap": 8, "next_position": 16}}
+    q.leases = {"d": [0] * owned_pages}
+    q.s = NS(max_num_running_reqs=4, requests={"d": NS(num_tokens=15)},
+             kv_cache_manager=NS(get_block_ids=lambda _: ([0,1],)))
+    q._durable_verify_batch = Mock(return_value=["a","b","c","d"] if complete_verify else ["a","b","c"])
+    q._prefer_priced_target = Mock(return_value=True)
+    assert q._prefer_backed_carry_to_mix(["a","b","c"], 128) is expected
+    assert q._prefer_priced_target.call_count == int(expected)
+    if expected:
+        assert q._mixed_price_episode == (8, 2, {"d"})

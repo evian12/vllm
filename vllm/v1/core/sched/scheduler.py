@@ -1435,6 +1435,7 @@ class Scheduler(SchedulerInterface):
         p2 = getattr(self, "_cdb_p2", None)
         coordinated_ready = getattr(p2, "_coordinate_verify_recovery", False) is True
         free_before = self.kv_cache_manager.block_pool.get_num_free_blocks() if coordinated_ready else 0
+        target_observation = getattr(p2, "_target_batch_observation", None)
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -1584,6 +1585,9 @@ class Scheduler(SchedulerInterface):
                     stopped_running_reqs.add(request)
                 else:
                     stopped_preempted_reqs.add(request)
+
+            if target_observation is not None:
+                target_observation.received[req_id] = len(new_token_ids)
 
             # Extract sample logprobs if needed.
             if (
