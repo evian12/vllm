@@ -1255,7 +1255,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         costs.update({rid: status["progress"][rid] + 1 for rid in status["ready_req_ids"]})
         terminal = {rid for rid in costs
                     if self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens == 1}
-        if (not terminal or len(costs) > self.s.max_num_running_reqs
+        likely = {}
+        if getattr(self, "_likely_terminal_phase", False) and not terminal:
+            for rid, count in costs.items():
+                req = self.s.requests[rid]
+                left = req.max_tokens - req.num_output_tokens
+                if not 2 <= left <= count:
+                    continue
+                recent = getattr(req, "_cdb_recent_verify", ())
+                hits = sum(n >= left for n in recent)
+                if len(recent) == 8 and hits >= 6:
+                    likely[rid] = dict(left=left, hits=hits, query=count)
+        if (not (terminal or likely) or len(costs) > self.s.max_num_running_reqs
                 or sum(costs.values()) > self.s.max_num_scheduled_tokens):
             return None
         from dataclasses import replace
@@ -1285,8 +1296,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 margin=2 * self.s.max_num_running_reqs,
                 progress=self._live_progress_id(claims)) is None):
             return None
+        if likely:
+            for rid in likely:
+                self.s.requests[rid]._cdb_likely_phase_window = self.window
         logger.info("[CDB_TERMINAL_PHASE_ADVANCE] %s", json.dumps(dict(
-            ids=sorted(terminal), costs=costs, growth=growth, window=self.window,
+            ids=sorted(terminal or likely), likely=likely, costs=costs, growth=growth, window=self.window,
             active=list(status["active_req_ids"]), at_ns=time.monotonic_ns())))
         return "terminal_ready_release"
 
@@ -1558,6 +1572,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self._terminal_verify_first = is_enabled("CDB_AV_TERMINAL_VERIFY_FIRST", default=False)
         self._terminal_dispatched = set()
+        self._likely_terminal_phase = is_enabled("CDB_AV_LIKELY_TERMINAL_PHASE", default=False)
         self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
@@ -1781,6 +1796,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
+        if (getattr(self, "_likely_terminal_phase", False) and record and generated
+                and req.max_tokens - req.num_output_tokens <= 9 * (self.max_k + 1)):
+            recent = getattr(req, "_cdb_recent_verify", ())
+            req._cdb_recent_verify = (*recent[-7:], len(generated))
+            if hasattr(req, "_cdb_likely_phase_window"):
+                logger.info("[CDB_LIKELY_VERIFY_COMMIT] %s", json.dumps(dict(
+                    rid=req.request_id, window=req._cdb_likely_phase_window,
+                    commit_window=self.window, left=req.max_tokens - req.num_output_tokens,
+                    generated=len(generated), query=len(drafts) + 1, at_ns=time.monotonic_ns())))
+                del req._cdb_likely_phase_window
         super().committed(req,drafts,generated)
         if getattr(self, "_draft_deadline", None) is not None and generated:
             self._draft_deadline.observe_commit(
@@ -1791,10 +1816,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.discard_cached(
                     [req.request_id], "aborted_during_verification"
                 )
-            if req.request_id in getattr(self, "_terminal_dispatched", ()):
-                self._terminal_dispatched.remove(req.request_id)
-                logger.info("[CDB_TERMINAL_FINISHED] %s", json.dumps(dict(
-                    rid=req.request_id, generated=len(generated), at_ns=time.monotonic_ns())))
             return
         if record is None:return
         if req.request_id not in self.cached_leases:raise RuntimeError('Verified request lost its cache lease')

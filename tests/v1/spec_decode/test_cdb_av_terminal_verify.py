@@ -45,3 +45,33 @@ def test_phase_change_requires_feasible_whole_ready_batch(monkeypatch):
     assert q.online_target_reason(status, ["new"]) is None
     free[0] = 10
     assert q.online_target_reason(status, []) is None
+    req.num_output_tokens = 5
+    req._cdb_recent_verify = (2, 4, 5, 6, 4, 3, 5, 1)
+    q._likely_terminal_phase = True
+    assert q.online_target_reason(status, []) is None
+    free[0] = 14
+    assert q.online_target_reason(status, []) == "terminal_ready_release"
+    assert req._cdb_likely_phase_window == q.window
+    assert not q.terminal_query(req, 4)
+    req._cdb_recent_verify = (2,) * 8
+    assert q.online_target_reason(status, []) is None
+    req._cdb_recent_verify = (9,) * 8
+    req.num_output_tokens = 2
+    assert q.online_target_reason(status, []) is None
+
+
+def test_terminal_receipt_follows_physical_target_release():
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    dispatched = {"done"}
+    req = SimpleNamespace(request_id="done", is_finished=lambda: True)
+    free = [10]
+    def release(request):
+        assert request is req and request.request_id in dispatched
+        free[0] += 4
+    manager = SimpleNamespace(free=release, block_pool=SimpleNamespace(
+        get_num_free_blocks=lambda: free[0]))
+    scheduler = SimpleNamespace(_cdb_p2=SimpleNamespace(_terminal_dispatched=dispatched),
+                                kv_cache_manager=manager, requests={"done": req})
+    Scheduler._free_blocks(scheduler, req)
+    assert free == [14] and dispatched == set() and scheduler.requests == {}

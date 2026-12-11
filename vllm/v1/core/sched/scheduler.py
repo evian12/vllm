@@ -2223,7 +2223,16 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        p2 = getattr(self, "_cdb_p2", None)
+        marked = request.request_id in getattr(p2, "_terminal_dispatched", ())
+        if marked:
+            before = self.kv_cache_manager.block_pool.get_num_free_blocks()
         self.kv_cache_manager.free(request)
+        if marked:
+            p2._terminal_dispatched.remove(request.request_id)
+            released = self.kv_cache_manager.block_pool.get_num_free_blocks() - before
+            logger.info("[CDB_TERMINAL_FINISHED] rid=%s target_pages_returned=%d",
+                        request.request_id, released)
         del self.requests[request.request_id]
 
     def get_num_unfinished_requests(self) -> int:
