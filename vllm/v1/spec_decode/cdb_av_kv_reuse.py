@@ -953,7 +953,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (token_budget is not None and count+1 <= token_budget
                     and self._carry_verify_fits(self.s.requests[fallback], count)):
                 return (fallback,)
-        if getattr(self, "_batch_externality_shadow", False):
+        if (getattr(self, "_batch_externality_shadow", False)
+                or getattr(self, "_reclaim_externality_shadow", False)):
             self._record_batch_externalities(selected, token_budget)
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
@@ -970,8 +971,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return dict(scheduled=plan.scheduled, verify=sorted(plan.verify),
                         fresh=sorted(plan.fresh))
 
-        plans = enumerate_target_batches(self, selected, token_budget)
-        reclaim = compare_target_reclaim(self, selected, token_budget)
+        plans = (enumerate_target_batches(self, selected, token_budget)
+                 if getattr(self, "_batch_externality_shadow", False) else [])
+        reclaim = (compare_target_reclaim(self, selected, token_budget)
+                   if getattr(self, "_reclaim_externality_shadow", False) else [])
         if not plans and not reclaim:
             return
         queued = {request.request_id: request.arrival_time for request in self.s.waiting}
@@ -1402,6 +1405,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._joint_target_shadow = is_enabled(
             "CDB_AV_JOINT_TARGET_SHADOW", default=False)
         self._batch_externality_shadow = is_enabled("CDB_AV_BATCH_EXTERNALITY_SHADOW")
+        self._reclaim_externality_shadow = is_enabled("CDB_AV_RECLAIM_EXTERNALITY_SHADOW")
         super().__init__(engine)
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
@@ -1501,6 +1505,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 fresh=sorted(req.req_id for req in output.scheduled_new_reqs))
             logger.info("[CDB_BATCH_EXTERNALITY_TARGET] %s", json.dumps(offers))
         super().before_target(output)
+        if (output.total_num_scheduled_tokens
+                and (getattr(self, "_batch_externality_shadow", False)
+                     or getattr(self, "_reclaim_externality_shadow", False))):
+            self._externality_dispatch = dict(start_ns=time.monotonic_ns(),
+                epoch=self.target_epoch, scheduled=output.num_scheduled_tokens,
+                verify=sorted(output.scheduled_spec_decode_tokens), committed={})
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -1516,6 +1526,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        dispatch = getattr(self, "_externality_dispatch", None)
+        if dispatch is not None and generated:
+            dispatch["committed"][req.request_id] = len(generated)
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(
@@ -1756,7 +1769,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if operation == 'prepare' and self.audit_leases:
             self._audit_staged = False
             self._audit_cleanup_safe = False
-        result=super().rpc(operation,payload)
+        if operation == "step" and getattr(self, "_batch_externality_shadow", False):
+            start = time.monotonic_ns()
+            result = super().rpc(operation, payload)
+            logger.info("[CDB_BATCH_EXTERNALITY_DRAFT_TIMING] %s", json.dumps(dict(
+                start_ns=start, end_ns=time.monotonic_ns(),
+                window=self.window, epoch=self.target_epoch, step=self._p3_steps,
+                active=result["active_req_ids"], ready=result["ready_req_ids"])))
+        else:
+            result = super().rpc(operation, payload)
         if operation == 'prepare':
             expected = [plan['req_id'] for plan in (payload or {}).get('plans', ())]
             if result.get('prepared') != expected:
@@ -1802,5 +1823,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.reset()
 
     def advance(self, model_executed):
+        dispatch = self.__dict__.pop("_externality_dispatch", None)
+        if dispatch is not None and model_executed:
+            dispatch["end_ns"] = time.monotonic_ns()
+            logger.info("[CDB_BATCH_EXTERNALITY_TARGET_TIMING] %s", json.dumps(dispatch))
         # The base queue owns the transactional reset-on-failure path.
         return super().advance(model_executed)
