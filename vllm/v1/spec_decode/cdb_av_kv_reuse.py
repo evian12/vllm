@@ -1241,9 +1241,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         cached = self.cached_leases.get(rid)
         commit = self.commits.get(rid)
+        required = (request.num_tokens + self.max_k + self.block_size - 1) // self.block_size
+        if not cached and not commit and self._draft_deadline.objective == "tpot":
+            return request.num_tokens, required
         if not cached or not commit:
             return None
-        required = (request.num_tokens + self.max_k + self.block_size - 1) // self.block_size
         growth = max(0, required - len(cached))
         if growth and not getattr(self, "_draft_order_equal_growth", False):
             return None
@@ -1268,12 +1270,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         progress = self._live_progress_id(claims)
         for req in requests:
             rid = req.request_id
-            commit = self.commits[rid]
-            old, drafts = commit["old_prefix"], commit["drafts"]
-            prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
-            reusable, _, _ = reuse_span_diagnostic(old + drafts[:-1], prefix, old, drafts, commit)
-            if (not reusable or reusable > len(self.cached_leases[rid]) * self.block_size
-                    or len(prefix) - reusable != query_tokens):
+            commit = self.commits.get(rid)
+            if commit is not None:
+                old, drafts = commit["old_prefix"], commit["drafts"]
+                prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+                reusable, _, _ = reuse_span_diagnostic(old + drafts[:-1], prefix, old, drafts, commit)
+                if (not reusable or reusable > len(self.cached_leases[rid]) * self.block_size
+                        or len(prefix) - reusable != query_tokens):
+                    return False
+            elif rid in self.cached_leases or req.num_tokens != query_tokens:
                 return False
             if progress_after_growth(target_free, draft_free, claims, rid, draft=growth,
                                      margin=margin, progress=progress) is None:
@@ -1312,25 +1317,37 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if token_limit is not None and charge > token_limit:
             return requests
         first = planned[-1]
-        second = requests[limit].request_id
         pinned = getattr(self, "_kv_progress_request_id", None)
-        if pinned in (first, second):
+        if pinned == first:
             return requests
-        if (self._deadline_admission_cost(requests[limit]) != original_cost
-                or not can_refill_with_progress(self.s.max_num_running_reqs, active, planned[:-1],
-                                               second, progress=refill_progress)):
-            return requests
-        emit("p2_draft_deadline_compared")
-        if not deadline.prefer_swap(first, second, time.monotonic()):
-            return requests
-        if growth:
-            if not self._equal_draft_growth_fits(requests[limit - 1:limit + 1], query_tokens, growth):
-                return requests
-            emit("p2_draft_equal_growth_prefer_swap")
-        emit("p2_draft_deadline_prefer_swap")
-        if deadline.mode == "active":
-            emit("p2_draft_deadline_swap")
-            return [*requests[:limit - 1], requests[limit], requests[limit - 1], *requests[limit + 1:]]
+        now = time.monotonic()
+        incumbent = requests[limit - 1]
+        use_joint_slo = deadline.objective == "tpot"
+        alternatives = requests[limit:] if use_joint_slo else requests[limit:limit + 1]
+        for index, candidate in enumerate(alternatives, limit):
+            second = candidate.request_id
+            if (second == pinned or self._deadline_admission_cost(candidate) != original_cost
+                    or not can_refill_with_progress(self.s.max_num_running_reqs, active, planned[:-1],
+                                                   second, progress=refill_progress)):
+                continue
+            emit("p2_draft_deadline_compared")
+            preferred = (deadline.prefer_tpot_swap(incumbent, candidate, now, query_tokens,
+                                                  first in self.cached_leases, second in self.cached_leases)
+                         if use_joint_slo else deadline.prefer_swap(first, second, now))
+            if not preferred:
+                continue
+            if (growth or use_joint_slo) and not self._equal_draft_growth_fits(
+                    (incumbent, candidate), query_tokens, growth):
+                continue
+            if growth:
+                emit("p2_draft_equal_growth_prefer_swap")
+            emit("p2_draft_deadline_prefer_swap")
+            if deadline.mode == "active":
+                emit("p2_draft_deadline_swap")
+                ordered = list(requests)
+                ordered[index], ordered[limit - 1] = incumbent, candidate
+                return ordered
+            break
         return requests
 
     def draft_wait_reason(self, request):
@@ -1507,6 +1524,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                elif request.status != RequestStatus.RUNNING:
+                    self._draft_deadline.prepared.pop(rid, None)
 
     def before_target(self,output):
         super().before_target(output)
@@ -1528,9 +1547,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            at = time.monotonic()
+            proposed = len(drafts or ())
             self._draft_deadline.observe_commit(
-                req.request_id, time.monotonic(), len(drafts or ()), len(generated),
+                req.request_id, at, proposed, len(generated),
             )
+            if self._draft_deadline.objective == "tpot":
+                first_ttft = time.time() - req.arrival_time if not proposed else 0.
+                self._draft_deadline.observe_tpot_delivery(
+                    req.request_id, at, proposed, len(generated), first_ttft)
         if req.is_finished():
             if req.request_id in self.cached_leases:
                 self.discard_cached(
@@ -1727,6 +1752,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     blocks=[b.block_id for b in blocks],
                     audit_blocks=[b.block_id for b in audit_blocks],
                     reuse=bool(cached),commit=commit,**ctx)
+                deadline = getattr(self, "_draft_deadline", None)
+                if deadline is not None and deadline.objective == "tpot":
+                    plan["deadline_query_tokens"] = prefill_cost
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise
@@ -1791,6 +1819,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
             self._audit_cleanup_safe = True
             self._audit_staged = False
+            if deadline is not None and deadline.objective == "tpot":
+                acknowledged_at = time.monotonic()
+                for plan in (payload or {}).get("plans", ()):
+                    deadline.observe_prepare(plan["req_id"], acknowledged_at, plan["reuse"],
+                                             plan["deadline_query_tokens"])
             if deadline is not None and any(plan.get("deadline_reordered") for plan in (payload or {}).get("plans", ())):
                 emit("p2_draft_deadline_worker_admitted")
         elif operation == 'drop' and (staged or not self._audit_cleanup_safe):

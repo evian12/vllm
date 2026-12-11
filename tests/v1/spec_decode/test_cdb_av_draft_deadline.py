@@ -23,6 +23,51 @@ def test_compare_predicted_misses_and_keep_ties():
     assert not deadline.prefer_swap("known", "unknown", 0.980)
 
 
+def test_joint_slo_uses_verified_prepare_history_and_existing_first_token():
+    clock = DraftDeadline("active", .04, objective="tpot", ttft_s=.2)
+    clock.target_cycle_s = .04
+    old, urgent = [SimpleNamespace(request_id=rid, max_tokens=9, num_output_tokens=6) for rid in ("old", "urgent")]
+    clock.observe_tpot_delivery("old", .8, 0, 1, .05)
+    clock.observe_tpot_delivery("urgent", .73, 0, 1, .06)
+    for i in range(8):
+        at = i * .05
+        clock.observe_prepare("sample", at, True, 2)
+        clock.observe_tpot_delivery("sample", at + .03, 3, 3, 0.)
+    assert clock.prefer_tpot_swap(old, urgent, 1., 2, True, True)
+    assert not clock.prefer_tpot_swap(old, urgent, 1., 2, True, False)
+    clock.first_output["urgent"] = (.73, .21, 1)
+    assert not clock.prefer_tpot_swap(old, urgent, 1., 2, True, True)
+
+
+def test_joint_slo_uses_fixed_two_metric_budgets(monkeypatch):
+    monkeypatch.setenv("CDB_AV_DRAFT_DEADLINE_MODE", "shadow")
+    monkeypatch.setenv("CDB_AV_DRAFT_ORDER_OBJECTIVE", "tpot")
+    monkeypatch.setenv("CDB_AV_DRAFT_JOINT_SLO_S", "0.1,0.02")
+    clock = DraftDeadline.from_env()
+    assert (clock.ttft_s, clock.budget_s) == (.1, .02)
+    monkeypatch.setenv("CDB_AV_DRAFT_JOINT_SLO_S", "0.1,inf")
+    with pytest.raises(ValueError, match="CDB_AV_DRAFT_JOINT_SLO_S"):
+        DraftDeadline.from_env()
+
+
+def test_joint_slo_compares_later_compatible_unstarted_draft_row(monkeypatch):
+    queue, requests = example_queue("active")
+    queue._draft_deadline.objective = "tpot"
+    first, incompatible = requests
+    urgent = SimpleNamespace(**vars(first) | {"request_id": "urgent"})
+    incompatible.num_tokens += 1
+    incompatible.num_computed_tokens += 1
+    queue.cached_leases.clear()
+    queue.commits.clear()
+    assert queue._deadline_admission_cost(first) == (24, 2)
+    queue._cdb_admit_token_limit = 24
+    monkeypatch.setattr(queue, "_equal_draft_growth_fits", lambda pair, query, growth: (
+        pair == (first, urgent) and (query, growth) == (24, 2)))
+    monkeypatch.setattr(queue._draft_deadline, "prefer_tpot_swap", lambda old, new, *args: new is urgent)
+    assert queue._deadline_draft_order([first, incompatible, urgent], None) == [urgent, incompatible, first]
+    assert queue.leases == queue.cached_leases == {}
+
+
 def example_queue(mode):
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
     deadline = DraftDeadline(mode, 0.04)
