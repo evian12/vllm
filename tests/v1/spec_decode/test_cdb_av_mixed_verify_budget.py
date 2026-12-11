@@ -3,6 +3,7 @@
 
 from random import Random
 from time import time
+from types import SimpleNamespace
 
 import pytest
 from transformers import OPTConfig
@@ -58,6 +59,25 @@ def test_shared_deadlines_match_independent_evaluations():
         assert [[a.dominates(b) for b in shared] for a in shared] == [
             [a.dominates(b) for b in independent] for a in independent
         ]
+
+
+def test_unexecuted_choice_does_not_count_as_a_dispatch_or_commit(monkeypatch):
+    events = []
+    monkeypatch.setattr(cdb_av_mixed_verify_budget, "emit", lambda kind, **_: events.append(kind))
+    model = MixedVerifyBudget("active", Budget(1., .1, 2.))
+    expected = SimpleNamespace(scheduled={"ready": 3, "fresh": 16}, verify={"ready"}, fresh={"fresh"})
+    model.expected_target = expected
+    model.begin_schedule()
+    assert model.expected_target is None
+    assert events == ["p2_mixed_verify_budget_not_dispatched"]
+
+    model.expected_target = expected
+    empty = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={},
+                            scheduled_spec_decode_tokens={}, scheduled_new_reqs=[])
+    model.begin(empty, {})
+    model.observe({}, {})
+    assert events[-1] == "p2_mixed_verify_budget_dispatch_mismatch"
+    assert model.expected_target is None
 
 
 @pytest.mark.parametrize(
@@ -148,6 +168,8 @@ def test_same_prefill_admission_with_budgeted_verify(
 
     if expected:
         queue.before_target(scheduled)
+        assert "p2_mixed_verify_budget_dispatch_match" in choices
+        assert "p2_mixed_verify_budget_committed" not in choices
         execution_ids = list(scheduled.num_scheduled_tokens)
         outputs = scheduler.update_from_output(scheduled, ModelRunnerOutput(
             req_ids=execution_ids, req_id_to_index={r: i for i, r in enumerate(execution_ids)},
@@ -160,3 +182,4 @@ def test_same_prefill_admission_with_budgeted_verify(
         assert budget.streams["fresh"].first_tokens == 1
         assert "urgent" not in budget.streams
         assert budget.deliveries[-1][1] == sum(map(len, official.values()))
+        assert choices[-1] == "p2_mixed_verify_budget_committed"

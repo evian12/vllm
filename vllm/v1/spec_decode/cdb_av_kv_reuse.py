@@ -1310,6 +1310,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin=2*self.s.max_num_running_reqs) is not None
 
     def begin_target_schedule(self, token_budget=None):
+        budget = getattr(self, "_mixed_verify_budget", None)
+        if budget is not None:
+            budget.begin_schedule()
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests

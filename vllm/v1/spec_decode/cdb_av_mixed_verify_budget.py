@@ -7,6 +7,7 @@ from math import isfinite
 from statistics import median
 from time import monotonic, time
 
+from vllm.logger import init_logger
 from vllm.v1.spec_decode.cdb_av_refill import emit
 from vllm.v1.spec_decode.cdb_av_target_action_budget import (
     Budget,
@@ -14,6 +15,8 @@ from vllm.v1.spec_decode.cdb_av_target_action_budget import (
     Stream,
     assess_same_end,
 )
+
+logger = init_logger(__name__)
 
 
 def _shape(scheduled, verify):
@@ -42,29 +45,50 @@ class MixedVerifyBudget:
         self.elapsed = defaultdict(lambda: deque(maxlen=32))
         self.deliveries = deque(maxlen=128)
         self.dispatch = None
+        self.expected_target = None
+
+    def begin_schedule(self):
+        if self.expected_target is not None:
+            self.expected_target = None
+            emit("p2_mixed_verify_budget_not_dispatched")
 
     def begin(self, output, requests):
+        expected, self.expected_target = self.expected_target, None
+        scheduled = output.num_scheduled_tokens
+        verify = output.scheduled_spec_decode_tokens
+        matched = False
+        if expected is not None:
+            fresh = {request.req_id for request in output.scheduled_new_reqs}
+            matched = (expected.scheduled == scheduled and expected.verify == verify.keys()
+                       and expected.fresh == fresh)
+            if matched:
+                emit("p2_mixed_verify_budget_dispatch_match")
+            else:
+                emit("p2_mixed_verify_budget_dispatch_mismatch")
+                logger.warning("[CDB_MIXED_VERIFY_DISPATCH_MISMATCH] mode=%s expected=%s actual=%s",
+                               self.mode, expected.scheduled, scheduled)
         if not output.total_num_scheduled_tokens:
             self.dispatch = None
             return
-        scheduled = output.num_scheduled_tokens
-        verify = output.scheduled_spec_decode_tokens
         waiting = {rid: (requests[rid].arrival_time, requests[rid].max_tokens,
                          requests[rid].num_output_tokens) for rid in scheduled}
-        self.dispatch = (monotonic(), _shape(scheduled, verify), scheduled, verify, waiting)
+        self.dispatch = (monotonic(), _shape(scheduled, verify), scheduled, verify, waiting, matched)
 
     def observe(self, outputs, requests):
         if self.dispatch is None:
             return
-        start, shape, scheduled, verify, waiting = self.dispatch
+        start, shape, scheduled, verify, waiting, matched = self.dispatch
         self.dispatch = None
         now, total = time(), 0
+        delivered = set() if matched else None
         for batch in outputs.values():
             for row in batch:
                 rid = row.request_id
                 count = len(row.new_token_ids)
                 if not count or rid not in waiting:
                     continue
+                if delivered is not None:
+                    delivered.add(rid)
                 arrived, limit, before = waiting[rid]
                 total += count
                 if rid in verify:
@@ -81,6 +105,8 @@ class MixedVerifyBudget:
         self.elapsed[shape].append(monotonic() - start)
         if total:
             self.deliveries.append((now, total))
+        if delivered == scheduled.keys():
+            emit("p2_mixed_verify_budget_committed")
 
     def choose(self, original, plans, requests):
         now = time()
@@ -141,4 +167,5 @@ class MixedVerifyBudget:
                  deferred=sorted(original.verify - winner.verify))
             if self.mode == "active":
                 emit("p2_mixed_verify_budget_reordered")
+            self.expected_target = winner if self.mode == "active" else original
         return winner if self.mode == "active" else None
