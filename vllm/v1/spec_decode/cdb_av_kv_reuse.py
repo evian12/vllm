@@ -1304,13 +1304,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
     def fund_target_prefill(self, request, count, scheduled_verify):
-        """Reclaim only Prefill's real deficit, with a terminal Verify in this batch."""
+        """Find backing for the next actual Prefill allocation."""
+        post_forward = getattr(self, "_post_forward_reclaim", False)
         if (not getattr(self, "_combined_prefill_reclaim", False)
-                or not scheduled_verify or request.status != RequestStatus.WAITING
+                or (not post_forward and not scheduled_verify)
+                or request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens
                 or request.has_encoder_inputs or request.lora_request is not None
                 or count != request.num_prompt_tokens or count <= 0):
             return False
+        if post_forward:
+            return self._fund_prefill_after_target_commit(request, count, scheduled_verify)
         from dataclasses import replace
 
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
@@ -1392,6 +1396,92 @@ class ReuseDraftQueue(PersistentDraftQueue):
             head=request.request_id, donor=rid, pages=short, rebuild=rebuild,
             ending_verify=sorted(terminal), free_before=free, at_ns=time.monotonic_ns())))
         return True
+
+    def _fund_prefill_after_target_commit(self, request, count, scheduled_verify):
+        """Decide on acknowledged capacity after the previous Target forward."""
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        committed = getattr(self, "_target_forward_settled_ns", None)
+        if committed is None:
+            return False
+        s, block = self.s, self.block_size
+        manager = s.kv_cache_manager
+        target_free = manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        first_pages = (count + block - 1) // block
+        draft_pages = (count + block) // block
+        short = first_pages - target_free
+        if short <= 0 or draft_pages > draft_free:
+            return False
+        rid = request.request_id
+        claims = {c.request_id: c for c in self._safe_kv_claims(request)}
+        head = claims[rid]
+        if first_pages > head.max_target or draft_pages > head.max_draft:
+            return False
+        pin = self._live_progress_id(claims.values())
+        if pin is None:
+            return False
+        claims[rid] = replace(head, target=first_pages, draft=draft_pages)
+        available_draft = draft_free - draft_pages
+        offers = []
+        for donor_id in sorted(self.ready.keys() - scheduled_verify.keys() - {pin}):
+            if donor_id in self.leases or donor_id in self.inflight:
+                continue
+            donor, claim = s.requests[donor_id], claims[donor_id]
+            computed = donor.num_tokens - 1
+            if (donor.status != RequestStatus.RUNNING or donor.is_finished()
+                    or donor.num_computed_tokens != computed or donor.num_output_placeholders
+                    or donor.has_encoder_inputs or donor.lora_request is not None):
+                continue
+            query_end = donor.num_tokens + len(self.ready[donor_id]["tokens"])
+            if query_end > s.max_model_len - 1:
+                continue
+            owned, = manager.coordinator.get_blocks(donor_id)
+            if len(owned) != claim.target:
+                continue
+            reclaimable = 0
+            for page in reversed(owned[1:]):
+                if page.is_null or page.ref_cnt != 1:
+                    break
+                reclaimable += 1
+            min_kept = max(1, (query_end - s.max_num_scheduled_tokens + block - 1) // block)
+            upper = min(reclaimable, claim.target - min_kept)
+            if upper < short:
+                continue
+
+            def fits(take):
+                revised = dict(claims)
+                revised[donor_id] = replace(claim, target=claim.target - take)
+                return progress_sequence(
+                    target_free + take - first_pages, available_draft,
+                    revised.values(), margin=2 * s.max_num_running_reqs,
+                    progress=pin) is not None
+
+            if not fits(upper):
+                continue
+            lower = short
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if fits(middle):
+                    upper = middle
+                else:
+                    lower = middle + 1
+            keep = claim.target - lower
+            rebuild = max(0, computed - keep * block)
+            offers.append((rebuild, lower, donor_id, keep, computed, owned))
+        for rebuild, take, donor, keep, computed, owned in sorted(offers, key=lambda o: o[:3]):
+            if not self._release_target_suffix(donor, keep, owned):
+                continue
+            s.requests[donor].num_computed_tokens = min(computed, keep * block)
+            self.ready[donor]["target_rebuild"] = rebuild
+            logger.info("[CDB_TARGET_PREFILL_RECLAIM] %s", json.dumps(dict(
+                head=rid, donor=donor, pages=take, materialized_inputs=rebuild,
+                rebuild=rebuild, physical_deficit=short, free_before=target_free,
+                prior_forward_settled_at_ns=committed, ending_verify=[], at_ns=time.monotonic_ns())))
+            return True
+        return False
 
     def _release_target_suffix(self, rid, keep, owned):
         manager = self.s.kv_cache_manager
@@ -1489,9 +1579,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return blocks
 
     def note_target_pages_available(self, free_before):
+        self._target_forward_settled_ns = time.monotonic_ns()
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
-            self._target_release_at = time.monotonic_ns()
+            self._target_release_at = self._target_forward_settled_ns
 
     def has_confirmed_draft_context(self, req):
         if super().has_confirmed_draft_context(req):
@@ -1874,6 +1965,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
+        if self._post_forward_reclaim and not self._coordinate_verify_recovery:
+            raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}

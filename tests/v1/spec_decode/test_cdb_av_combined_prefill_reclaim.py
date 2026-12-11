@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
@@ -48,3 +49,48 @@ def test_target_trim_for_real_prefill_deficit_with_ending_verify(left,free,passe
     if passed:
         assert q.ready["donor"]["target_rebuild"]==3
         assert pool.free_blocks.call_args.args[0][0].block_id==13
+
+
+@pytest.mark.parametrize("release_before_decision, reclaims", [(0, True), (1, False)])
+def test_post_forward_prefill_uses_actual_balances_and_no_unfinished_terminal_credit(
+    release_before_decision, reclaims,
+):
+    pool = BlockPool(48, False, 16)
+    owned = pool.get_new_blocks(12)
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._combined_prefill_reclaim = True
+    q._post_forward_reclaim = True
+    q.block_size, q.max_k, q._kv_progress_request_id = 16, 8, "pin"
+    q.leases, q.inflight, q._target_page_wait = {}, {}, {}
+    head = NS(request_id="head", status=RequestStatus.WAITING, num_prompt_tokens=64,
+              num_output_tokens=0, num_computed_tokens=0, has_encoder_inputs=False,
+              lora_request=None)
+    donor = NS(status=RequestStatus.RUNNING, num_tokens=160, num_computed_tokens=159,
+               num_output_placeholders=0, has_encoder_inputs=False, lora_request=None,
+               is_finished=lambda:False)
+    q.ready = {"donor": {"tokens":[1,2,3]}}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda:16)
+    q.s = NS(max_model_len=256, max_num_scheduled_tokens=128, max_num_running_reqs=4,
+             requests={"donor":donor}, kv_cache_manager=NS(block_pool=pool,
+             coordinator=NS(get_blocks=lambda rid:(owned,))))
+    q._safe_kv_claims = lambda _: [
+        KVClaim("pin",12,1,12,1), KVClaim("donor",len(owned),1,16,6),
+        KVClaim("head",0,0,8,8),
+    ]
+    q.rpc = Mock(side_effect=lambda _, p: dict(
+        serial=p["serial"], request=p["request"], released=p["pages"][p["keep"]:]))
+    assert not q.fund_target_prefill(head, 64, {"pin":[1]})
+    assert not q.rpc.called
+    free = pool.get_num_free_blocks()
+    if release_before_decision:
+        pool.free_blocks(filler[:release_before_decision])
+    q.note_target_pages_available(free)
+    assert q.fund_target_prefill(head, 64, {}) == reclaims
+    if reclaims:
+        assert q.rpc.call_count == 1 and len(owned) == 3
+        assert pool.get_num_free_blocks() == 12
+        assert donor.num_computed_tokens == 48
+        assert q.ready["donor"]["target_rebuild"] == 111
+    else:
+        assert not q.rpc.called
