@@ -571,7 +571,10 @@ class ReuseDraftSession(PersistentDraftSession):
             if (other_owned.intersection(blocks) or len(set(blocks)) != len(blocks)
                     or any(b <= 0 for b in blocks)):
                 raise RuntimeError('Cross-request KV lease collision')
-            if len(blocks) * self.block_size < len(prefix) + plan['cap']:
+            last_input = len(prefix) + plan['cap'] - int(bool(plan.get('exact_draft_input_slots')))
+            if plan.get('draft_on_demand'):
+                last_input = len(prefix)
+            if len(blocks) * self.block_size < last_input:
                 raise RuntimeError('P2 insufficient leased KV capacity')
 
             start, reason, old_valid = 0, None, 0
@@ -625,7 +628,9 @@ class ReuseDraftSession(PersistentDraftSession):
                 next_position=end - 1, next_token=prefix[-1],
                 ready=False, ready_at=None, origin_window=self.window,
                 prefix=prefix, kv_inputs=list(prefix[:start]),
-                stale_kv_end=old_valid)
+                stale_kv_end=old_valid,
+                packed_ready_recovery=bool((plan.get('commit') or {}).get('packed_ready_recovery')),
+                draft_on_demand=bool(plan.get('draft_on_demand')))
             if getattr(self, 'horizon', 0) is None:
                 # An online Target boundary can precede this row's first Forward.
                 member['prefill_cursor'] = start
@@ -661,6 +666,9 @@ class ReuseDraftSession(PersistentDraftSession):
         materialized = sum(end - start for _, start, end, _, _, _ in self.pending_prefill)
         if materialized + len(self.active) <= budget:
             return None
+        if any(self.members[rid].get('packed_ready_recovery')
+               for _, _, _, _, rid, _ in self.pending_prefill):
+            raise RuntimeError('Packed READY recovery must fit one Draft forward')
         if (len(self.pending_prefill) != 1 or budget <= len(self.active)
                 or (self.horizon is not None and self.steps_completed >= self.horizon)):
             raise RuntimeError('Invalid chunked Draft prefill budget')
@@ -707,7 +715,45 @@ class ReuseDraftSession(PersistentDraftSession):
         member['ready'] = False
         self.active.append(rid)
 
-    def step(self, draft_extension=None):
+    def _apply_draft_page_plan(self, plan):
+        """Validate next-input ownership before growing or ending active rows."""
+        if plan["window"] != self.window or plan["step"] != self.steps_completed:
+            raise RuntimeError("Stale Draft page plan")
+        owned = {block for member in self.members.values() for block in member["blocks"]}
+        owned.update(block for member in self.cached.values() for block in member["blocks"])
+        owned.update(block for member in self.suspended.values() for block in member["blocks"])
+        ids = set()
+        for rid, position, old, new in plan["rows"]:
+            member = self.members.get(rid)
+            if (rid in ids or rid not in self.active or member is None
+                    or not member.get("draft_on_demand") or member["ready"]
+                    or member["progress"] < 1 or member["next_position"] != position
+                    or old != member["blocks"] or position != len(old) * self.block_size
+                    or (new is not None and (new <= 0 or new in owned))):
+                raise RuntimeError("Invalid next-input Draft page plan")
+            ids.add(rid)
+            if new is not None:
+                owned.add(new)
+
+        stopped = []
+        for rid, position, _, new in plan["rows"]:
+            member = self.members[rid]
+            if new is None:
+                member["ready"] = True
+                member["ready_at"] = time.monotonic()
+                self.active.remove(rid)
+                stopped.append(rid)
+                emit("ready", window=self.window, step=self.steps_completed,
+                     req_id=rid, ready_at=member["ready_at"], tokens=member["tokens"],
+                     fingerprint=member["fingerprint"], reason="draft_page_limit",
+                     k_source=member.get("k_source", "configured"), k_cap=member["cap"],
+                     k_actual=member["progress"])
+            else:
+                member["blocks"].append(new)
+        return stopped
+
+    def step(self, draft_extension=None, draft_page_plan=None):
+        stopped = self._apply_draft_page_plan(draft_page_plan) if draft_page_plan is not None else []
         if draft_extension is not None:
             draft_extension = tuple(draft_extension)
             self._extend_fresh_stop(draft_extension)
@@ -715,6 +761,11 @@ class ReuseDraftSession(PersistentDraftSession):
             self._fresh_extension_offers = ()
         partial = self._continue_long_prefill()
         if partial is not None:
+            if stopped:
+                partial["newly_completed_req_ids"].extend(stopped)
+                partial["page_limited_ready"] = stopped
+            if draft_page_plan is not None:
+                partial["draft_pages_ack"] = draft_page_plan["rows"]
             return partial
         decode_inputs = {
             rid: (self.members[rid]['next_position'],
@@ -782,6 +833,11 @@ class ReuseDraftSession(PersistentDraftSession):
                 if rid != extended_id
                 and 0 < status['progress'][rid] < self.members[rid]['cap'])
             status['draft_extension_offers'] = self._fresh_extension_offers
+        if stopped:
+            status["newly_completed_req_ids"].extend(stopped)
+            status["page_limited_ready"] = stopped
+        if draft_page_plan is not None:
+            status["draft_pages_ack"] = draft_page_plan["rows"]
         return status
 
     def boundary(self, *, online_window=None, online_step=None):
@@ -1488,8 +1544,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self._resident_draft_funding = is_enabled("CDB_AV_RESIDENT_DRAFT_FUNDING")
+        self._packed_ready_recovery = is_enabled("CDB_AV_PACKED_READY_RECOVERY")
+        self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
+        if self._draft_on_demand and not self._packed_ready_recovery:
+            raise ValueError("On-demand Draft pages require packed READY recovery")
+        if self._packed_ready_recovery and (
+                not self._resident_draft_funding or not self.online_phase_enabled
+                or not self._uses_mixed_prefill or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
+            raise ValueError("Packed READY recovery requires resident Draft funding and online mixed HF Draft")
+
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
+        if self._draft_on_demand and self._draft_extension_enabled:
+            raise ValueError("On-demand Draft pages and Draft Extension require separate trials")
         if self._draft_extension_enabled and (
                 not self.progress_kv_enabled
                 or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
@@ -1541,6 +1608,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.contexts.pop(rid,None);self.carry.pop(rid,None)
         emit('reuse_lease_park',window=self.window,req_id=rid,blocks=[b.block_id for b in blocks])
 
+    def _draft_cap_on_retained_pages(self, prefix_tokens, pages, cap):
+        """The final sampled candidate is not forwarded by Draft."""
+        return max(0, min(cap, pages * self.block_size - prefix_tokens + 1))
+
+    def _packed_ready_keep_floor(self, context, candidates, held, terminal):
+        """Cover the full restored prefix and one input for each possible peer."""
+        if terminal:
+            return 0
+        if not getattr(self, "_packed_ready_recovery", False):
+            valid = context + candidates - 1
+            return min(held, (valid + self.block_size - 1) // self.block_size)
+        budget = self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs + 1
+        # Under a full accept, keep only the old prefix that must survive so
+        # accepted inputs, the bonus and extra replay fit one ordinary forward.
+        missing = max(0, context + candidates + 1 - budget)
+        return min(held, (missing + self.block_size - 1) // self.block_size)
+
     def _fund_blocked_resident_draft(self, request, extra, cap):
         """Try READY-only recovery after the ordinary Draft plan was actually denied."""
         from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_funding_plan
@@ -1567,10 +1651,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or 'kv_valid_upto' in row or not row['tokens']
                     or any(b.ref_cnt != 1 or b.is_null for b in pages)):
                 continue
-            valid = row['context_tokens'] + len(row['tokens']) - 1
-            keep = (valid+self.block_size-1)//self.block_size
             terminal = req.max_tokens - req.num_output_tokens == 1
-            expendable = len(pages) if terminal else len(pages)-keep
+            keep = self._packed_ready_keep_floor(
+                row['context_tokens'], len(row['tokens']), len(pages), terminal)
+            expendable = len(pages) - keep
             if expendable > 0:
                 offers.append((did, expendable, verify_growth(req, len(row['tokens']))))
         plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
@@ -1587,10 +1671,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ack = self._ack_ready_suffix(did, keep, physical_requirement=None)
             if ack is None:
                 raise RuntimeError('Prechecked READY Draft funding lost ownership')
+            row = self.ready[did]
+            discarded = row['context_tokens'] + len(row['tokens']) - 1 - ack['valid_inputs']
+            if discarded > 0 and getattr(self, "_packed_ready_recovery", False):
+                row['packed_ready_recovery'] = True
             logger.info('[CDB_DRAFT_FUNDING_ACK] %s', json.dumps(dict(
                 donor=did, receiver=rid, keep=keep, pages=ack['released'],
                 terminal=self.s.requests[did].max_tokens-self.s.requests[did].num_output_tokens==1,
-                valid=ack['valid_inputs'], position=request.num_tokens)))
+                valid=ack['valid_inputs'], discarded_valid_inputs=discarded, position=request.num_tokens)))
         if not self.draft_allocation_fits_kv(request, extra):
             raise RuntimeError('Post-ACK Draft funding proof changed')
         return True
@@ -1735,6 +1823,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         )
         if 'kv_valid_upto' in record:
             self.commits[req.request_id]['kv_valid_upto'] = record['kv_valid_upto']
+        if record.get('packed_ready_recovery'):
+            self.commits[req.request_id]['packed_ready_recovery'] = True
 
     def _rollback_allocations(self, allocations):
         """Free temporary allocations, retaining ownership records on failure."""
@@ -1846,9 +1936,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             token_limit = self._cdb_admit_token_limit
             budget = self.s.max_num_scheduled_tokens
             charge = prefill_cost
+            if (commit and commit.get('packed_ready_recovery')
+                    and planned_prefill_tokens + prefill_cost > (
+                        token_limit if token_limit is not None else budget - self.s.max_num_running_reqs + 1)):
+                continue
             if (os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') == '1'
                     and token_limit and prefill_cost > token_limit):
-                if plans:
+                if plans or (commit and commit.get('packed_ready_recovery')):
                     continue
                 charge = token_limit
             if charge > budget:
@@ -1882,10 +1976,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
                 continue
 
-            n=(req.num_tokens+cap+self.block_size-1)//self.block_size
-            extra=max(0,n-len(cached))
             audit=os.getenv('CDB_AV_REUSE_VALIDATE','0')=='1'
-            short = pool.get_num_free_blocks() < extra + (n if audit else 0) + self.s.max_num_running_reqs * 2
+            packed_recovery = getattr(self, "_packed_ready_recovery", False) and not audit
+            on_demand = packed_recovery and getattr(self, "_draft_on_demand", False)
+            necessary_inputs = req.num_tokens if on_demand else req.num_tokens + cap - int(packed_recovery)
+            n = (necessary_inputs + self.block_size - 1) // self.block_size
+            extra = max(0, n - len(cached))
+            alloc_floor = extra + (n if audit else 0) + self.s.max_num_running_reqs * 2
+            short = ((not packed_recovery or extra > 0)
+                     and pool.get_num_free_blocks() < alloc_floor)
             denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
             funded = False
             if denied:
@@ -1893,9 +1992,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
                     funded = self._fund_blocked_resident_draft(req, extra, cap)
                 if not funded:
-                    if short:
-                        self.discard_cached([rid] if cached_owner is not None else [], 'capacity_fallback')
-                    continue
+                    local_cap = self._draft_cap_on_retained_pages(len(prefix), len(cached), cap) if packed_recovery else 0
+                    if (local_cap and (not self.safe_kv_enabled
+                                      or self.draft_allocation_fits_kv(req, 0))):
+                        logger.info('[CDB_DRAFT_PAGE_CAP] %s', json.dumps(dict(
+                            id=rid, position=req.num_tokens, cap=cap, local_cap=local_cap,
+                            window=self.window, held=len(cached))))
+                        cap, k_source = local_cap, 'draft_page_limit'
+                        n, extra = len(cached), 0
+                    else:
+                        if short and not packed_recovery:
+                            self.discard_cached([rid] if cached_owner is not None else [], 'capacity_fallback')
+                        continue
 
             # Stage all fallible work before transferring cached lease ownership,
             # publishing an active lease, or consuming the commit certificate.
@@ -1921,6 +2029,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     blocks=[b.block_id for b in blocks],
                     audit_blocks=[b.block_id for b in audit_blocks],
                     reuse=bool(cached),commit=commit,**ctx)
+                if packed_recovery:
+                    plan['exact_draft_input_slots'] = True
+                if on_demand:
+                    plan['draft_on_demand'] = True
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise
@@ -1952,6 +2064,48 @@ class ReuseDraftQueue(PersistentDraftQueue):
             planned_prefill_tokens+=prefill_cost
         return plans
 
+    def _prepare_next_draft_pages(self):
+        previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
+        if previous_window != self.window:
+            progress = {rid: state["progress"] for rid, state in self.carry.items()}
+        candidates = []
+        pin = getattr(self, "_kv_progress_request_id", None)
+        for rid, count in progress.items():
+            if count < 1 or rid not in self.leases:
+                continue
+            request = self.s.requests[rid]
+            position = request.num_tokens - 1 + count
+            if position >= len(self.leases[rid]) * self.block_size:
+                if position != len(self.leases[rid]) * self.block_size:
+                    raise RuntimeError("On-demand Draft skipped a physical page")
+                candidates.append((rid, position, count))
+        candidates.sort(key=lambda item: item[0] != pin)
+        plan = []
+        for rid, position, count in candidates:
+            current = self.leases[rid]
+            old = [b.block_id for b in current]
+            request = self.s.requests[rid]
+            fit = (self.draft_pool.get_num_free_blocks() > 0
+                   and self.draft_allocation_fits_kv(request, 1))
+            if not fit:
+                verify_k = min(self.max_k, count + 1)
+                fit = self._fund_blocked_resident_draft(request, 1, verify_k)
+            replacement = None
+            if fit:
+                block, = self.draft_pool.get_new_blocks(1)
+                current.append(block)
+                self.history_pages.add(block.block_id)
+                replacement = block.block_id
+            plan.append((rid, position, old, replacement))
+        return plan
+
+    def online_target_reason(self, status, admitted):
+        reason = super().online_target_reason(status, admitted)
+        if (reason is None and not admitted and not status.get("prefill_pending")
+                and status.get("page_limited_ready")):
+            return "draft_page_limit"
+        return reason
+
     def rpc(self,operation,payload=None):
         staged = getattr(self, '_audit_staged', False)
         if operation == 'open' and staged:
@@ -1976,8 +2130,28 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._audit_cleanup_safe = False
         deadline = getattr(self, "_draft_deadline", None)
         measure_step = operation == "step" and deadline is not None
+        on_demand = operation == "step" and getattr(self, "_draft_on_demand", False)
+        page_plan = None
+        if on_demand:
+            if payload:
+                raise RuntimeError("On-demand Draft pages cannot be combined with Draft Extension")
+            rows = self._prepare_next_draft_pages()
+            if rows:
+                page_plan = dict(window=self.window, step=self._p3_steps, rows=rows)
+                payload = dict(draft_page_plan=page_plan)
         started = time.monotonic() if measure_step else 0
         result=super().rpc(operation,payload)
+        if on_demand:
+            if page_plan is not None:
+                if result.get("draft_pages_ack") != page_plan["rows"]:
+                    raise RuntimeError("Draft page plan acknowledgement mismatch")
+                stopped = sum(row[-1] is None for row in rows)
+                logger.info("[CDB_DRAFT_ON_DEMAND] %s", json.dumps(dict(
+                    window=self.window, rows=[dict(id=r, position=p, page=b) for r,p,_,b in rows],
+                    stops=stopped)))
+            self._demand_draft_progress = (
+                self.window, {rid: result["progress"][rid] for rid in result["active_req_ids"]})
+
         if (measure_step and not result.get("prefill_pending")
                 and (result.get("active_req_ids") or result.get("newly_completed_req_ids"))):
             deadline.observe_step(time.monotonic() - started)

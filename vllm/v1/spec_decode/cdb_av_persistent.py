@@ -366,6 +366,8 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_prepare':
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
+        if (page_plan := payload.get('draft_page_plan')) is not None:
+            return session.step(draft_page_plan=page_plan)
         if (extension := payload.get('draft_extension')) is not None:
             return session.step(draft_extension=extension)
         return session.step()
