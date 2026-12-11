@@ -1193,6 +1193,28 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
+    def _first_prefill_can_stage(self, request, count, claims, free, target):
+        """Preserve the current finisher and preflight the full first Draft lease."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        if count != request.num_prompt_tokens or not target:
+            return False
+        pin = self._live_progress_id(claims)
+        if pin is None or pin == request.request_id:
+            return False
+        # Bound prefill supply even across consecutive Target ticks. A new
+        # request with no published Draft work already occupies this allowance.
+        published = self.ready.keys() | self.leases.keys() | self.inflight.keys()
+        if any(resident.num_output_tokens <= 1 and resident.request_id not in published
+               for resident in self.s.running):
+            return False
+
+        first_draft_length = min(count + 1 + self.max_k, self.s.max_model_len)
+        draft = (first_draft_length + self.block_size - 1) // self.block_size
+        return progress_after_growth(
+            *free, claims, request.request_id, target=target, draft=draft,
+            margin=2 * self.s.max_num_running_reqs, progress=pin) is not None
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1223,11 +1245,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
                     and not self._prefill_cohort_fits(request, claims, target_free, draft_free)):
+                free = (target_free, draft_free)
+                target_growth = max(0, pages - claim.target)
                 if getattr(self, "_staged_prefill_shadow", False):
-                    self._observe_staged_prefill(
-                        request, claims, (target_free, draft_free),
-                        max(0, pages - claim.target), num_new_tokens)
-                return False
+                    self._observe_staged_prefill(request, claims, free, target_growth, num_new_tokens)
+                if (not getattr(self, "_bounded_staged_prefill", False)
+                        or computed != 0 or lookahead != 0 or claim.target or claim.draft
+                        or not self._first_prefill_can_stage(
+                            request, num_new_tokens, claims, free, target_growth)):
+                    return False
+                logger.info("[CDB_BOUNDED_STAGED_PREFILL] %s", json.dumps(dict(
+                    id=request.request_id, at_ns=time.monotonic_ns(), wall_s=time.time(),
+                    window=self.window, target_growth=target_growth, free=free,
+                    pin=self._live_progress_id(claims))))
             order = progress_after_growth(
                 target_free, draft_free, claims, request.request_id,
                 target=max(0, pages-claim.target), margin=margin,
@@ -1447,6 +1477,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
+        self._bounded_staged_prefill = is_enabled("CDB_AV_BOUNDED_STAGED_PREFILL")
+        if self._bounded_staged_prefill and (
+                not self.online_phase_enabled or not self.progress_kv_enabled
+                or not self._preserve_prefill_kv_headroom):
+            raise ValueError("Bounded staged Prefill needs online domain_refill and the cohort gate")
         self._draft_extension_enabled = is_enabled(
             'CDB_AV_DRAFT_EXTENSION', default=False)
         if self._draft_extension_enabled and (
