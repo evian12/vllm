@@ -1281,6 +1281,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         by_id = {claim.request_id: claim for claim in claims}
         free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
+        short_queries = []
         for req, count in denied:
             rid = req.request_id
             record = self.ready.get(rid)
@@ -1300,14 +1301,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             next_pages = (next_end + self.block_size - 1) // self.block_size
             if next_pages > claim.max_draft:
                 continue
-            if getattr(self, "target_tail_joint", False) and end <= scheduler.max_model_len:
-                blocks = self._fund_normal_ready_query(req, count, claims, free, pin,
-                                                       max(0, next_pages - claim.draft))
-                if blocks is not None:
-                    self._target_selected_ready.add(rid)
-                    logger.info("[CDB_READY_QUERY_FILL] %s", rid)
-                    return req, count, blocks
-            if end > min(scheduler.max_model_len, claim.target * self.block_size):
+            if end > scheduler.max_model_len:
+                continue
+            if end > claim.target * self.block_size:
+                if getattr(self, "target_tail_joint", False):
+                    short_queries.append((req, count, max(0, next_pages - claim.draft)))
                 continue
             if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
                                      margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
@@ -1320,6 +1318,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_selected_ready.add(rid)
             logger.info("[CDB_READY_QUERY_FILL] %s", rid)
             return req, count, blocks
+        # Only consider a transfer after every eligible whole query on existing
+        # pages has had a scheduling opportunity under the same successor proof.
+        for req, count, draft_growth in short_queries:
+            blocks = self._fund_normal_ready_query(req, count, claims, free, pin, draft_growth)
+            if blocks is not None:
+                self._target_selected_ready.add(req.request_id)
+                logger.info("[CDB_READY_QUERY_FILL] %s", req.request_id)
+                return req, count, blocks
         return None
 
     def _first_prefill_can_stage(self, request, count, claims, free, target):
