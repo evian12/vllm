@@ -90,6 +90,37 @@ def test_gate_counts_do_not_move_the_low_log_checkpoint(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "tokens,demand,fits,reason,checked",
+    [(8, True, True, "prefill_token_budget", False),
+     (32, False, True, "prefill_refill_demand", False),
+     (32, True, False, "prefill_kv_admission", True),
+     (32, True, True, None, True)],
+)
+def test_prefill_admission_gates_record_only_the_first_failed_check(
+    monkeypatch, tokens, demand, fits, reason, checked,
+):
+    head, = create_requests(num_requests=1, num_tokens=16, max_tokens=32)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.s = SimpleNamespace(waiting=SimpleNamespace(peek_request=lambda: head),
+                              running=[], scheduler_config=SimpleNamespace(long_prefill_token_threshold=0))
+    queue._online_prefill_wait = 0.
+    queue._mixed_verify_budget = MixedVerifyBudget("shadow", Budget(1., .1, 2.))
+    queue.target_refill_demand_allows = lambda: demand
+    reasons, proofs = [], []
+
+    def prove(request, count, **kwargs):
+        proofs.append((request, count, kwargs))
+        return fits
+
+    queue.target_allocation_fits_kv = prove
+    monkeypatch.setattr(cdb_av_mixed_verify_budget, "emit", lambda _, **data: reasons.append(data["reason"]))
+    assert queue.online_prefill_fits((), set(), tokens) == (reason is None)
+    assert reasons == ([reason] if reason else [])
+    expected = [(head, 16, dict(computed=0, lookahead=0, require_complete_reservation=True))]
+    assert proofs == (expected if checked else [])
+
+
+@pytest.mark.parametrize(
     "mode,long_challenger,expected,gate",
     [("off", False, False, None), ("shadow", False, False, None),
      ("active", True, False, "alternate_shape"), ("active", False, True, None),

@@ -956,12 +956,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_batch_externality_shadow", False):
             self._externality_nominees = selected
         if getattr(self, "_online_mix_waiting_prefill", False):
-            full_ready = capacity > 1 and len(selected) == capacity
-            if full_ready and self.online_prefill_fits(selected[:-1], occupied, token_budget):
-                return self._budgeted_mixed_verify(selected, token_budget)
-            budget = getattr(self, "_mixed_verify_budget", None)
-            if budget is not None and self.s.waiting:
-                budget.record_gate("prefill_not_admitted" if full_ready else "ready_width")
+            if capacity > 1 and len(selected) == capacity:
+                if self.online_prefill_fits(selected[:-1], occupied, token_budget):
+                    return self._budgeted_mixed_verify(selected, token_budget)
+            elif self.s.waiting:
+                budget = getattr(self, "_mixed_verify_budget", None)
+                if budget is not None:
+                    budget.record_gate("ready_width")
         return selected
 
     def _budgeted_mixed_verify(self, selected, token_budget):
@@ -1121,29 +1122,46 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def online_prefill_fits(self, verify, occupied, token_budget):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
-        if not self.s.waiting or token_budget is None:
+        if not self.s.waiting:
+            return False
+        budget = getattr(self, "_mixed_verify_budget", None)
+        if token_budget is None:
+            if budget is not None:
+                budget.record_gate("missing_target_token_budget")
             return False
         request = self.s.waiting.peek_request()
         if (request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens
                 or request.has_encoder_inputs or request.lora_request is not None
                 or time.time() - request.arrival_time < self._online_prefill_wait):
+            if budget is not None:
+                budget.record_gate("prefill_head_ineligible")
             return False
         # Continued Prefill and recompute already claim the next Target row.
         if any(req.request_id not in self.ready and req.request_id not in occupied
                for req in self.s.running):
+            if budget is not None:
+                budget.record_gate("prefill_row_already_claimed")
             return False
         available = token_budget - sum(len(self.ready[rid]["tokens"]) + 1 for rid in verify)
         threshold = self.s.scheduler_config.long_prefill_token_threshold
         prompt_tokens = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
-        if (prompt_tokens <= 0 or prompt_tokens > available
-                or not self.target_refill_demand_allows()):
+        if prompt_tokens <= 0 or prompt_tokens > available:
+            if budget is not None:
+                budget.record_gate("prefill_token_budget")
+            return False
+        if not self.target_refill_demand_allows():
+            if budget is not None:
+                budget.record_gate("prefill_refill_demand")
             return False
         # The scheduler repeats the safety test against the actual live allocation.
-        return self.target_allocation_fits_kv(
+        fits = self.target_allocation_fits_kv(
             request, prompt_tokens, computed=0, lookahead=0,
             require_complete_reservation=True,
         )
+        if not fits and budget is not None:
+            budget.record_gate("prefill_kv_admission")
+        return fits
 
     def _validate_safe_kv_profile(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
