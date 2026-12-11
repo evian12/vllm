@@ -1193,6 +1193,50 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ready_pages=ready_pages,
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
+    def try_ready_query_fill(self, denied, token_room):
+        """Append one whole READY query on its existing pages after both scheduling passes."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        scheduler = self.s
+        manager = scheduler.kv_cache_manager
+        claims = self._safe_kv_claims()
+        pin = self._live_progress_id(claims)
+        if pin is None:
+            return None
+        by_id = {claim.request_id: claim for claim in claims}
+        free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
+        for req, count in denied:
+            rid = req.request_id
+            record = self.ready.get(rid)
+            if (not record or rid not in by_id or req.status != RequestStatus.RUNNING
+                    or req.is_finished() or req.num_output_placeholders or req.has_encoder_inputs
+                    or req.lora_request is not None or rid in self.leases or rid in self.inflight):
+                continue
+            candidates = req.spec_token_ids
+            if (not candidates or list(candidates) != list(record["tokens"])
+                    or count != len(candidates) + 1 or count > token_room
+                    or req.num_computed_tokens != req.num_tokens - 1):
+                continue
+            end = req.num_computed_tokens + count
+            claim = by_id[rid]
+            if end > min(scheduler.max_model_len, claim.target * self.block_size):
+                continue
+            # Charge full acceptance, the bonus and the next bounded Draft.
+            next_end = min(scheduler.max_model_len, end + 1 + self.max_k)
+            next_pages = (next_end + self.block_size - 1) // self.block_size
+            if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
+                                     margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
+                continue
+            blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
+            if blocks is None:
+                continue
+            if manager.block_pool.get_num_free_blocks() != free[0]:
+                raise RuntimeError("READY query fill allocated unexpected Target pages")
+            self._target_selected_ready.add(rid)
+            logger.info("[CDB_READY_QUERY_FILL] %s", rid)
+            return req, count, blocks
+        return None
+
     def _first_prefill_can_stage(self, request, count, claims, free, target):
         """Preserve the current finisher and preflight the full first Draft lease."""
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
@@ -1477,6 +1521,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
+        self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
+        if self.ready_query_fill and not (self.online_phase_enabled and self.progress_kv_enabled):
+            raise ValueError("READY query fill requires online phase and independent progress KV")
         self._bounded_staged_prefill = is_enabled("CDB_AV_BOUNDED_STAGED_PREFILL")
         if self._bounded_staged_prefill and (
                 not self.online_phase_enabled or not self.progress_kv_enabled

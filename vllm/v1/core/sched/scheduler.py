@@ -381,6 +381,7 @@ class Scheduler(SchedulerInterface):
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
 
+        denied_ready_queries = []
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
@@ -492,6 +493,8 @@ class Scheduler(SchedulerInterface):
 
             if (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
+                if getattr(p2, "ready_query_fill", False) and request.request_id in p2.ready:
+                    denied_ready_queries.append((request, num_new_tokens))
                 req_index += 1
                 continue
 
@@ -933,6 +936,21 @@ class Scheduler(SchedulerInterface):
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
+
+        if (denied_ready_queries and not preempted_reqs and not self.use_pp
+                and not self.need_mamba_block_aligned_split and self.lora_config is None
+                and 0 < len(num_scheduled_tokens) < self.max_num_running_reqs
+                and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
+            extra = p2.try_ready_query_fill(denied_ready_queries, token_budget)
+            if extra is not None:
+                request, count, blocks = extra
+                rid = request.request_id
+                scheduled_running_reqs.append(request)
+                req_to_new_blocks[rid] = blocks
+                num_scheduled_tokens[rid] = count
+                scheduled_spec_decode_tokens[rid] = request.spec_token_ids
+                request.spec_token_ids = []
+                token_budget -= count
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
