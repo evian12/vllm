@@ -128,6 +128,10 @@ def next_offer(queue, status, admitted, reason):
 
 def _target_snapshot(queue, selected, pending):
     plan = forecast_target(queue, queue.s.max_num_scheduled_tokens, selected=selected, worker_ready=pending)
+    return _plan_record(plan)
+
+
+def _plan_record(plan):
     if plan is None:
         return None
     return dict(scheduled=plan.scheduled, verify=sorted(plan.verify), fresh=sorted(plan.fresh))
@@ -139,6 +143,7 @@ class ReadyTransferShadow:
     def __init__(self):
         self.offer = None
         self.ack = None
+        self.published_target = None
         self.groups = Counter()
         self.widened = Counter()
         self.samples = self.successes = 0
@@ -162,8 +167,17 @@ class ReadyTransferShadow:
             prediction = (self.widened[projected.state] + 8 * prior) / (samples + 8)
             self.offer = Prediction(projected, prediction, samples)
 
+    def before_allocation(self, queue, token_budget):
+        """Observe the selected, published batch while its KV ledger is still intact."""
+        if not ((self.ack is not None and self.ack.prediction.offer.target_plans)
+                or (self.offer is not None and self.offer.offer.target_plans)):
+            return
+        start = monotonic_ns()
+        plan = forecast_target(queue, token_budget)
+        self.published_target = {"plan": _plan_record(plan), "preflight_ns": monotonic_ns() - start}
+
     def dispatch(self, output):
-        if output.total_num_scheduled_tokens and self.ack is not None:
+        if self.ack is not None:
             self._record(self.ack, output)
         if self.offer is not None:
             offer = self.offer.offer
@@ -171,11 +185,13 @@ class ReadyTransferShadow:
                 window=offer.window, step=offer.step, at_ns=offer.at, reason=offer.reason,
                 state=offer.state, current=offer.current, after_cap=offer.after_cap,
                 target_plans=offer.target_plans,
+                published_target=self.published_target if self.ack is None else None,
                 actual_target=output.num_scheduled_tokens,
                 actual_verify=sorted(output.scheduled_spec_decode_tokens),
                 actual_fresh=[r.req_id for r in output.scheduled_new_reqs],
                 draft_continue_prediction=self.offer.probability)))
         self.ack = self.offer = None
+        self.published_target = None
 
     def _record(self, observation, output):
         estimate = observation.prediction
@@ -187,7 +203,7 @@ class ReadyTransferShadow:
         logger.info("[CDB_DRAFT_READY_TRANSFER] %s", json.dumps(dict(
             window=offer.window, step=offer.step, at_ns=offer.at, ack_at_ns=observation.at, reason=offer.reason,
             state=offer.state, current=offer.current, cap_rows=offer.cap_rows, after_cap=offer.after_cap,
-            target_plans=offer.target_plans,
+            target_plans=offer.target_plans, published_target=self.published_target if output else None,
             worker_ready=ready, actual_verify=actual,
             actual_target=output.num_scheduled_tokens if output else None,
             actual_fresh=[r.req_id for r in output.scheduled_new_reqs] if output else [],

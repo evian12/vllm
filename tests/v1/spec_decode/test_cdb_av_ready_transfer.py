@@ -15,9 +15,12 @@ from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_ready_transfer import Acknowledged, Prediction, ReadyTransferShadow, next_offer
 
 
-@pytest.mark.parametrize("fresh_waiting,extra_ready,mix", [(False, 0, False), (True, 0, False),
-                                                       (True, 2, False), (True, 2, True)])
-def test_verify_expansion_is_read_only_until_worker_ready(tmp_path, monkeypatch, fresh_waiting, extra_ready, mix):
+@pytest.mark.parametrize("fresh_waiting,extra_ready,mix,early_stop", [
+    (False, 0, False, False), (True, 0, False, False), (True, 2, False, False),
+    (True, 2, True, False), (True, 0, False, True),
+])
+def test_verify_expansion_is_read_only_until_worker_ready(tmp_path, monkeypatch, fresh_waiting, extra_ready, mix,
+                                                        early_stop):
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
     scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
                                  max_num_batched_tokens=128, max_model_len=512,
@@ -27,8 +30,9 @@ def test_verify_expansion_is_read_only_until_worker_ready(tmp_path, monkeypatch,
                                       req_ids=["original", "carry"])
     others = create_requests(num_requests=extra_ready, num_tokens=16, max_tokens=32,
                              req_ids=[f"ready{i}" for i in range(extra_ready)])
+    early = create_requests(num_requests=1, num_tokens=16, max_tokens=32, req_ids=["early"]) if early_stop else []
     published = (original, *others)
-    for request in (*published, carry):
+    for request in (*published, carry, *early):
         scheduler.kv_cache_manager.allocate_slots(request, 16)
         request.num_computed_tokens = 16
         request.status = RequestStatus.RUNNING
@@ -49,12 +53,15 @@ def test_verify_expansion_is_read_only_until_worker_ready(tmp_path, monkeypatch,
     queue._preserve_prefill_kv_headroom = True
     queue._online_mix_waiting_prefill = mix
     queue._online_prefill_wait = 0.
-    queue.leases = {"carry": queue.draft_pool.get_new_blocks(2)}
+    queue.leases = {r.request_id: queue.draft_pool.get_new_blocks(2) for r in (carry, *early)}
     queue.cached_leases = {r.request_id: queue.draft_pool.get_new_blocks(2) for r in published}
     queue.inflight, queue.draft_wait = {}, {}
     queue.ready = {r.request_id: {"tokens": [7, 8], "ready_at": 1.0} for r in published}
     scheduler._cdb_p2 = queue
     state = {"active_req_ids": ["carry"], "ready_req_ids": [], "progress": {"carry": 7}, "remaining_steps": 1}
+    if early_stop:
+        state["active_req_ids"].append("early")
+        state["progress"]["early"] = 3
     def ledger():
         return (scheduler.kv_cache_manager.block_pool.get_num_free_blocks(), queue.draft_pool.get_num_free_blocks(),
                 tuple(queue._safe_kv_claims()), dict(queue.ready), dict(queue.leases), tuple(carry.spec_token_ids),
@@ -77,22 +84,34 @@ def test_verify_expansion_is_read_only_until_worker_ready(tmp_path, monkeypatch,
     events = []
     monkeypatch.setattr(cdb_av_ready_transfer.logger, "info", lambda _, payload: events.append(json.loads(payload)))
     observer = ReadyTransferShadow()
+    queue._draft_ready_transfer = observer
     observer.after_ack(queue, state, (), None)
     target_first = ReadyTransferShadow()
     target_first.after_ack(queue, state, (), "ready_wait")
     queue._p3_steps = 2
     worker = {"active_req_ids": [], "ready_req_ids": ["carry"], "progress": {"carry": 8}, "remaining_steps": 1}
+    if early_stop:
+        worker["ready_req_ids"].append("early")
+        worker["progress"]["early"] = 4
     observer.after_ack(queue, worker, (), "draft_drained")
     # Publish the ACK, as the normal Draft boundary would do.
-    carry.spec_token_ids = [9] * 8
-    queue.ready["carry"] = {"tokens": carry.spec_token_ids, "ready_at": 1.0}
-    queue.cached_leases["carry"] = queue.leases.pop("carry")
+    for req in (carry, *early):
+        rid = req.request_id
+        req.spec_token_ids = [9] * worker["progress"][rid]
+        queue.ready[rid] = {"tokens": req.spec_token_ids, "ready_at": 1.0}
+        queue.cached_leases[rid] = queue.leases.pop(rid)
     actual = scheduler.schedule()
     observer.dispatch(actual)
-    plan = prediction.target_plans["after_cap_mixed_alternative" if mix else "after_cap"]
+    original_plan = prediction.target_plans["after_cap_mixed_alternative" if mix else "after_cap"]
+    plan = events[0]["published_target"]["plan"]
+    assert events[0]["published_target"]["preflight_ns"] >= 0
+    if early_stop:
+        assert "early" not in original_plan["verify"] and "early" in plan["verify"]
+    else:
+        assert plan == original_plan
     assert actual.num_scheduled_tokens == plan["scheduled"]
     assert sorted(r.req_id for r in actual.scheduled_new_reqs) == plan["fresh"]
-    assert events[0]["widened"] is not mix and events[0]["worker_ready"] == {"carry": 8}
+    assert events[0]["widened"] is not mix and events[0]["worker_ready"] == worker["progress"]
     assert sorted(events[0]["actual_verify"]) == plan["verify"]
     assert events[0]["target_plans"] == prediction.target_plans
     assert events[0]["prediction"] == .5

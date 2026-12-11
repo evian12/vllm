@@ -1320,6 +1320,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = self._safe_kv_order()
             self.s.running.sort(key=lambda request: order[request.request_id])
         super().begin_target_schedule(token_budget)
+        shadow = getattr(self, "_draft_ready_transfer", None)
+        if shadow is not None:
+            shadow.before_allocation(self, token_budget)
         if (getattr(self, "_batch_externality_shadow", False)
                 or getattr(self, "_reclaim_externality_shadow", False)):
             self._record_batch_externalities(token_budget)
