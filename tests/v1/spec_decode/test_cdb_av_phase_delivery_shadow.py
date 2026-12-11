@@ -210,3 +210,34 @@ def test_first_draft_handoff_uses_only_confirmed_target_commit(monkeypatch):
     q._first_draft_fits.assert_called_once_with(req)
     assert q._prefill_draft_priority == "confirmed"
     assert '"first_commit_at_ns": 99' in logger.call_args.args[1]
+
+
+@pytest.mark.parametrize("replaces,waiting_commit,backed,expected", [
+    (False, True, False, True),
+    (True, False, False, True),
+    (True, True, False, False),
+    (True, True, True, True),
+])
+def test_balanced_prefill_can_fill_idle_row_with_pending_first_draft(
+    replaces, waiting_commit, backed, expected,
+):
+    from vllm.v1.request import RequestStatus
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._prefill_draft_handoff = q._balanced_prefill_draft = True
+    q._first_target_commit = {"incumbent": 100} if waiting_commit else {}
+    q.window = 1
+    q._online_prefill_wait = .05
+    q.ready = {"v": {"tokens": [1, 2]}}
+    waiting = Mock()
+    waiting.peek_request.return_value = NS(
+        request_id="head", status=RequestStatus.WAITING, num_prompt_tokens=12, max_tokens=20,
+        has_encoder_inputs=False, lora_request=None, arrival_time=0.,
+        num_computed_tokens=0, num_output_tokens=0)
+    q.s = NS(waiting=waiting, running=[],
+             scheduler_config=NS(long_prefill_token_threshold=0))
+    q.target_refill_demand_allows = Mock(return_value=True)
+    q.target_allocation_fits_kv = Mock(return_value=True)
+    q._first_draft_fits = Mock(return_value=backed)
+    assert q.online_prefill_fits(("v",), set(), 32, replacing_verify=replaces) is expected
+    assert q._first_draft_fits.call_count == int(replaces)

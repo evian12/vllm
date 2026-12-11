@@ -1012,7 +1012,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             candidates = [*planned, *(rid for rid in ready_ids if rid not in planned_ids)]
             if (getattr(self, "_online_mix_waiting_prefill", False)
                     and len(planned) == capacity
-                    and self.online_prefill_fits(planned[:-1], occupied, token_budget)):
+                    and self.online_prefill_fits(
+                        planned[:-1], occupied, token_budget, replacing_verify=True)):
                 incumbent = self._prefill_incumbent((planned[-1],))
                 if incumbent is None:
                     candidates = planned[:-1]
@@ -1110,7 +1111,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
              winner=winner, selected=handoff)
         return handoff
 
-    def online_prefill_fits(self, verify, occupied, token_budget):
+    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
         if not self.s.waiting or token_budget is None:
             return False
@@ -1139,14 +1140,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return False
         if not getattr(self, "_prefill_draft_handoff", False) or request.max_tokens <= 1:
             return True
+        balanced = getattr(self, "_balanced_prefill_draft", False)
+        if balanced and not replacing_verify:
+            # An idle Target row does not displace a Verify. Give these
+            # ordinary Prefills the existing independent KV check.
+            return True
         full_prompt = prompt_tokens == request.num_prompt_tokens
         supplied = full_prompt and self._first_draft_fits(
             request, verify, first_target_pending=True)
+        # One unserved first commit may be outstanding when trading a Verify
+        # row. A second such trade waits for actual Draft service.
+        queued = (balanced and full_prompt and not supplied
+                  and not self._first_target_commit
+                  and not getattr(self, "_p3_window_open", False))
         if full_prompt:
             logger.info("[CDB_PREFILL_DRAFT_PREVIEW] %s", json.dumps(dict(
                 id=request.request_id, verify=len(verify), supplied=supplied,
-                window=self.window, at_ns=time.monotonic_ns())))
-        return supplied
+                queued=queued, window=self.window, at_ns=time.monotonic_ns())))
+        return supplied or queued
 
     def _first_draft_fits(self, request, verify=(), *, first_target_pending=False):
         """Preview a regular first Draft with settled pages and a real open-window slot."""
@@ -1822,7 +1833,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and len(scheduled_verify) + 1 == capacity
                     and self.online_prefill_fits(
                         scheduled_verify, set(self.leases) | set(self.inflight) | set(self.draft_wait),
-                        self.s.max_num_scheduled_tokens)):
+                        self.s.max_num_scheduled_tokens, replacing_verify=True)):
                 incumbent = self._prefill_incumbent((rid,))
                 if incumbent is None:
                     return False
@@ -2213,6 +2224,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
+        self._balanced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_BALANCED")
         self._first_target_commit = {}
         if self._post_forward_reclaim and not self._coordinate_verify_recovery:
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
@@ -2235,6 +2247,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._joint_prefill_deferred = set()
         if self._prefill_draft_handoff and not self._draft_on_demand:
             raise ValueError("Prefill Draft handoff requires on-demand pages")
+        if self._balanced_prefill_draft and not self._prefill_draft_handoff:
+            raise ValueError("Balanced Prefill requires the first Draft handoff")
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}
@@ -2952,7 +2966,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             urgent = any(time.monotonic() - self.ready[rid]["ready_at"] >= self._online_ready_wait
                          or s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
                          for rid in planned)
-            if not urgent and self._handoff_first_draft():
+            balanced = getattr(self, "_balanced_prefill_draft", False)
+            if not balanced and not urgent and self._handoff_first_draft():
                 return False
             occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
             if (getattr(self, "_online_mix_waiting_prefill", False)
@@ -2964,6 +2979,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._defer_prefill_for(incumbent, "draft_successor")
                 return False
             continue_target = urgent or len(planned) + self._draft_successor_rows() < capacity
+            if balanced and not continue_target:
+                self._handoff_first_draft()
             if not urgent and getattr(self, "_joint_phase_delivery_shadow", False):
                 self._observe_phase_delivery(planned, continue_target)
             return continue_target
