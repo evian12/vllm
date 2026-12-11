@@ -993,6 +993,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
                 self._target_release_ticket = priority, released_at
                 return offered
+        if getattr(self, "_joint_reclaim_batch", False) and ready_ids:
+            # Finalize the durable rows before evaluating a temporary loan.
+            # The live allocator still validates each row and acknowledges each
+            # transfer. This preview never reserves or relinquishes a page.
+            planned = self._durable_verify_batch(
+                [rid for rid in ready_ids if rid in running_ids], token_budget)
+            planned_ids = set(planned)
+            candidates = [*planned, *(rid for rid in ready_ids if rid not in planned_ids)]
+            if (getattr(self, "_online_mix_waiting_prefill", False)
+                    and len(planned) == capacity
+                    and self.online_prefill_fits(planned[:-1], occupied, token_budget)):
+                candidates = planned[:-1]
+            rank = {rid: index for index, rid in enumerate(candidates)}
+            self.s.running.sort(key=lambda req: rank.get(req.request_id, len(rank)))
+            return tuple(candidates)
         if (getattr(self, '_reclaim_ready_rows', False)
                 and len(ready_ids) > 1
                 and len(set(running_ids).difference(occupied)) > capacity
@@ -1426,6 +1441,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims[rid] = replace(head, target=first_pages, draft=draft_pages)
         available_draft = draft_free - draft_pages
         offers = []
+        joint = getattr(self, "_joint_reclaim_batch", False)
         for donor_id in sorted(self.ready.keys() - scheduled_verify.keys() - {pin}):
             if donor_id in self.leases or donor_id in self.inflight:
                 continue
@@ -1448,7 +1464,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 reclaimable += 1
             min_kept = max(1, (query_end - s.max_num_scheduled_tokens + block - 1) // block)
             upper = min(reclaimable, claim.target - min_kept)
-            if upper < short:
+            if upper <= 0 or (not joint and upper < short):
+                continue
+            if joint:
+                offers.append((donor_id, computed, owned, upper))
                 continue
 
             def fits(take):
@@ -1471,6 +1490,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             keep = claim.target - lower
             rebuild = max(0, computed - keep * block)
             offers.append((rebuild, lower, donor_id, keep, computed, owned))
+        if joint:
+            return self._fund_prefill_from_ready_tails(
+                rid, offers, claims, pin, target_free, available_draft, first_pages, committed)
         for rebuild, take, donor, keep, computed, owned in sorted(offers, key=lambda o: o[:3]):
             if not self._release_target_suffix(donor, keep, owned):
                 continue
@@ -1482,6 +1504,58 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 prior_forward_settled_at_ns=committed, ending_verify=[], at_ns=time.monotonic_ns())))
             return True
         return False
+
+    def _fund_prefill_from_ready_tails(self, head, offers, claims, pin, target_free,
+                                      available_draft, first_pages, committed):
+        """Try the cheapest growing set of owned tails at the settled balances."""
+        from dataclasses import replace
+        from heapq import heappop, heappush
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        block = self.block_size
+        short = first_pages - target_free
+        margin = 2 * self.s.max_num_running_reqs
+        holding = {rid: (computed, owned, limit) for rid, computed, owned, limit in offers}
+        taken = {}
+        heap = []
+        for rid, (computed, owned, _) in holding.items():
+            heappush(heap, (max(0, computed - (len(owned) - 1) * block), rid))
+        for total in range(1, sum(limit for _, _, limit in holding.values()) + 1):
+            _, rid = heappop(heap)
+            n = taken[rid] = taken.get(rid, 0) + 1
+            computed, owned, limit = holding[rid]
+            if n < limit:
+                boundary = (len(owned) - n) * block
+                marginal = max(0, computed - boundary + block) - max(0, computed - boundary)
+                heappush(heap, (marginal, rid))
+            if total < short + margin:
+                continue
+            revised = {k: replace(c, target=c.target-taken[k]) if k in taken else c
+                       for k, c in claims.items()}
+            if progress_sequence(target_free + total - first_pages, available_draft,
+                                 revised.values(), margin=margin, progress=pin) is not None:
+                break
+        else:
+            return False
+
+        released = 0
+        for rid, take in taken.items():
+            computed, owned, _ = holding[rid]
+            keep = len(owned) - take
+            if not self._release_target_suffix(rid, keep, owned):
+                # Successful earlier acknowledgements remain valid ownership
+                # changes. No Prefill is promised on an incomplete transfer.
+                return False
+            rebuild = max(0, computed - keep * block)
+            self.s.requests[rid].num_computed_tokens = computed - rebuild
+            self.ready[rid]["target_rebuild"] = rebuild
+            released += take
+            logger.info("[CDB_TARGET_PREFILL_RECLAIM] %s", json.dumps(dict(
+                head=head, donor=rid, pages=take, rebuild=rebuild, physical_deficit=short,
+                free_before=target_free, prior_forward_settled_at_ns=committed,
+                ending_verify=[], at_ns=time.monotonic_ns())))
+        return released == total
 
     def _release_target_suffix(self, rid, keep, owned):
         manager = self.s.kv_cache_manager
@@ -1597,6 +1671,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not scheduled_verify or rid not in self.ready
                 or request.num_output_placeholders or rid in self._verify_cache_debt):
             return False
+        if getattr(self, "_joint_reclaim_batch", False):
+            capacity = self.s.max_num_running_reqs
+            if (getattr(self, "_online_mix_waiting_prefill", False)
+                    and len(scheduled_verify) + 1 == capacity
+                    and self.online_prefill_fits(
+                        scheduled_verify, set(self.leases) | set(self.inflight) | set(self.draft_wait),
+                        self.s.max_num_scheduled_tokens)):
+                return False
+            missing_rows = capacity - len(scheduled_verify) - 1
+            if (missing_rows > 0 and self._draft_successor_rows() >= missing_rows
+                    and time.monotonic() - self.ready[rid]["ready_at"] < self._online_ready_wait):
+                return False
         manager, block = self.s.kv_cache_manager, self.block_size
         claims = self._safe_kv_claims()
         current = next(c for c in claims if c.request_id == rid)
@@ -1966,8 +2052,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
+        self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         if self._post_forward_reclaim and not self._coordinate_verify_recovery:
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
+        if self._joint_reclaim_batch and not self._post_forward_reclaim:
+            raise ValueError("Joint reclaim batches require post-forward reclaim")
         self._target_page_wait = {}
         self._target_release_at = None
         self._verify_temporary = {}
@@ -2571,44 +2660,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return "draft_page_limit"
         return reason
 
-    def online_continue_target(self):
-        normal = super().online_continue_target()
-        if not getattr(self, "_coordinate_verify_recovery", False):
-            return normal
-        released_at = getattr(self, "_target_release_at", None)
-        wait = getattr(self, "_target_page_wait", {})
-        released_ready = wait.keys() & self.ready.keys() if released_at else set()
-        debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
-        if not released_ready and (normal or not self._online_target_verify_rows
-                                   or len(self.ready) < 2 or not debt_ready):
-            return normal
-        s = self.s
-        capacity, budget = s.max_num_running_reqs, s.max_num_scheduled_tokens
-        if (not released_ready and len(self.ready) < capacity
-                and time.monotonic() - next(iter(self.ready.values()))["ready_at"]
-                < self._online_ready_wait):
-            return normal
+    def _draft_successor_rows(self):
+        return len((self.carry.keys() | self.draft_wait.keys()) - self.ready.keys())
+
+    def _durable_verify_batch(self, ready_order, token_budget):
+        """Preview rows that fit together before any speculative transfer."""
         from dataclasses import replace
 
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
 
+        s = self.s
+        capacity = s.max_num_running_reqs
+        budget = s.max_num_scheduled_tokens if token_budget is None else token_budget
         claims = {c.request_id: c for c in self._safe_kv_claims()}
         pin = self._live_progress_id(claims.values())
         free = s.kv_cache_manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
-        ready_order = sorted(self.ready, key=lambda rid: (
-            rid != pin, rid not in released_ready, wait.get(rid, 0)))
         planned = []
-        for rid in ready_order:
+        for rid in sorted(ready_order, key=lambda rid: rid != pin):
             if len(planned) == capacity:
                 break
             req = s.requests[rid]
             work = len(self.ready[rid]["tokens"]) + 1 + self.target_rebuild_inputs(rid, self.ready[rid])
+            end = req.num_computed_tokens + work
             if (work > budget or req.is_finished()
-                    or req.num_computed_tokens + work > s.max_model_len - 1):
+                    or end > s.max_model_len - 1 or rid not in claims):
                 continue
             claim = claims[rid]
-            end = req.num_computed_tokens + work
             growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
             if not growth or (growth <= claim.max_target - claim.target and progress_after_growth(
                     free, draft_free, claims.values(), rid, target=growth,
@@ -2617,12 +2695,49 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 free -= growth
                 budget -= work
                 planned.append(rid)
+        return planned
+
+    def online_continue_target(self):
+        joint = getattr(self, "_joint_reclaim_batch", False)
+        normal = False if joint else super().online_continue_target()
+        if not getattr(self, "_coordinate_verify_recovery", False):
+            return normal
+        released_at = getattr(self, "_target_release_at", None)
+        wait = getattr(self, "_target_page_wait", {})
+        released_ready = wait.keys() & self.ready.keys() if released_at else set()
+        debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
+        if joint and not self.ready:
+            return normal
+        if not released_ready and (normal or not self._online_target_verify_rows
+                                   or len(self.ready) < 2 or not debt_ready) and not joint:
+            return normal
+        s = self.s
+        capacity, budget = s.max_num_running_reqs, s.max_num_scheduled_tokens
+        if (not released_ready and len(self.ready) < capacity
+                and time.monotonic() - next(iter(self.ready.values()))["ready_at"]
+                < self._online_ready_wait and not joint):
+            return normal
+        ready_order = sorted(self.ready, key=lambda rid: (rid not in released_ready, wait.get(rid, 0)))
+        planned = self._durable_verify_batch(ready_order, budget)
         released = released_ready & set(planned)
         if released:
             winner = min(released, key=wait.__getitem__)
             self._target_released_batch = tuple(planned), winner, released_at
             self._target_release_at = None
             return True
+        if joint:
+            if len(planned) == capacity:
+                return True
+            if not planned:
+                return normal
+            occupied = set(self.leases) | set(self.inflight) | set(self.draft_wait)
+            if (getattr(self, "_online_mix_waiting_prefill", False)
+                    and self.online_prefill_fits(planned, occupied, budget)):
+                return True
+            urgent = any(time.monotonic() - self.ready[rid]["ready_at"] >= self._online_ready_wait
+                         or s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1
+                         for rid in planned)
+            return urgent or len(planned) + self._draft_successor_rows() < capacity
         debt_rows = debt_ready & set(planned)
         if not debt_rows or len(planned) < 2:
             return normal

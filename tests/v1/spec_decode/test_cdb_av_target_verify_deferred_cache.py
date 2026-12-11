@@ -169,3 +169,42 @@ def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):
     released = q._target_release_at
     assert q.online_continue_target()
     assert q._target_released_batch == (("row",), "row", released)
+
+
+@pytest.mark.parametrize("draft_rows, prefill, ready_at, admit", [
+    (2, False, 100.0, False),
+    (0, False, 100.0, True),
+    (2, False, 0.0, True),
+    (0, True, 0.0, False),
+])
+def test_joint_batch_prices_temporary_row_against_prefill_and_draft(
+    monkeypatch, draft_rows, prefill, ready_at, admit,
+):
+    import time
+
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    q, row, _, _, _ = make_queue()
+    q._joint_reclaim_batch = True
+    q._online_mix_waiting_prefill = True
+    q._online_ready_wait = .05
+    q.ready["row"]["ready_at"] = ready_at
+    q.leases, q.inflight, q.draft_wait = {}, {}, {}
+    q.carry = {f"draft{i}": None for i in range(draft_rows)}
+    q.online_prefill_fits = Mock(return_value=prefill)
+    verified = {"pin": [1], "other": [2], "third": [3]} if prefill else {"pin": [1]}
+    assert q.admit_temporary_verify_page(row, 8, verified) is admit
+
+
+def test_joint_phase_can_continue_a_physically_full_batch(monkeypatch):
+    monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
+    q, _, _, _, _ = make_queue()
+    q._coordinate_verify_recovery = q._joint_reclaim_batch = True
+    q._online_target_verify_rows, q._online_ready_wait = 2, 10
+    q.leases, q.inflight, q.draft_wait, q.carry = {}, {}, {}, {"draft": None}
+    q.ready["row"]["ready_at"] = 10**12
+    q.s.requests["row"].max_tokens, q.s.requests["row"].num_output_tokens = 100, 20
+    q._durable_verify_batch = Mock(return_value=["row"])
+    q.s.max_num_running_reqs = 2
+    assert not q.online_continue_target()
+    q._durable_verify_batch.return_value = ["row", "pin"]
+    assert q.online_continue_target()

@@ -94,3 +94,41 @@ def test_post_forward_prefill_uses_actual_balances_and_no_unfinished_terminal_cr
         assert q.ready["donor"]["target_rebuild"] == 111
     else:
         assert not q.rpc.called
+
+
+@pytest.mark.parametrize("decline_second", [False, True])
+def test_joint_prefill_combines_tails_and_keeps_acknowledged_ownership(decline_second):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = 16
+    pool = BlockPool(44, False, 16)
+    holds = {name: pool.get_new_blocks(6) for name in ("a", "b")}
+    pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    computed = {"a": 79, "b": 47}
+    original = {rid: [b.block_id for b in blocks] for rid, blocks in holds.items()}
+    q.ready = {rid: {"tokens": [1, 2, 3]} for rid in holds}
+    q.s = NS(max_num_running_reqs=4, requests={rid: NS(num_computed_tokens=n)
+                                              for rid, n in computed.items()},
+             kv_cache_manager=NS(block_pool=pool,
+                                 coordinator=NS(get_blocks=lambda rid: (holds[rid],))))
+    acks = []
+
+    def rpc(operation, payload):
+        if decline_second and acks:
+            return {"declined": True, "serial": payload["serial"]}
+        released = payload["pages"][payload["keep"]:]
+        acks.append((payload["request"], released))
+        return {"serial": payload["serial"], "request": payload["request"], "released": released}
+
+    q.rpc = rpc
+    claims = {"head": KVClaim("head", 4, 5, 8, 8), "pin": KVClaim("pin", 12, 1, 12, 1)}
+    claims.update({rid: KVClaim(rid, 6, 1, 9, 6) for rid in holds})
+    offers = [(rid, computed[rid], owned, 5) for rid, owned in holds.items()]
+    success = q._fund_prefill_from_ready_tails("head", offers, claims, "pin", 3, 11, 4, 1)
+    assert success is not decline_second
+    assert len(acks) == (1 if decline_second else 2)
+    assert pool.get_num_free_blocks() == 3 + sum(len(pages) for _, pages in acks)
+    if success:
+        assert pool.get_num_free_blocks() == 12
+    for rid, pages in acks:
+        assert pages == original[rid][len(holds[rid]):]
+        assert q.ready[rid]["target_rebuild"] == computed[rid] - min(computed[rid], len(holds[rid]) * 16)
