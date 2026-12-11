@@ -1194,7 +1194,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
     def _fund_normal_ready_query(self, request, count, claims, free, pin, draft_growth):
-        """Transfer one unused Target tail, retaining normal lookahead and the same finisher."""
+        """Fund one full Verify page with the original finisher and bounded Draft growth."""
         from dataclasses import replace
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
 
@@ -1204,7 +1204,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         cap = self.block_size
         end = request.num_computed_tokens + count
         nominal = min(self.s.max_model_len, end + self.s.num_lookahead_tokens)
-        if (nominal + cap - 1) // cap - owners[rid].target != 1:
+        new_capacity = (owners[rid].target + 1) * cap
+        lookahead = self.s.num_lookahead_tokens
+        clipped = nominal > new_capacity and new_capacity - cap < end <= new_capacity
+        if clipped:
+            # Only defer lookahead beyond this page. All Verify input positions fit.
+            lookahead = new_capacity - end
+        elif (nominal + cap - 1) // cap - owners[rid].target != 1:
             return None
         margin = 2 * self.s.max_num_running_reqs
         def fits(resources, revised):
@@ -1212,7 +1218,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                          margin=margin, progress=pin) is not None
 
         if fits(free, claims):
-            return None
+            if not clipped:
+                return None
+            blocks = manager.allocate_slots(request, count, num_lookahead_tokens=lookahead)
+            if blocks is not None:
+                if manager.block_pool.get_num_free_blocks() != free[0]-1:
+                    raise RuntimeError("Bounded lookahead did not consume exactly one Target page")
+                logger.info("[CDB_QUERY_PAGE_ALLOC] %s", json.dumps(dict(
+                    receiver=rid, end=end, count=count, lookahead=lookahead,
+                    held_before=owners[rid].target, draft_growth=draft_growth)))
+            return blocks
         choices = []
         for donor in self.s.running:
             did = donor.request_id
@@ -1237,7 +1252,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(request, "_tail_joint_last_offer", None) != marker:
             request._tail_joint_last_offer = marker
             logger.info("[CDB_TARGET_TAIL_OFFER] %s", json.dumps(dict(
-                receiver=rid, end=end, donors=len(choices), needed=1)))
+                receiver=rid, end=end, donors=len(choices), needed=1, lookahead=lookahead, clipped=clipped)))
         if not choices:
             return None
         _, did, donor, pages = min(choices, key=lambda item: item[:2])
@@ -1261,12 +1276,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager.block_pool.free_blocks([owned.pop()])
         donor._cdb_tail_donated = True
         donor._cdb_tail_wait_started = started
-        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=self.s.num_lookahead_tokens)
+        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=lookahead)
         if blocks is None or manager.block_pool.get_num_free_blocks() != free[0]:
             raise RuntimeError("Target trim transfer did not fund exactly one page")
         logger.info("[CDB_TARGET_TAIL_TRANSFER] %s", json.dumps(dict(serial=serial, donor=did,
                     receiver=rid, page=tail.block_id, held=len(owned), valid=max(donor.num_tokens-1, donor.num_computed_tokens), count=count,
-                    ack_us=(ack_ns-started)/1000)))
+                    lookahead=lookahead, clipped=clipped, ack_us=(ack_ns-started)/1000)))
         return blocks
 
     def try_ready_query_fill(self, denied, token_room):
