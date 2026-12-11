@@ -1649,6 +1649,9 @@ class Scheduler(SchedulerInterface):
         p2 = getattr(self, "_cdb_p2", None)
         if getattr(p2, "_externality_dispatch", None) is not None:
             p2.observe_target_delivery(outputs)
+        mixed_verify_budget = getattr(p2, "_mixed_verify_budget", None)
+        if mixed_verify_budget is not None:
+            mixed_verify_budget.observe(outputs, self.requests)
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.

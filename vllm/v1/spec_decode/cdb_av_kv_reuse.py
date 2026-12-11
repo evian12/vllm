@@ -958,8 +958,43 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
-            return selected[:-1]
+            return self._budgeted_mixed_verify(selected, token_budget)
         return selected
+
+    def _budgeted_mixed_verify(self, selected, token_budget):
+        retained = selected[:-1]
+        budget = getattr(self, "_mixed_verify_budget", None)
+        if budget is None:
+            return retained
+        from vllm.v1.spec_decode.cdb_av_joint_kv import forecast_target
+
+        scheduler = self.s
+        head = scheduler.waiting.peek_request()
+        original = forecast_target(self, token_budget, selected=retained)
+        if (original is None or original.verify != set(retained) or original.fresh != {head.request_id}
+                or original.scheduled[head.request_id] != head.num_prompt_tokens
+                or len(original.scheduled) != len(selected)):
+            return retained
+        reserve = getattr(self, "_kv_progress_request_id", None)
+        extra = selected[-1]
+        extra_tokens = len(self.ready[extra]["tokens"]) + 1
+        extra_context = scheduler.requests[extra].num_computed_tokens
+        comparisons = []
+        for victim in retained:
+            if (victim == reserve or original.scheduled[victim] != extra_tokens
+                    or scheduler.requests[victim].num_computed_tokens < extra_context):
+                continue
+            probe = tuple(extra if rid == victim else rid for rid in retained)
+            alternate = forecast_target(self, token_budget, selected=probe)
+            wanted = {rid: work for rid, work in original.scheduled.items() if rid != victim}
+            wanted[extra] = extra_tokens
+            if (alternate is not None and alternate.verify == set(probe)
+                    and alternate.fresh == original.fresh and alternate.scheduled == wanted):
+                comparisons.append(alternate)
+        if not comparisons:
+            return retained
+        winner = budget.choose(original, comparisons, (*scheduler.running, *scheduler.waiting))
+        return retained if winner is None else tuple(rid for rid in selected if rid in winner.verify)
 
     def _record_batch_externalities(self, token_budget):
         from vllm.v1.spec_decode.cdb_av_joint_kv import (
@@ -1412,6 +1447,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             "CDB_AV_JOINT_TARGET_SHADOW", default=False)
         self._batch_externality_shadow = is_enabled("CDB_AV_BATCH_EXTERNALITY_SHADOW")
         self._reclaim_externality_shadow = is_enabled("CDB_AV_RECLAIM_EXTERNALITY_SHADOW")
+        from vllm.v1.spec_decode.cdb_av_mixed_verify_budget import MixedVerifyBudget
+
+        self._mixed_verify_budget = MixedVerifyBudget.from_environment()
         super().__init__(engine)
         logger.info("[CDB_CPU_FASTPATH] %s", json.dumps(dict(
             source=__file__, fingerprint_batch=BATCH_ENABLED,
@@ -1511,6 +1549,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 fresh=sorted(req.req_id for req in output.scheduled_new_reqs))
             logger.info("[CDB_BATCH_EXTERNALITY_TARGET] %s", json.dumps(offers))
         super().before_target(output)
+        budget = getattr(self, "_mixed_verify_budget", None)
+        if budget is not None:
+            budget.begin(output, self.s.requests)
         if (output.total_num_scheduled_tokens
                 and (getattr(self, "_batch_externality_shadow", False)
                      or getattr(self, "_reclaim_externality_shadow", False))):
