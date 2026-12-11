@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare proved dispatch paths using request deadlines and residual service demand."""
 
+from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import accumulate
 from math import isfinite
 
 
@@ -121,3 +123,66 @@ def assess(streams: dict[str, Stream], budget: Budget, now: float, action: Outco
         for index, rate in enumerate(rates_tok_s):
             deficits[index] = max(deficits[index], demand - rate * ahead)
     return Evaluation(tokens / (action.end_s - now), unattainable, qualified, tuple(deficits))
+
+
+def assess_same_end(streams, budget, now, actions, rates):
+    """Score equal-duration batches, sharing the deadlines of requests they leave unchanged."""
+    if not actions:
+        raise ValueError("Shared scoring requires at least one action")
+    end = actions[0].end_s
+    if (end <= now or any(action.end_s != end for action in actions)
+            or not rates or any(rate < 0 or not isfinite(rate) for rate in rates)):
+        raise ValueError("Shared scoring requires an equal positive action interval and valid rates")
+    claims = {rid: _deadlines(stream, budget, end) for rid, stream in streams.items()}
+    unattainable = sum(streams[rid].output_tokens for rid, due in claims.items() if due is None)
+    qualified = sum(streams[rid].output_tokens for rid, due in claims.items() if due == [])
+    pending = Counter()
+    for due in claims.values():
+        for deadline, count in due or ():
+            pending[deadline] += count
+
+    changes = []
+    for action in actions:
+        changed = {}
+        tokens = 0
+        for rid, at, count in action.deliveries:
+            if not now <= at <= end:
+                raise ValueError("Candidate delivered outside its action interval")
+            changed[rid] = changed.get(rid, streams[rid]).delivered(at, count)
+            tokens += count
+        late, done, deltas = unattainable, qualified, Counter()
+        for rid, stream in changed.items():
+            previous = claims[rid]
+            current = _deadlines(stream, budget, end)
+            count = stream.output_tokens
+            late += count * ((current is None) - (previous is None))
+            done += count * ((current == []) - (previous == []))
+            for deadline, demand in previous or ():
+                deltas[deadline] -= demand
+            for deadline, demand in current or ():
+                deltas[deadline] += demand
+                pending.setdefault(deadline, 0)
+        changes.append((tokens, late, done, deltas))
+
+    deadlines = sorted(pending)
+    indices = {deadline: index for index, deadline in enumerate(deadlines)}
+    backlogs = list(accumulate(pending[deadline] for deadline in deadlines))
+    offsets = [max(0.0, deadline - end) for deadline in deadlines]
+    curves = [[demand - rate * delay for demand, delay in zip(backlogs, offsets, strict=True)]
+              for rate in rates]
+
+    result = []
+    for tokens, late, done, deltas in changes:
+        updates = sorted((indices[deadline], delta) for deadline, delta in deltas.items() if delta)
+        deficits = []
+        for curve in curves:
+            start, correction, peak = 0, 0, 0.0
+            for index, delta in updates:
+                if index > start:
+                    peak = max(peak, max(curve[start:index]) + correction)
+                start, correction = index, correction + delta
+            if start < len(curve):
+                peak = max(peak, max(curve[start:]) + correction)
+            deficits.append(peak)
+        result.append(Evaluation(tokens / (end - now), late, done, tuple(deficits)))
+    return result

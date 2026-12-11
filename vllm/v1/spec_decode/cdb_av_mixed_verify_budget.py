@@ -12,7 +12,7 @@ from vllm.v1.spec_decode.cdb_av_target_action_budget import (
     Budget,
     Outcome,
     Stream,
-    assess,
+    assess_same_end,
 )
 
 
@@ -106,26 +106,32 @@ class MixedVerifyBudget:
             return None
         tokens_by_query = {q: max(1, int(median(self.yields[q]))) for q in needed}
 
-        def evaluate(plan):
-            history = self.elapsed.get(_shape(plan.scheduled, plan.verify), ())
-            if len(history) < 8:
-                return None
-            end = now + median(history)
+        shape = _shape(original.scheduled, original.verify)
+        history = self.elapsed.get(shape, ())
+        if len(history) < 8:
+            return None
+        end = now + median(history)
+        alternatives, actions = [], []
+        for plan in (original, *plans):
+            if _shape(plan.scheduled, plan.verify) != shape:
+                continue
             delivered = [(r, end, min(tokens_by_query[plan.scheduled[r]],
                                       states[r].output_tokens - states[r].delivered_tokens))
                          for r in plan.verify]
             if any(tokens <= 0 for _, _, tokens in delivered):
-                return None
+                if plan is original:
+                    return None
+                continue
             delivered.extend((r, end, 1) for r in plan.fresh)
-            return assess(states, self.budget, now, Outcome(end, tuple(delivered)), tuple(rates))
+            alternatives.append(plan)
+            actions.append(Outcome(end, tuple(delivered)))
 
-        best = evaluate(original)
-        if best is None:
+        if len(actions) < 2:
             return None
+        best, *values = assess_same_end(states, self.budget, now, actions, rates)
         winner = None
-        for alternative in plans:
-            value = evaluate(alternative)
-            if value is not None and value.dominates(best):
+        for alternative, value in zip(alternatives[1:], values, strict=True):
+            if value.dominates(best):
                 best, winner = value, alternative
         emit("p2_mixed_verify_budget_compared", mode=self.mode, choices=len(plans))
         if winner is not None:

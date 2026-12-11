@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise mixed Target selection and its official output ledger on CPU."""
 
+from random import Random
 from time import time
 
 import pytest
@@ -14,7 +15,49 @@ from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_mixed_verify_budget import MixedVerifyBudget
 from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
-from vllm.v1.spec_decode.cdb_av_target_action_budget import Stream
+from vllm.v1.spec_decode.cdb_av_target_action_budget import (
+    Budget,
+    Outcome,
+    Stream,
+    assess,
+    assess_same_end,
+)
+
+
+def test_shared_deadlines_match_independent_evaluations():
+    random = Random(42)
+    now, end = 3.0, 3.025
+    for _ in range(120):
+        budget = Budget(random.uniform(.2, 1.0), random.uniform(.01, .2), random.uniform(.5, 2.0))
+        rates = (20.0, 100.0, 450.0)
+        states = {}
+        for i in range(random.randrange(6, 65)):
+            arrived = random.choice((2.0, 2.5, 2.9))
+            limit = random.randrange(1, 100)
+            prior = random.randrange(limit)
+            stream = Stream(arrived, limit)
+            if prior:
+                first = random.randrange(1, prior + 1)
+                stream = stream.delivered((arrived + now) / 2, first)
+                if first < prior:
+                    stream = stream.delivered(now, prior - first)
+            states[str(i)] = stream
+        actions = []
+        for _ in range(4):
+            picked = random.sample(list(states), 4)
+            work = tuple((rid, end, min(states[rid].output_tokens - states[rid].delivered_tokens,
+                                       random.randrange(1, 9))) for rid in picked)
+            actions.append(Outcome(end, work))
+        shared = assess_same_end(states, budget, now, actions, rates)
+        independent = [assess(states, budget, now, outcome, rates) for outcome in actions]
+        for actual, expected in zip(shared, independent, strict=True):
+            assert actual.immediate_tok_s == expected.immediate_tok_s
+            assert actual.unattainable_output == expected.unattainable_output
+            assert actual.qualified_completed_output == expected.qualified_completed_output
+            assert actual.prefix_deficit_by_rate == pytest.approx(expected.prefix_deficit_by_rate)
+        assert [[a.dominates(b) for b in shared] for a in shared] == [
+            [a.dominates(b) for b in independent] for a in independent
+        ]
 
 
 @pytest.mark.parametrize(
