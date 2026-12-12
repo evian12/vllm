@@ -493,9 +493,6 @@ class Scheduler(SchedulerInterface):
                 continue
 
             running_lookahead = self.num_lookahead_tokens
-            if getattr(p2, "_exact_reclaim_deficit", False) is True:
-                running_lookahead = p2.target_kv_lookahead(
-                    request, request.num_computed_tokens + num_new_tokens, running_lookahead)
             new_blocks = None
             if offered_ready:
                 with record_function_or_nullcontext("schedule: reserve complete READY query"):
@@ -506,8 +503,7 @@ class Scheduler(SchedulerInterface):
                     req_index += 1
                     continue
             elif (getattr(p2, 'safe_kv_enabled', False) is True
-                    and not p2.target_allocation_fits_kv(
-                        request, num_new_tokens, lookahead=running_lookahead)):
+                    and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True
                 deferred = getattr(p2, "_target_verify_deferred_cache", False) is True
                 if not (combined or deferred) or request.request_id not in p2.ready:

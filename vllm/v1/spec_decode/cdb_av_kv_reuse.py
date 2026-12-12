@@ -1557,13 +1557,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                'full-attention, progress reservation, Draft wait, '
                                'no prefix cache/connector/audit, and full Ready token capacity')
 
-    def _target_kv_token_limit(self, request):
-        return request.num_prompt_tokens + max(
-            request.max_tokens, self.s.num_lookahead_tokens)
-
-    def target_kv_lookahead(self, request, query_end, lookahead):
-        return min(lookahead, max(0, self._target_kv_token_limit(request) - query_end))
-
     def _safe_kv_claims(self, candidate=None):
         from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
         manager = self.s.kv_cache_manager
@@ -1574,8 +1567,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             requests.append(candidate)
         claims = []
         lookahead = self.s.num_lookahead_tokens
-        exact = getattr(self, "_exact_reclaim_deficit", False)
-        packed_draft = getattr(self, "_packed_ready_recovery", False)
+        # READY Verify uses its actual candidate query without lookahead.
+        # Ordinary Target work may use lookahead, without a candidate query.
+        target_extra = (max(self.max_k, lookahead) if getattr(self, "_exact_reclaim_deficit", False)
+                        else self.max_k + lookahead)
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
@@ -1583,16 +1578,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return (min(tokens, self.s.max_model_len) + self.block_size - 1) // self.block_size
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
-            if exact:
-                # Verify uses at most the length-limited continuation and its
-                # current input. Packed Draft needs only K-1 candidate inputs.
-                target_limit = self._target_kv_token_limit(request)
-                draft_limit = end - int(packed_draft and request.max_tokens > 1)
-            else:
-                target_limit = end + self.max_k + lookahead
-                draft_limit = end + self.max_k
             claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(target_limit), pages(draft_limit)))
+                                  pages(end + target_extra),
+                                  pages(end+self.max_k)))
         return claims
 
     def _prefer_natural_finisher(self, free, claims, order, margin):
@@ -2412,8 +2400,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
             computed = request.num_computed_tokens
         if lookahead is None:
             lookahead = self.s.num_lookahead_tokens
-        if getattr(self, "_exact_reclaim_deficit", False):
-            lookahead = self.target_kv_lookahead(request, computed + num_new_tokens, lookahead)
         tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
