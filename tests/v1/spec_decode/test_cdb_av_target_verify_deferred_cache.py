@@ -531,3 +531,32 @@ def test_folded_repeat_loan_reuses_the_same_page_at_most_once(enabled, debt, que
     q.settle_temporary_verify_page(('other', 'row'))
     assert q._verify_cache_debt['row'] == 3 and pool.get_num_free_blocks() == 1
     assert not q.admit_temporary_verify_page(row, 12, peer)
+
+
+@pytest.mark.parametrize('accepted, terminal_peer, borrowed_peer, expected', [
+    (8, False, False, True), (2, False, False, False),
+    (2, True, False, True), (2, True, True, False),
+])
+def test_repeat_verify_prices_actual_debt_or_a_guaranteed_peer_repayment(
+        accepted, terminal_peer, borrowed_peer, expected):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit, q._priced_folded_repeat_verify = True, True
+    q._folded_repeat_verify_loans = {}
+    q._draft_deadline = DraftDeadline('shadow', .05, objective='joint')
+    q._draft_deadline.service['row'] = (1, 7, accepted + 1)
+    row.num_computed_tokens, row.num_tokens, row.num_output_tokens, row.max_tokens = 48, 52, 10, 50
+    q._verify_cache_debt['row'] = 3
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    peer = NS(max_tokens=30, num_output_tokens=29 if terminal_peer else 20, num_output_placeholders=0)
+    q.s.requests['other'] = peer
+    claims = q._safe_kv_claims
+    q._safe_kv_claims = lambda: [*claims(), KVClaim('other', 3, 1, 3, 1)]
+    selected = {'other': [1]}
+    if borrowed_peer:
+        assert not q._price_folded_repeat_verify(row, 3, q._safe_kv_claims(), 1, 16, selected,
+                                                {'other': 2})
+    else:
+        assert q.admit_temporary_verify_page(row, 11, selected) is expected
+    assert len(owned) == 3 and pool.get_num_free_blocks() == 1 and not q.rpc.called

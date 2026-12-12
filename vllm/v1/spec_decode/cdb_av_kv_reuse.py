@@ -2252,15 +2252,59 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 by_id[old] = replace(by_id[old], target=held)
             claims = list(by_id.values())
             free += len(borrowed)
-        if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
+        draft_free = self.draft_pool.get_num_free_blocks()
+        if progress_sequence(free, draft_free, claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
+        if debt and getattr(self, '_priced_folded_repeat_verify', False):
+            advantage = self._price_folded_repeat_verify(
+                request, debt, claims, free, draft_free, scheduled_verify, borrowed)
+            logger.info('[CDB_TARGET_REPEAT_LOAN_PRICE] %s', json.dumps(dict(
+                id=rid, debt=debt, selected=advantage, at_ns=time.monotonic_ns())))
+            if not advantage:
+                return False
         self._verify_temporary[rid] = current.target
         if debt:
             repeat[rid] = current.target
         if incumbent is not None:
             self._defer_prefill_for(incumbent, "temporary_verify")
         return True
+
+    def _price_folded_repeat_verify(self, receiver, debt, claims, free, draft_free, scheduled, borrowed):
+        """Price a repeat against known Verify output and physically backed repayment."""
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        rid = receiver.request_id
+        remaining = receiver.max_tokens - receiver.num_output_tokens
+        if remaining == 1:
+            return True
+        history = getattr(self, '_draft_deadline', None)
+        expected = projected_tokens(history.service.get(rid) if history else None,
+                                    len(self.ready[rid]['tokens']), remaining)
+        if expected is not None and expected >= 2 * debt + 1:
+            return True
+        finishing = set()
+        for peer in scheduled.keys() - borrowed.keys():
+            request = self.s.requests.get(peer)
+            if (request is not None and not request.num_output_placeholders
+                    and request.max_tokens - request.num_output_tokens == 1):
+                finishing.add(peer)
+        if not finishing:
+            return False
+        after = []
+        for claim in claims:
+            if claim.request_id in finishing:
+                free += claim.target
+                draft_free += claim.draft
+            elif claim.request_id == rid:
+                after.append(replace(claim, target=claim.target + 1))
+            else:
+                after.append(claim)
+        return progress_sequence(free - 1, draft_free, after, margin=0,
+                                 progress=self._live_progress_id(after)) is not None
 
     def _keep_deferred_verify_using_rejections(self, receiver, verify_ids, claims, free, pin):
         """Retire a rejected tail before choosing to defer valid Target inputs."""
@@ -2802,6 +2846,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not self._exact_reclaim_deficit or not self._target_verify_deferred_cache:
                 raise ValueError('Repeated folded Verify requires exact deferred Target caching')
             self._folded_repeat_verify_loans = {}
+        self._priced_folded_repeat_verify = is_enabled('CDB_AV_PRICED_FOLDED_REPEAT_VERIFY')
+        if self._priced_folded_repeat_verify and self._folded_repeat_verify_loans is None:
+            raise ValueError('Pricing folded repeats requires folded Verify loans')
         if self._target_verify_deferred_cache and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or not self._uses_mixed_prefill):
