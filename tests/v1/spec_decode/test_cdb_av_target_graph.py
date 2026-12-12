@@ -11,6 +11,7 @@ from vllm.v1.spec_decode.cdb_av_target_graph import (
     graph_key,
     clone_metadata,
     update_metadata,
+    reserve_solo_graph_slots,
     metadata_has_no_planner,
     query_domain_matches,
     validate_sequence_floor,
@@ -325,3 +326,15 @@ def test_exact_solo_capture_preserves_non_solo_replay_domains(queries):
     captured = clone_metadata(live, selected[3], query_bound=selected[2])
     update_metadata(captured, live, mixed_bound=None)
     assert torch.equal(captured.query_start_loc, live.query_start_loc)
+
+
+@pytest.mark.parametrize("wide,solo,reserve,full", [
+    (16, 0, 0, False), (15, 0, 8, False), (16, 0, 8, True),
+    (16, 4, 8, True), (15, 4, 8, False), (16, 8, 8, True),
+    (13, 10, 8, False), (14, 10, 8, True),
+])
+def test_wide_graphs_share_budget_without_consuming_free_solo_reservations(
+    wide, solo, reserve, full,
+):
+    keys = [(n, 4) for n in range(wide)] + [(n, 1) for n in range(solo)]
+    assert reserve_solo_graph_slots(keys, 24, reserve) is full

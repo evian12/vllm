@@ -121,6 +121,13 @@ def bound_reuse_opt_in(env=None):
     return value == '1'
 
 
+def reserve_solo_graph_slots(cached_keys, limit, reserved):
+    if not reserved:
+        return False
+    captured_solo = sum(key[1] == 1 for key in cached_keys)
+    return len(cached_keys) + max(0, reserved - captured_solo) >= limit
+
+
 def compatible_graph_key(key, cached_keys):
     """Keep exact tensor/FA2 domains; only the sequence launch bound may grow.
 
@@ -237,7 +244,9 @@ class TargetFullGraph:
         validate_sequence_floor(self.seq_floor, self.max_model_len)
         self.limit = int(os.getenv('CDB_AV_TARGET_GRAPH_MAX_KEYS', '16'))
         self.min_hits = int(os.getenv('CDB_AV_TARGET_GRAPH_MIN_HITS', '8'))
-        if not 1 <= self.limit <= 32 or self.min_hits < 1:
+        self.solo_reserved = int(os.getenv('CDB_AV_TARGET_GRAPH_SOLO_RESERVED', '0'))
+        if (not 1 <= self.limit <= 32 or self.min_hits < 1
+                or not 0 <= self.solo_reserved <= self.limit):
             raise ValueError('Invalid Target Graph cache budget/frequency')
         self.cache, self.hits, self.counts = {}, Counter(), Counter()
         self.reuse_bounds = bound_reuse_opt_in()
@@ -346,8 +355,14 @@ class TargetFullGraph:
         if entry is None:
             self.hits[key] += 1
             if len(self.cache) >= self.limit or self.hits[key] < self.min_hits:
+                if nr == 1 and self.solo_reserved and len(self.cache) >= self.limit:
+                    self.counts['solo_fallback_budget'] += 1
                 self._record('fallback_budget' if len(self.cache) >= self.limit
                              else 'fallback_warmup', key)
+                return None
+            if (nr > 1 and reserve_solo_graph_slots(
+                    self.cache, self.limit, self.solo_reserved)):
+                self._record('fallback_solo_reserved', key)
                 return None
             if torch.cuda.mem_get_info(input_ids.device)[0] < 512 * 1024**2:
                 self._record('fallback_memory', key)
@@ -385,6 +400,10 @@ class TargetFullGraph:
         else:
             action = 'replay'
         entry['graph'].replay()
+        if nr == 1 and self.solo_reserved:
+            self.counts['solo_' + action] += 1
+            if action == 'capture':
+                self.counts[f'solo_capture_query_{key[2]}'] += 1
         req_ids = list(r.input_batch.req_ids[:nr])
         self._record(action, key, req_ids=req_ids, token_rows=n, request_rows=nr,
                      query_lengths=[b-a for a,b in zip(starts, starts[1:])], padding=0,

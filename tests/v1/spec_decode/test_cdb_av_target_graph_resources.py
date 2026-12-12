@@ -79,6 +79,7 @@ def graph_case(monkeypatch):
     graph.limit, graph.min_hits = 1, 1
     graph.cache, graph.hits, graph.counts = {}, Counter(), Counter()
     graph.reuse_bounds, graph.replay_host = False, False
+    graph.exact_solo, graph.solo_reserved = False, 0
     graph.storage = None
     graph.timing_enabled, graph.timing_samples = False, 0
     context = NS(cudagraph_runtime_mode=CUDAGraphMode.NONE, ubatch_slices=None,
@@ -117,6 +118,18 @@ def test_memory_precheck_boundary_prevents_capture(graph_case, monkeypatch, free
     assert (output is not None) is captured
     assert graph.r.model.forward.call_count == int(captured)
     assert graph.counts['capture' if captured else 'fallback_memory'] == 1
+
+
+def test_wide_capture_preserves_solo_slot_before_reading_memory(graph_case, monkeypatch):
+    graph, args, _, _ = graph_case
+    graph.solo_reserved = 1
+    check_memory = Mock()
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', check_memory)
+
+    assert graph.forward(*args) is None
+    assert graph.counts['fallback_solo_reserved'] == 1
+    assert not graph.cache
+    check_memory.assert_not_called()
 
 
 @pytest.mark.parametrize('kind', ['budget', 'warmup'])
