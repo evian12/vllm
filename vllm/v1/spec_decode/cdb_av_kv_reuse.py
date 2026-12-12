@@ -87,7 +87,10 @@ class ReuseDraftSession(PersistentDraftSession):
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
         self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
-        self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
+        self._prefill_draft_handoff = (
+            os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
+            or os.getenv("CDB_AV_FUNDED_FIRST_DRAFT_PREFILL") == "1"
+        )
         self._fresh_extension_offers = ()
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
