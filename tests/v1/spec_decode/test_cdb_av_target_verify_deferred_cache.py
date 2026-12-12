@@ -474,3 +474,57 @@ def test_real_scheduler_reuses_current_target_suffix_only_until_reallocated(tmp_
         assert result.scheduled_cached_reqs.new_block_ids[position] == ([page_id],)
         assert pool.get_num_free_blocks() == 0
         assert q._verify_temporary == {'borrower': 2} and not q._verify_cache_debt
+
+
+@pytest.mark.parametrize('enabled, extra_owned, admitted', [
+    (False, True, False), (True, False, False), (True, True, True),
+])
+def test_real_scheduler_fills_an_unnominated_ready_row_only_on_owned_pages(
+    tmp_path, enabled, extra_owned, admitted,
+):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+                                 max_model_len=128, num_blocks=8, skip_tokenizer_init=True)
+    manager = scheduler.kv_cache_manager
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    scheduler._cdb_p2 = q
+    q.s, q.window, q.target_epoch, q.block_size, q.max_k = scheduler, 1, 0, 16, 8
+    q._coordinate_verify_recovery = q._target_verify_deferred_cache = True
+    q._exact_reclaim_deficit = q.online_phase_enabled = True
+    q.target_owned_ready_late_fill = enabled
+    q._kv_reservation_policy, q._kv_progress_request_id = 'domain_refill', 'pin'
+    q._model_domain_pool = DraftDomainBlockPool(16, False, 16)
+    q._verify_temporary, q._verify_cache_debt, q._target_page_wait, q._target_committed_slots = {}, {}, {}, {}
+    q.ready, q.cached_leases, q.commits, q.carry, q.contexts, q.leases, q.inflight = {}, {}, {}, {}, {}, {}, {}
+    q.draft_wait = {'pin': {}}
+    candidate = list(range(7))
+    for rid, maximum, outputs, offered in [
+        ('pin', 16, 8, []), ('peer', 8, 4, [90, 91]),
+        ('backfill', 32, 6 if extra_owned else 16, candidate),
+    ]:
+        req, = create_requests(num_requests=1, num_tokens=16, max_tokens=maximum, req_ids=[rid])
+        assert manager.allocate_slots(req, 32) is not None
+        req.append_output_token_ids([90] * outputs)
+        req.num_computed_tokens = req.num_tokens - 1
+        req.status, req.spec_token_ids = RequestStatus.RUNNING, offered.copy()
+        scheduler.requests[rid] = req
+        scheduler.running.append(req)
+        q.cached_leases[rid] = q.draft_pool.get_new_blocks(2)
+        if offered:
+            q.ready[rid] = dict(tokens=offered, context_tokens=req.num_tokens,
+                                fingerprint=token_fingerprint(list(req.all_token_ids)), window=1, ready_at=1)
+    q.select_target_ready = Mock(return_value=('peer',))
+    free = manager.block_pool.get_num_free_blocks()
+    result = scheduler.schedule()
+    expected = {'peer': [90, 91]} | ({'backfill': candidate} if admitted else {})
+    assert result.scheduled_spec_decode_tokens == expected and not result.preempted_req_ids
+    assert manager.block_pool.get_num_free_blocks() == free
+    q.before_target(result)
+    assert set(q.inflight) == set(expected)

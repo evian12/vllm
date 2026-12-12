@@ -973,6 +973,21 @@ class Scheduler(SchedulerInterface):
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
 
+        if (scheduled_spec_decode_tokens and token_budget and not preempted_reqs
+                and len(num_scheduled_tokens) < self.max_num_running_reqs
+                and getattr(p2, "target_owned_ready_late_fill", False)
+                and not self.use_pp and not self.need_mamba_block_aligned_split
+                and self.lora_config is None):
+            for request, count, blocks in p2.fill_owned_ready_after_target_selection(
+                    num_scheduled_tokens, token_budget):
+                rid = request.request_id
+                scheduled_running_reqs.append(request)
+                req_to_new_blocks[rid] = blocks
+                num_scheduled_tokens[rid] = count
+                scheduled_spec_decode_tokens[rid] = request.spec_token_ids
+                request.spec_token_ids = []
+                token_budget -= count
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens

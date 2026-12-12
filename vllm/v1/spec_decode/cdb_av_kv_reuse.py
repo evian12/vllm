@@ -2178,6 +2178,61 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
 
+    def fill_owned_ready_after_target_selection(self, scheduled, token_budget):
+        """Fill remaining rows of an already scheduled Target pass with owned KV."""
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        s = self.s
+        room = s.max_num_running_reqs - len(scheduled)
+        manager = s.kv_cache_manager
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        pin = self._live_progress_id(claims.values())
+        target_free = manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        block = self.block_size
+        chosen = []
+        for rid, record in self.ready.items():
+            if len(chosen) == room or token_budget <= 0:
+                break
+            if (rid in scheduled or rid not in claims or rid in self.leases
+                    or rid in self.inflight or self.target_rebuild_inputs(rid, record)):
+                continue
+            request = s.requests[rid]
+            if (request.status != RequestStatus.RUNNING or request.is_finished()
+                    or request.num_output_placeholders or request.has_encoder_inputs
+                    or request.lora_request is not None
+                    or request.num_computed_tokens != request.num_tokens - 1):
+                continue
+            count = len(record["tokens"]) + 1
+            end = request.num_computed_tokens + count
+            claim = claims[rid]
+            if (count > token_budget or end > s.max_model_len - 1 or end > claim.target * block
+                    or not self.can_schedule_verify(request, count)):
+                continue
+            continuing = request.max_tokens - request.num_output_tokens > 1
+            # The next Draft uses the accepted prefix plus the bonus/correction.
+            # Price only the first materialized input; later candidates grow on demand.
+            next_input = min(end + 1, s.max_model_len)
+            growth = max(0, (next_input + block - 1) // block - claim.draft) if continuing else 0
+            if (claim.draft + growth > claim.max_draft or progress_after_growth(
+                    target_free, draft_free, claims.values(), rid, draft=growth,
+                    margin=self._kv_progress_margin(), progress=pin) is None):
+                continue
+            blocks = self.reserve_target_ready(request, count, scheduled, {})
+            if blocks is None or manager.block_pool.get_num_free_blocks() != target_free:
+                raise RuntimeError("Backfilled READY row did not use its existing Target KV pages")
+            self._target_selected_ready.add(rid)
+            claims[rid] = replace(claim, draft=claim.draft+growth)
+            draft_free -= growth
+            token_budget -= count
+            chosen.append((request, count, blocks))
+            logger.info("[CDB_TARGET_OWNED_READY_LATE_FILL] %s", json.dumps(dict(
+                id=rid, inputs=count, next_draft_growth=growth, previous_rows=len(scheduled),
+                target_free=target_free, at_ns=time.monotonic_ns())))
+        return chosen
+
     def _verified_rebuild_floor(self, request, held, rebuild):
         rebuilt = (request.num_computed_tokens + rebuild + self.block_size - 1) // self.block_size
         return max(held, rebuilt) if rebuild else held
@@ -2745,6 +2800,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self.target_owned_ready_late_fill = is_enabled("CDB_AV_OWNED_READY_LATE_FILL")
+        if self.target_owned_ready_late_fill and (
+                not self._coordinate_verify_recovery or not self._exact_reclaim_deficit
+                or not self._draft_on_demand):
+            raise ValueError("Owned READY backfill requires exact Target and on-demand Draft")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
