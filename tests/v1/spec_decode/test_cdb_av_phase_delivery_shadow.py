@@ -515,3 +515,35 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     queue._can_continue_after_empty_target = Mock(return_value=True)
     assert queue.online_target_reason({}, []) == expected
     assert queue._can_continue_after_empty_target.called == (expected is None)
+
+
+@pytest.mark.parametrize('running, backlog, ownership, expected', [
+    (1, 1, True, 'light_prefill'), (2, 1, True, 'light_prefill'),
+    (3, 1, True, None), (1, 2, True, None), (2, 1, False, None),
+])
+def test_light_prefill_preserves_high_load_and_real_kv_checks(
+        monkeypatch, running, backlog, ownership, expected):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    monkeypatch.setattr(PersistentDraftQueue, 'online_target_reason', lambda *args: None)
+    monkeypatch.setattr('time.monotonic', lambda: 10.)
+    monkeypatch.setattr('time.time', lambda: 20.)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._online_last_target = 9.98
+    queue._light_prefill_wait = .008
+    queue.max_k = 8
+    head = NS(request_id='new', arrival_time=19.98, num_prompt_tokens=34,
+              num_computed_tokens=0, num_output_tokens=0, has_encoder_inputs=False,
+              lora_request=None, status=RequestStatus.WAITING)
+    waiting = Mock()
+    waiting = type('Waiting', (list,), {'peek_request': lambda self: self[0]})([head] * backlog)
+    queue.s = NS(running=[NS(num_output_tokens=1)] * running, waiting=waiting,
+                 max_num_running_reqs=4, max_num_scheduled_tokens=64)
+    queue.target_allocation_fits_kv = Mock(return_value=ownership)
+    status = {'active_req_ids': ['backed'], 'prefill_pending': False}
+    assert queue.online_target_reason(status, []) == expected
+    if expected:
+        assert queue._light_prefill_candidate[0] == 'new'
+        queue.target_allocation_fits_kv.assert_called_once_with(
+            head, 34, computed=0, lookahead=0, require_complete_reservation=True)

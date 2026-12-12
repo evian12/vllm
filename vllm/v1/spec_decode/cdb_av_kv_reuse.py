@@ -2671,6 +2671,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
             raise ValueError("Draft deadlines require online domain_refill with HF confidence")
+        self._light_prefill_wait = None
+        if os.getenv('CDB_AV_LIGHT_PREFILL_WAIT_MS') is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            self._light_prefill_wait = online_wait_seconds('CDB_AV_LIGHT_PREFILL_WAIT_MS', 8)
+            if not self.progress_kv_enabled or not self.online_phase_enabled:
+                raise ValueError('Light Prefill requires online split KV progress')
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
@@ -3127,6 +3134,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        light_prefill = self.__dict__.pop('_light_prefill_candidate', None)
+        if light_prefill and light_prefill[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
+            rid, age, active = light_prefill
+            logger.info('[CDB_LIGHT_PREFILL_EXECUTED] %s', json.dumps(dict(
+                id=rid, age_s=age, previously_running=active,
+                verify_rows=len(output.scheduled_spec_decode_tokens), at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
@@ -3645,11 +3658,37 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
+        if (reason is None and getattr(self, '_light_prefill_wait', None) is not None
+                and not admitted and not status.get('prefill_pending')
+                and self._light_prefill_can_run(status)):
+            reason = 'light_prefill'
         if (getattr(self, "_joint_draft_boundary_shadow", False)
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def _light_prefill_can_run(self, status):
+        """Resume Target early for a fresh arrival while forward rows are spare."""
+        s = self.s
+        if (len(s.waiting) != 1 or not 0 < len(s.running) <= s.max_num_running_reqs // 2
+                or not status['active_req_ids']
+                or any(not req.num_output_tokens for req in s.running)
+                or time.monotonic() - self._online_last_target < self._light_prefill_wait):
+            return False
+        head = s.waiting.peek_request()
+        age = time.time() - head.arrival_time
+        prompt = head.num_prompt_tokens
+        budget = s.max_num_scheduled_tokens - len(s.running) * (self.max_k + 1)
+        if (age < self._light_prefill_wait or head.status != RequestStatus.WAITING
+                or head.num_computed_tokens or head.num_output_tokens or head.has_encoder_inputs
+                or head.lora_request is not None or not 0 < prompt <= budget):
+            return False
+        if not self.target_allocation_fits_kv(
+                head, prompt, computed=0, lookahead=0, require_complete_reservation=True):
+            return False
+        self._light_prefill_candidate = head.request_id, age, len(s.running)
+        return True
 
     def _empty_target_state(self, worker_ready):
         """Compare a real empty schedule against a later state without reserving pages."""
