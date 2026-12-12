@@ -1,8 +1,10 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
 
 
@@ -266,3 +268,34 @@ def test_cached_pages_reduce_required_new_kv_resource(queue):
     queue.s.kv_cache_manager.block_pool.free = 8
     queue.refresh_draft_wait()
     assert 'a' in queue.draft_wait
+
+
+@pytest.mark.parametrize("window_open,initial_pin,other,checked", [
+    (True, "owner", False, False),
+    (False, "owner", False, True),
+    (True, None, False, True),
+    (True, "owner", True, True),
+])
+def test_empty_solo_refill_skips_duplicate_proof_after_worker_step(
+    queue, window_open, initial_pin, other, checked,
+):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.__dict__.update(queue.__dict__)
+    q._kv_reservation_policy = "domain_refill"
+    q._kv_progress_request_id = initial_pin
+    q._p3_window_open, q._p3_steps = window_open, 1
+    q._safe_kv_order = Mock(return_value={"owner": 0, "other": 1})
+    q._complete_domain_reservations_fit = Mock(return_value=True)
+    q._model_domain_pool = Pool()
+    q.cached_leases = {}
+    add(q, "owner")
+    q.leases["owner"] = [object()]
+    if other:
+        add(q, "other")
+        assert q.draft_plan_requests() == [q.s.requests["other"]]
+    else:
+        assert q.plans() == []
+        q._complete_domain_reservations_fit.assert_not_called()
+    assert bool(q._safe_kv_order.call_count) is checked
+    assert q.leases.keys() == {"owner"}
+    assert not q.draft_pool.allocations

@@ -2606,6 +2606,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()
         if self.safe_kv_enabled:
+            if (not requests and getattr(self, "_p3_window_open", False)
+                    and self._p3_steps and len(self.s.running) == 1):
+                rid = self.s.running[0].request_id
+                # The only resident already has the completion slot and a Worker
+                # lease. No new Draft candidate can change either in this refill.
+                if rid in self.leases and rid == getattr(self, "_kv_progress_request_id", None):
+                    return requests
             order = self._safe_kv_order()
             first = self.__dict__.pop("_prefill_draft_priority", None)
             pin = getattr(self, "_kv_progress_request_id", None)
@@ -3416,6 +3423,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
+        if not requests:
+            return plans
         refill_progress = getattr(self, '_kv_progress_request_id', None)
         if self.progress_kv_enabled and self._complete_domain_reservations_fit():
             # For a fixed resident set, actual growth decreases free and total
