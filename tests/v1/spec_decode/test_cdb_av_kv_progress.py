@@ -329,3 +329,22 @@ def test_prefill_cohort_protects_both_kv_domains(produced, guard, extra_draft_ho
         candidate, candidate.num_prompt_tokens, computed=0, lookahead=0) is expected
     assert (target.get_num_free_blocks(), draft.get_num_free_blocks()) == before
     assert q.target_allocation_fits_kv(requests[0], 1)
+
+
+def test_shorter_aged_ready_can_take_over_and_keep_the_old_pin_in_the_same_forward():
+    from vllm.v1.spec_decode.cdb_av_kv_progress import (
+        ReadyVerifyGrowth, blocked_ready_progress_handoff,
+    )
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    claims = [KVClaim("pin", 100, 80, 102, 81),
+              KVClaim("short", 75, 66, 76, 66)]
+    offers = [ReadyVerifyGrowth("pin", 7, 1, 979), ReadyVerifyGrowth("short", 8, 1, 45)]
+    args = dict(margin=0, progress="pin", remaining_output_tokens=979, token_budget=15)
+    assert not blocked_ready_progress_handoff((2, 1), claims, offers, **args)
+    assert blocked_ready_progress_handoff(
+        (2, 1), claims, offers, **args, keep_pinned_ready=True) == ("short", "pin")
+    assert not blocked_ready_progress_handoff(
+        (2, 1), claims, offers, **(args | {"token_budget": 14}), keep_pinned_ready=True)
+    assert not blocked_ready_progress_handoff(
+        (3, 1), claims, offers, **args, keep_pinned_ready=True)
