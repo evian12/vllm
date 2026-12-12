@@ -4322,6 +4322,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if temporary:
                     page_plan["temporary"] = temporary["request"]
                 payload = dict(payload or {}, draft_page_plan=page_plan)
+                if temporary:
+                    payload.pop("solo_boundary_request", None)
                 if any(row[-1] is None for row in rows):
                     # Early READY may remove the normal row whose existing
                     # forward made optional extension worthwhile.

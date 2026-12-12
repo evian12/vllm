@@ -270,3 +270,80 @@ def test_open_prepare_uses_both_acks_before_exposing_window(mode):
         assert rollback == []
     assert calls == (["open", "prepare"] if mode in ("disabled", "audit", "waiting", "multiple", "priced")
                      else ["open_prepare"])
+
+
+@pytest.mark.parametrize("active, ready, pending, bundle", [
+    ([], ["r"], False, True), (["r"], [], False, False),
+    ([], ["other"], False, False), ([], ["r"], True, False),
+])
+def test_solo_worker_bundles_boundary_only_after_matching_ready(active, ready, pending, bundle):
+    calls = []
+    status = dict(active_req_ids=active, ready_req_ids=ready, prefill_pending=pending,
+                  window=2, steps_completed=3)
+
+    def step():
+        calls.append("step")
+        return status.copy()
+
+    def boundary(**kwargs):
+        calls.append("boundary")
+        assert kwargs == {"online_window": 2, "online_step": 3}
+        return {"records": [{"req_id": "r"}], "carry": {}}
+
+    session = SimpleNamespace(horizon=None, step=step, boundary=boundary)
+    runner = SimpleNamespace(_cdb_persistent_session=session)
+    result = cdb_av_persistent.worker_rpc(runner, "p2_step", {"solo_boundary_request": "r"})
+    assert ("solo_boundary_ack" in result) is bundle
+    assert calls == (["step", "boundary"] if bundle else ["step"])
+
+
+@pytest.mark.parametrize("bundled, cancels", [(False, False), (True, False), (True, True)])
+def test_solo_scheduler_validates_both_acks_and_reconciles_before_publish(bundled, cancels):
+    from unittest.mock import Mock
+
+    q = PersistentDraftQueue.__new__(PersistentDraftQueue)
+    request = SimpleNamespace(request_id="r")
+    q.s = SimpleNamespace(running=[request], waiting=[], max_num_running_reqs=4,
+                          max_num_scheduled_tokens=128, update_draft_token_ids=Mock())
+    q.window, q.target_epoch, q.horizon, q.max_k = 1, 7, None, 8
+    q.online_phase_enabled, q._solo_step_boundary, q._p3_window_open = True, bundled, True
+    q._p3_steps = 0
+    q._uses_mixed_prefill = True
+    q.ready, q.carry, q.inflight, q.draft_wait = {}, {}, {}, {}
+    q.leases = {"r": [SimpleNamespace(ref_cnt=1, is_null=False)]}
+    fingerprint = token_fingerprint([1, 2, 3])
+    context = {"context_tokens": 3, "fingerprint": fingerprint}
+    q.contexts = {"r": {"context": context}}
+    q.online_target_reason = lambda status, admitted: "draft_drained"
+    q.plans = lambda: []
+    q.release = lambda rid, reason: q.leases.pop(rid)
+    operations = []
+    reconciles = []
+    ack = dict(records=[dict(req_id="r", tokens=[7], window=1, ready_at=1., **context)],
+               carry={}, online_window=1, online_step=1)
+
+    def rpc(operation, payload=None):
+        operations.append(operation)
+        assert not q.s.update_draft_token_ids.called
+        if operation == "boundary":
+            assert not bundled
+            return ack
+        assert payload == ({"solo_boundary_request": "r"} if bundled else None)
+        result = dict(window=1, steps_completed=1, remaining_steps=None,
+                      pending=True, done=False, active_req_ids=[], ready_req_ids=["r"],
+                      progress={"r": 1}, slots=4)
+        if bundled:
+            result["solo_boundary_ack"] = ack
+        return result
+
+    def reconcile():
+        reconciles.append(True)
+        if cancels and len(reconciles) == 2:
+            q.leases.clear()
+
+    q.rpc, q.reconcile = rpc, reconcile
+    q.advance(False)
+    assert operations == (["step"] if bundled else ["step", "boundary"])
+    assert q.s.update_draft_token_ids.called is not cancels
+    assert list(q.ready) == ([] if cancels else ["r"])
+    assert not q._p3_window_open and not q.leases

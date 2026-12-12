@@ -438,11 +438,19 @@ def worker_rpc(runner, operation, payload):
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
         if (page_plan := payload.get('draft_page_plan')) is not None:
-            return session.step(draft_page_plan=page_plan,
-                                draft_extension=payload.get('draft_extension'))
-        if (extension := payload.get('draft_extension')) is not None:
-            return session.step(draft_extension=extension)
-        return session.step()
+            status = session.step(draft_page_plan=page_plan,
+                                  draft_extension=payload.get('draft_extension'))
+        elif (extension := payload.get('draft_extension')) is not None:
+            status = session.step(draft_extension=extension)
+        else:
+            status = session.step()
+        request = payload.get('solo_boundary_request')
+        if (request is not None and session.horizon is None
+                and not status["active_req_ids"] and not status.get("prefill_pending")
+                and tuple(status["ready_req_ids"]) == (request,)):
+            status["solo_boundary_ack"] = session.boundary(
+                online_window=status["window"], online_step=status["steps_completed"])
+        return status
     if operation == 'p2_boundary':
         if 'online_step' in payload:
             return session.boundary(online_window=payload['online_window'],
@@ -481,6 +489,9 @@ class PersistentDraftQueue:
         self.horizon = None if self.online_phase_enabled else get_window_h()
         self._solo_open_prepare = (
             self.online_phase_enabled and is_enabled("CDB_AV_SOLO_OPEN_PREPARE")
+            and not is_enabled("CDB_AV_REUSE_REPLAY"))
+        self._solo_step_boundary = (
+            self.online_phase_enabled and is_enabled("CDB_AV_SOLO_STEP_BOUNDARY")
             and not is_enabled("CDB_AV_REUSE_REPLAY"))
         if self.online_phase_enabled:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
@@ -1567,8 +1578,17 @@ class PersistentDraftQueue:
         extension = None
         if getattr(self, '_draft_extension_enabled', False):
             extension = self.take_draft_extension()
-        status = (self.rpc("step", {"draft_extension": extension}) if extension
-                  else self.rpc("step"))
+        payload = {"draft_extension": extension} if extension else {}
+        solo = None
+        if (getattr(self, "_solo_step_boundary", False) and not extension
+                and len(self.leases) == len(self.s.running) == 1 and not self.s.waiting
+                and not self.ready and not self.inflight and not self.draft_wait
+                and not getattr(self, "audit_leases", None)
+                and not getattr(self, "_window_ready_trims", None)):
+            candidate = self.s.running[0].request_id
+            if candidate in self.leases:
+                solo = payload["solo_boundary_request"] = candidate
+        status = self.rpc("step", payload) if payload else self.rpc("step")
         self._p3_steps += 1
         from vllm.v1.spec_decode.cdb_av_config import (
             validate_draft_step_status,
@@ -1661,6 +1681,11 @@ class PersistentDraftQueue:
 
         if getattr(self, "online_phase_enabled", False):
             self._online_end_reason = self.online_target_reason(status, admitted)
+        if (ack := status.get("solo_boundary_ack")) is not None:
+            if (solo is None or self._online_end_reason != "draft_drained" or admitted
+                    or ack["carry"] or [row["req_id"] for row in ack["records"]] != [solo]):
+                raise RuntimeError("Unexpected Worker solo boundary acknowledgement")
+            self._solo_boundary_ack = solo, ack
         self._p3_done = False
         emit(
             "p2_draft_step",
@@ -1690,9 +1715,16 @@ class PersistentDraftQueue:
         # Reconcile aborts/preemptions and re-check frozen context provenance
         # immediately before the Worker commits its H-boundary partition.
         self.reconcile()
-        result = (self.rpc("boundary", {"online_window": self.window,
-                                        "online_step": self._p3_steps})
-                  if online else self.rpc("boundary"))
+        bundled = self.__dict__.pop("_solo_boundary_ack", None)
+        if bundled is None:
+            result = (self.rpc("boundary", {"online_window": self.window,
+                                            "online_step": self._p3_steps})
+                      if online else self.rpc("boundary"))
+        else:
+            rid, result = bundled
+            if rid not in self.leases:
+                # Reconcile already received the Worker Drop ACK for this row.
+                result = result | {"records": []}
         records = result["records"]
         self._worker_boundary_ready_ids = {
             record["req_id"]
@@ -1739,6 +1771,8 @@ class PersistentDraftQueue:
                 raise RuntimeError("P2 Ready lease ownership lost at boundary")
             if rid in getattr(self, "cached_leases", {}):
                 raise RuntimeError("P2 Ready request already has a cached lease")
+        if bundled is not None:
+            emit("p2_fused_step_boundary", window=self.window, rows=len(records))
 
         # The Worker iterates members in admission order, which is not Ready
         # completion order. Publish by monotonic ready_at so older Ready
@@ -1821,6 +1855,7 @@ class PersistentDraftQueue:
             ):
                 self.finish_window()
         except BaseException:
+            self.__dict__.pop("_solo_boundary_ack", None)
             try:
                 self.reset()
             except BaseException as cleanup_error:
