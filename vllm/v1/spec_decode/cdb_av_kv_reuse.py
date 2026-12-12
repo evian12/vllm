@@ -2195,14 +2195,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         borrowed = self._verify_temporary
         debt = self._verify_cache_debt.get(rid, 0)
         repeat = getattr(self, '_folded_repeat_verify_loans', None)
+        wide = getattr(self, '_wide_folded_verify_loans', None)
+        max_debt = self.max_k if wide is None else self.block_size
+        pending_pages = len(borrowed) + len(wide or ())
         if (not self._target_verify_deferred_cache or not scheduled_verify
                 or rid not in self.ready or rid in borrowed or request.num_output_placeholders
-                or (debt and (repeat is None or debt > self.max_k))):
+                or (debt and (repeat is None or debt > max_debt))):
             return False
         if borrowed and (not getattr(self, "_multiple_ready_verify_loans", False)
                          or not scheduled_verify.keys() - borrowed.keys()
                          or not borrowed.keys() <= scheduled_verify.keys()
-                         or ((len(borrowed) + 1) * self.block_size
+                         or ((pending_pages + 1) * self.block_size
                              + self.s.max_num_running_reqs * (self.max_k + 1)
                              > self.s.max_num_scheduled_tokens)):
             return False
@@ -2232,11 +2235,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
                      or self.target_rebuild_inputs(rid, self.ready[rid]) != debt):
             return False
         needed = (request.num_computed_tokens + count + block - 1) // block
+        growth = needed - current.target
         max_rebuild = request.num_computed_tokens + count - current.target * block
-        if (rid == pin or free < 1 or needed != current.target + 1
+        if (rid == pin or free < growth or growth not in (1, 2)
                 or current.target == 0 or request.num_computed_tokens > current.target * block
                 or needed > current.max_target
                 or max_rebuild + self.max_k + 1 > self.s.max_num_scheduled_tokens):
+            return False
+        if growth == 2:
+            if (wide is None or not debt or pin not in scheduled_verify
+                    or (pending_pages + 2) * block + self.s.max_num_running_reqs * (self.max_k + 1)
+                    > self.s.max_num_scheduled_tokens
+                    or not self._wide_verify_has_waiting_value(request, debt)):
+                return False
+        elif debt > self.max_k:
             return False
         # Recheck the independent completion proof with all loans returned.
         # Existing borrowers have already allocated physical pages in this batch.
@@ -2246,17 +2258,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
             from dataclasses import replace
 
             by_id = {claim.request_id: claim for claim in claims}
-            if any(r not in by_id or by_id[r].target != held + 1 for r, held in borrowed.items()):
+            if any(r not in by_id or by_id[r].target != held + 1 + (r in (wide or ()))
+                   for r, held in borrowed.items()):
                 return False
             for old, held in borrowed.items():
                 by_id[old] = replace(by_id[old], target=held)
             claims = list(by_id.values())
-            free += len(borrowed)
+            free += pending_pages
         draft_free = self.draft_pool.get_num_free_blocks()
         if progress_sequence(free, draft_free, claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
-        if debt and getattr(self, '_priced_folded_repeat_verify', False):
+        if growth == 1 and debt and getattr(self, '_priced_folded_repeat_verify', False):
             advantage = self._price_folded_repeat_verify(
                 request, debt, claims, free, draft_free, scheduled_verify, borrowed)
             logger.info('[CDB_TARGET_REPEAT_LOAN_PRICE] %s', json.dumps(dict(
@@ -2264,11 +2277,28 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not advantage:
                 return False
         self._verify_temporary[rid] = current.target
+        if growth == 2:
+            wide.add(rid)
         if debt:
             repeat[rid] = current.target
         if incumbent is not None:
             self._defer_prefill_for(incumbent, "temporary_verify")
         return True
+
+    def _wide_verify_has_waiting_value(self, request, debt):
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        rid = request.request_id
+        waited_since = self._target_page_wait.get(rid)
+        history = self._draft_deadline
+        cycle = history.target_cycle_s if history else None
+        if (waited_since is None or cycle is None
+                or (time.monotonic_ns() - waited_since) / 1e9 < 2 * cycle):
+            return False
+        remaining = request.max_tokens - request.num_output_tokens
+        candidates = len(self.ready[rid]['tokens'])
+        expected = projected_tokens(history.service.get(rid), candidates, remaining)
+        return expected is not None and expected >= max(2, (debt + 1) // 2)
 
     def _price_folded_repeat_verify(self, receiver, debt, claims, free, draft_free, scheduled, borrowed):
         """Price a repeat against known Verify output and physically backed repayment."""
@@ -2365,8 +2395,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def settle_temporary_verify_page(self, verify_ids=()):
         """Settle after rejection and all normal Target finish releases."""
-        if getattr(self, "_settled_verify_admission", False) or len(self._verify_temporary) > 1:
+        wide = getattr(self, '_wide_folded_verify_loans', None)
+        if wide or getattr(self, "_settled_verify_admission", False) or len(self._verify_temporary) > 1:
             self._settle_verify_batch_cache(verify_ids)
+            if wide:
+                wide.clear()
             return
         if not self._verify_temporary:
             return
@@ -2867,6 +2900,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not self._exact_reclaim_deficit or not self._target_verify_deferred_cache:
                 raise ValueError('Repeated folded Verify requires exact deferred Target caching')
             self._folded_repeat_verify_loans = {}
+        self._wide_folded_verify_loans = None
+        if is_enabled('CDB_AV_WIDE_FOLDED_VERIFY'):
+            if self._folded_repeat_verify_loans is None or not self._multi_loan_settled_finisher:
+                raise ValueError('Wide folded Verify requires exact repeat and multi-loan settlement')
+            self._wide_folded_verify_loans = set()
         self._priced_folded_repeat_verify = is_enabled('CDB_AV_PRICED_FOLDED_REPEAT_VERIFY')
         if self._priced_folded_repeat_verify and self._folded_repeat_verify_loans is None:
             raise ValueError('Pricing folded repeats requires folded Verify loans')
@@ -3249,6 +3287,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     id=rid, rebuild=self._verify_cache_debt[rid],
                     candidates=len(output.scheduled_spec_decode_tokens[rid]),
                     retained_pages=repeat[rid], at_ns=time.monotonic_ns())))
+        wide = getattr(self, '_wide_folded_verify_loans', None)
+        if wide:
+            logger.info('[CDB_TARGET_WIDE_FOLDED_VERIFY] %s', json.dumps(dict(
+                borrowers={rid: self._verify_cache_debt[rid] for rid in wide},
+                verify=list(output.scheduled_spec_decode_tokens), at_ns=time.monotonic_ns())))
         if len(getattr(self, "_verify_temporary", ())) > 1:
             logger.info("[CDB_TARGET_VERIFY_BATCH_LOANS] %s", json.dumps(dict(
                 borrowers=list(self._verify_temporary), verify=list(output.scheduled_spec_decode_tokens),

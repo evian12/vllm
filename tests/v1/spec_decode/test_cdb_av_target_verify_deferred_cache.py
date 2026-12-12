@@ -587,3 +587,52 @@ def test_repeat_verify_prices_actual_debt_or_a_guaranteed_peer_repayment(
     else:
         assert q.admit_temporary_verify_page(row, 11, selected) is expected
     assert len(owned) == 3 and pool.get_num_free_blocks() == 1 and not q.rpc.called
+
+
+@pytest.mark.parametrize('scenario', ['return', 'rejected_tail', 'finished_peer', 'lack_page', 'low_budget', 'low_yield', 'absent_pin'])
+def test_wide_folded_verify_settles_actual_rejections_and_physical_pages(scenario):
+    import time
+
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    q, row, owned, ending, pool = make_queue()
+    q._exact_reclaim_deficit = q._multiple_ready_verify_loans = True
+    q.s.max_num_scheduled_tokens = 64 if scenario == 'low_budget' else 128
+    q._wide_folded_verify_loans = set()
+    q._folded_repeat_verify_loans = {}
+    q._target_page_wait = {'row': time.monotonic_ns() - 10**9}
+    q._verify_cache_debt['row'] = 9
+    q._draft_deadline = DraftDeadline('shadow', .05, objective='joint')
+    q._draft_deadline.target_cycle_s = .05
+    q._draft_deadline.service['row'] = (1, 7, 1 if scenario == 'low_yield' else 8)
+    row.num_computed_tokens, row.num_tokens = 48, 58
+    row.max_tokens, row.num_output_tokens = 100, 40
+    q._safe_kv_claims = lambda: [
+        KVClaim('pin', 12, 1, 14, 1), KVClaim('row', len(owned), 1, 5, 1),
+    ]
+    original_free = 1 if scenario == 'lack_page' else 2
+    pool.get_new_blocks(pool.get_num_free_blocks() - original_free)
+    peers = {'peer': [1]} if scenario == 'absent_pin' else {'pin': [1]}
+    selected = q.admit_temporary_verify_page(row, 17, peers)
+    if scenario in ('lack_page', 'low_budget', 'low_yield', 'absent_pin'):
+        assert not selected and not q._wide_folded_verify_loans and not q._verify_temporary
+        assert len(owned) == 3 and pool.get_num_free_blocks() == original_free
+        return
+    assert selected and q._wide_folded_verify_loans == {'row'}
+    assert q._verify_temporary == q._folded_repeat_verify_loans == {'row': 3}
+    owned.extend(pool.get_new_blocks(2))
+    assert not q.rpc.called and pool.get_num_free_blocks() == 0
+    if scenario == 'finished_peer':
+        pool.free_blocks(ending)
+    row.num_computed_tokens = 64 if scenario == 'rejected_tail' else 65
+    row.num_tokens = row.num_computed_tokens + 1
+    q._verify_cache_debt.pop('row')
+    q.settle_temporary_verify_page((*peers, 'row'))
+    assert not q._wide_folded_verify_loans and not q._verify_temporary
+    if scenario == 'finished_peer':
+        assert len(owned) == 5 and q._verify_cache_debt == {} and not q.rpc.called
+    else:
+        assert len(owned) == 3 and pool.get_num_free_blocks() == 2
+        assert q._verify_cache_debt == {'row': 16 if scenario == 'rejected_tail' else 17}
+        assert q.rpc.call_count == 2
+        assert all(call.args[1]['request'] == 'row' for call in q.rpc.call_args_list)
