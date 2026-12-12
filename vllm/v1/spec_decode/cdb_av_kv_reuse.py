@@ -2116,6 +2116,96 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
+    def _exclusive_prompt_page_key(self, request):
+        tokens = request.prompt_token_ids
+        if (tokens is None or len(tokens) <= self.block_size or request.prompt_embeds is not None
+                or request.has_encoder_inputs or request.lora_request is not None
+                or request.skip_reading_prefix_cache or request.cache_salt is not None
+                or request.sampling_params is None or request.sampling_params.prompt_logprobs is not None):
+            return None
+        return tuple(tokens[:self.block_size])
+
+    def detach_finished_target_prompt_page(self, request):
+        key = self._exclusive_prompt_page_key(request)
+        if (key is None or request.num_computed_tokens < self.block_size
+                or not request.num_output_tokens or request.num_output_placeholders):
+            return None
+        manager = self.s.kv_cache_manager
+        existing = self._exclusive_target_prompt_pages.get(key)
+        if existing is not None:
+            block, tag = existing
+            if block.ref_cnt == 0 and manager.block_pool.cdb_released_target_tags.get(block.block_id) is tag:
+                return None
+        owned, = manager.get_blocks(request.request_id).blocks
+        if not owned or owned[0].ref_cnt != 1 or owned[0].is_null:
+            return None
+        block = owned[0]
+        self._prompt_page_serial += 1
+        payload = dict(serial=self._prompt_page_serial, request=request.request_id,
+                       page=block.block_id, tokens=key)
+        try:
+            ack = self.rpc("detach_finished_prompt_page", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("detach_finished_prompt_page", payload)
+        if ack == {"declined": True, "serial": self._prompt_page_serial}:
+            return None
+        if ack != {name: payload[name] for name in ("serial", "request", "page")}:
+            raise RuntimeError("Finished Target prompt page acknowledgement mismatch")
+        return key, block
+
+    def remember_released_target_prompt_page(self, offer):
+        if offer is None:
+            return
+        key, block = offer
+        pool = self.s.kv_cache_manager.block_pool
+        if block.ref_cnt != 0:
+            raise RuntimeError("Target prompt page was not exclusively released")
+        pages = self._exclusive_target_prompt_pages
+        pages.pop(key, None)
+        if len(pages) >= pool.num_gpu_blocks:
+            del pages[next(iter(pages))]
+        tag = object()
+        pages[key] = block, tag
+        pool.cdb_released_target_tags[block.block_id] = tag
+
+    def clear_exclusive_target_prompt_pages(self):
+        tags = self.s.kv_cache_manager.block_pool.cdb_released_target_tags
+        for block, tag in self._exclusive_target_prompt_pages.values():
+            if tags.get(block.block_id) is tag:
+                del tags[block.block_id]
+        self._exclusive_target_prompt_pages.clear()
+
+    def allocate_target_prefill_from_prompt_page(self, request, count):
+        key = self._exclusive_prompt_page_key(request)
+        pages = self._exclusive_target_prompt_pages
+        offer = pages.get(key)
+        if offer is None:
+            return None, 0
+        page, tag = offer
+        manager = self.s.kv_cache_manager
+        pool = manager.block_pool
+        if page.ref_cnt or pool.cdb_released_target_tags.get(page.block_id) is not tag:
+            del pages[key]
+            return None, 0
+        if pool.cdb_preferred_target_block is not None:
+            raise RuntimeError("A Target reuse reservation was already pending")
+        pool.cdb_preferred_target_block = page
+        try:
+            blocks = manager.allocate_slots(
+                request, count - self.block_size, num_new_computed_tokens=self.block_size)
+        finally:
+            pool.cdb_preferred_target_block = None
+        if blocks is None:
+            return None, 0
+        allocated, = manager.get_blocks(request.request_id).blocks
+        if not allocated or allocated[0] is not page or page.ref_cnt != 1:
+            raise RuntimeError("Reused Target prompt page lost exclusive ownership")
+        del pages[key]
+        logger.info("[CDB_TARGET_PROMPT_PAGE_REUSED] %s", json.dumps(dict(
+            id=request.request_id, page=page.block_id, skipped_inputs=self.block_size,
+            at_ns=time.monotonic_ns())))
+        return blocks, self.block_size
+
     def _released_target_prefix(self, request, held, needed):
         tickets = getattr(self, "_released_verify_prefixes", None)
         rid = request.request_id
@@ -2818,6 +2908,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self.exclusive_target_prompt_pages = is_enabled("CDB_AV_EXCLUSIVE_TARGET_PROMPT_PAGES")
+        if self.exclusive_target_prompt_pages:
+            if not self.progress_kv_enabled or not self.online_phase_enabled:
+                raise ValueError("Exclusive Target prompt pages require online two-pool progress")
+            self._exclusive_target_prompt_pages = {}
+            self._prompt_page_serial = 0
         self.target_owned_ready_late_fill = is_enabled("CDB_AV_OWNED_READY_LATE_FILL")
         if self.target_owned_ready_late_fill and (
                 not self._coordinate_verify_recovery or not self._exact_reclaim_deficit
