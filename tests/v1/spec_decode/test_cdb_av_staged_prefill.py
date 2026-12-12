@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 import json
 
+import pytest
+
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_staged_prefill import (
@@ -186,7 +188,10 @@ def test_exact_draft_deficit_uses_alternative_when_donor_verify_cannot_fit():
         target_growth=1, budget=40, capacity=4) == (("alternate", 1),)
 
 
-def test_one_real_page_can_widen_a_backed_decode_with_separate_target_verifies():
+@pytest.mark.parametrize("packed_forward", ["packed_decode", "packed_prefill"])
+def test_one_real_page_can_widen_a_backed_draft_forward_with_separate_target_verifies(
+    packed_forward,
+):
     from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
 
     claims = [KVClaim("pin", 1, 1, 1, 1), KVClaim("next", 1, 1, 2, 2),
@@ -194,15 +199,17 @@ def test_one_real_page_can_widen_a_backed_decode_with_separate_target_verifies()
     offers = [(ReadySuffix("donor", 3, 1, 33), 1, 35)]
     args = dict(block=16, progress="pin", target_growth=1, budget=40, capacity=4)
     assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers, **args)
+    active = {packed_forward: True}
     assert exact_draft_funding_plan((1, 0), claims, "next", 1, offers, **args,
-                                    packed_decode=True) == (("donor", 2),)
+                                    **active) == (("donor", 2),)
     assert not exact_draft_funding_plan((0, 0), claims, "next", 1, offers, **args,
-                                        packed_decode=True)
+                                        **active)
     blocked = [KVClaim("pin", 1, 1, 1, 2), *claims[1:]]
-    assert not exact_draft_funding_plan((1, 0), blocked, "next", 1, offers, **args,
-                                        packed_decode=True)
+    assert not exact_draft_funding_plan((1, 0), blocked, "next", 1, offers, **args, **active)
+    target_reserved = [KVClaim("pin", 1, 1, 2, 1), *claims[1:]]
+    assert not exact_draft_funding_plan((1, 0), target_reserved, "next", 1, offers, **args, **active)
     assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers,
-                                        **(args | {"budget": 5}), packed_decode=True)
+                                        **(args | {"budget": 5}), **active)
 
 
 def test_exact_target_claim_does_not_add_prefill_lookahead_to_verify_suffix():

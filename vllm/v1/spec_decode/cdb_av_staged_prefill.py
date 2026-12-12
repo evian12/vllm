@@ -69,8 +69,8 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
 
 def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
                              block, progress, target_growth, budget, capacity,
-                             packed_decode=False):
-    """Pay only the actual shortfall and keep donor restoration in an ordinary batch."""
+                             packed_decode=False, packed_prefill=False):
+    """Pay the actual shortfall while retaining each row's next Verify path."""
     from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
     deficit = draft_growth - free[1]
@@ -121,7 +121,9 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
 
     suffixes = [offer for offer, _, _ in by_id.values()]
     taken = choose_ready_suffixes(suffixes, deficit, block, usable)
-    if not taken and packed_decode and deficit == 1:
+    if not taken and deficit == 1 and (packed_decode or packed_prefill):
+        # The recipient joins a Draft forward already backed by another row.
+        # Verify does not have to put the donor and recipient in the same batch.
         taken = choose_ready_suffixes(suffixes, deficit, block,
                                      lambda plan: usable(plan, separate_verify=True))
     return tuple((rid, by_id[rid][0].held - count) for rid, count in taken.items())
