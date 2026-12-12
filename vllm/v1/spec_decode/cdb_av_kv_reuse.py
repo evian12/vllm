@@ -1044,7 +1044,31 @@ class ReuseDraftQueue(PersistentDraftQueue):
             spare = min(spare, capacity - 1)
         if len(self.s.running) < capacity + spare:
             return False
-        return self._complete_domain_reservations_fit() if fully_reserved is None else fully_reserved
+        if fully_reserved is None:
+            fully_reserved = self._complete_domain_reservations_fit()
+        if fully_reserved or not getattr(self, "_cap_pressured_delivery_prefill", False):
+            return fully_reserved
+
+        # Keep one staged successor when the four physical lanes are busy.
+        spare = max(1, spare)
+        if len(self.s.running) < capacity + spare:
+            return False
+
+        # A live completion witness can replenish the buffer after its actual
+        # Target commit. An unfunded or not-yet-streaming witness cannot.
+        pin = getattr(self, "_kv_progress_request_id", None)
+        if not any(request.request_id == pin and request.num_output_tokens
+                   and not request.is_finished() for request in self.s.running):
+            return False
+        if self.s.waiting:
+            head = self.s.waiting.peek_request().request_id
+            if head != self._last_pressure_cap_head:
+                self._last_pressure_cap_head = head
+                logger.info("[CDB_DELIVERY_PRESSURE_CAP] %s", json.dumps(dict(
+                    head=head, witness=pin, residents=len(self.s.running),
+                    capacity=capacity, spare=spare, draft_width=width,
+                    at_ns=time.monotonic_ns())))
+        return True
 
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
@@ -2828,6 +2852,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._adapt_delivery_prefill_rows and self._delivery_prefill_spare_rows is None:
             raise ValueError('Adaptive Prefill buffer requires a base spare row count')
         self._delivery_draft_width = None
+        self._cap_pressured_delivery_prefill = is_enabled("CDB_AV_CAP_PRESSURED_DELIVERY_PREFILL")
+        if self._cap_pressured_delivery_prefill and not self._adapt_delivery_prefill_rows:
+            raise ValueError("Pressure delivery cap requires actual Draft width feedback")
+        self._last_pressure_cap_head = None
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")

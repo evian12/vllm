@@ -590,3 +590,33 @@ def test_adaptive_prefill_buffer_uses_acknowledged_draft_width(width, blocked_at
     q.s.running.append(object())
     assert q._delivery_prefill_buffer_full(True)
     assert not q._delivery_prefill_buffer_full(False)
+
+
+@pytest.mark.parametrize("width, members, witness, output, finished, blocked", [
+    (3.6, 4, True, 8, False, False),
+    (3.6, 5, True, 8, False, True),
+    (3.1, 5, True, 8, False, True),
+    (2.9, 5, True, 8, False, False),
+    (3.6, 5, False, 8, False, False),
+    (3.6, 5, True, 0, False, False),
+    (3.6, 5, True, 8, True, False),
+])
+def test_under_pressure_cap_only_with_live_streaming_finisher(
+    width, members, witness, output, finished, blocked,
+):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._delivery_prefill_spare_rows = 0
+    queue._delivery_draft_width = width
+    queue._cap_pressured_delivery_prefill = True
+    queue._last_pressure_cap_head = None
+    queue._kv_progress_request_id = "0" if witness else "missing"
+    head = NS(request_id="waiting")
+    running = [
+        NS(request_id=str(index), num_output_tokens=output,
+           is_finished=lambda: finished)
+        for index in range(members)
+    ]
+    queue.s = NS(max_num_running_reqs=4, running=running, waiting=Mock())
+    queue.s.waiting.peek_request.return_value = head
+    assert queue._delivery_prefill_buffer_full(False) is blocked
+    assert queue._last_pressure_cap_head == (head.request_id if blocked else None)
