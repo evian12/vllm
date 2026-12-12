@@ -2155,6 +2155,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns
+        prefill = self.__dict__.pop("_paced_light_prefill_sample", None)
+        if prefill is not None:
+            prompt, started = prefill
+            self._paced_light_prefill_cost.observe(
+                1, 0, prompt, self._target_forward_settled_ns/1e9-started)
         sample = self.__dict__.pop("_target_batch_observation", None)
         if sample is not None:
             settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
@@ -2678,6 +2683,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._light_prefill_wait = online_wait_seconds('CDB_AV_LIGHT_PREFILL_WAIT_MS', 8)
             if not self.progress_kv_enabled or not self.online_phase_enabled:
                 raise ValueError('Light Prefill requires online split KV progress')
+        self._paced_light_prefill_ttft = None
+        if os.getenv("CDB_AV_PACED_LIGHT_PREFILL_STRICT_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchCost
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if self._light_prefill_wait is None or self._draft_deadline is None:
+                raise ValueError("Paced Light Prefill requires actual Draft and Target cost observations")
+            self._paced_light_prefill_ttft = online_wait_seconds(
+                "CDB_AV_PACED_LIGHT_PREFILL_STRICT_MS", 0)
+            self._paced_light_prefill_cost = TargetBatchCost()
         self._post_target_prefill_age_s = None
         if os.getenv('CDB_AV_POST_TARGET_PREFILL_AGE_MS') is not None:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
@@ -3133,6 +3148,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        if (getattr(self, "_paced_light_prefill_ttft", None) is not None
+                and len(output.num_scheduled_tokens) == len(output.scheduled_new_reqs) == 1):
+            rid, count = next(iter(output.num_scheduled_tokens.items()))
+            if count == self.s.requests[rid].num_prompt_tokens:
+                self._paced_light_prefill_sample = count, time.monotonic()
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:
@@ -3713,6 +3733,28 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._post_target_prefill_candidate = rid, age
         return True
 
+    def _wait_one_draft_before_light_prefill(self, head, age, status):
+        limit = getattr(self, "_paced_light_prefill_ttft", None)
+        if (limit is None or self.ready or status["ready_req_ids"]
+                or getattr(self, "_paced_prefill_already_waited", None) == head.request_id):
+            return False
+        step = self._draft_deadline.draft_step_s
+        prefill = self._paced_light_prefill_cost.estimate(1, 0, head.num_prompt_tokens)
+        if step is None or prefill is None or age + step + prefill > limit:
+            return False
+        if not any(
+            rid in self.leases and status["progress"][rid] > 0
+            and self.s.requests[rid].num_tokens - 1 + status["progress"][rid]
+                < len(self.leases[rid])*self.block_size
+            for rid in status["active_req_ids"]
+        ):
+            return False
+        self._paced_prefill_already_waited = head.request_id
+        logger.info("[CDB_LIGHT_PREFILL_WAIT_ONE] %s", json.dumps(dict(
+            id=head.request_id, age_s=age, draft_step_s=step,
+            estimated_target_s=prefill, at_ns=time.monotonic_ns())))
+        return True
+
     def _light_prefill_can_run(self, status):
         """Resume Target early for a fresh arrival while forward rows are spare."""
         s = self.s
@@ -3746,6 +3788,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not verify or (burst and (
                     len(verify) != len(ready) or not self.target_refill_demand_allows())):
                 return False
+        if self._wait_one_draft_before_light_prefill(head, age, status):
+            return False
         self._light_prefill_candidate = head.request_id, age, running
         return True
 

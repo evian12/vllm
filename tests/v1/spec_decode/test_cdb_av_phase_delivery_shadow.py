@@ -624,3 +624,24 @@ def test_post_target_prefill_needs_the_arriving_head_and_actual_kv(
         assert q._post_target_prefill_candidate[0] == 'head'
         q.target_allocation_fits_kv.assert_called_once_with(
             head, 26, computed=0, lookahead=0, require_complete_reservation=True)
+
+
+@pytest.mark.parametrize('age, materialized, available_cost, existing_ready, deferred', [
+    (.018, True, True, False, True), (.051, True, True, False, False),
+    (.018, False, True, False, False), (.018, True, False, False, False),
+    (.018, True, True, True, False),
+])
+def test_light_prefill_spends_at_most_one_existing_draft_step_inside_ttft(
+    age, materialized, available_cost, existing_ready, deferred,
+):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._paced_light_prefill_ttft = .061
+    q._draft_deadline = NS(draft_step_s=.006)
+    q._paced_light_prefill_cost = NS(estimate=Mock(return_value=.024 if available_cost else None))
+    q.block_size = 16
+    q.leases, q.ready = {'continuing': [object()]}, {'candidate': {}} if existing_ready else {}
+    q.s = NS(requests={'continuing': NS(num_tokens=14 if materialized else 16)})
+    status = dict(active_req_ids=['continuing'], ready_req_ids=[], progress={'continuing': 2})
+    head = NS(request_id='head', num_prompt_tokens=64)
+    assert q._wait_one_draft_before_light_prefill(head, age, status) is deferred
+    assert not q._wait_one_draft_before_light_prefill(head, age, status)
