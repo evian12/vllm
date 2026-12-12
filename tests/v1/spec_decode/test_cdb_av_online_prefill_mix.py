@@ -125,3 +125,45 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("two_overdue_owned", True), ("missing_second_owned_page", False),
+    ("resolved_witness", False), ("witness_was_not_verified", False),
+    ("already_borrowed_phase", False), ("second_peer_within_delivery_budget", False),
+    ("rebuild_needed", False), ("short_token_budget", False),
+])
+def test_owned_ready_phase_retains_witness_and_uses_only_real_pages(monkeypatch, case, expected):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 2.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window = 8
+    q.block_size = 16
+    q._kv_reservation_policy = "domain_refill"
+    q._urgent_owned_verify_tpot = .020
+    q._kv_progress_request_id = "pin"
+    q._urgent_owned_last_verified = () if case == "witness_was_not_verified" else ("pin",)
+    q._urgent_owned_last_window = 8 if case == "already_borrowed_phase" else 7
+    q._urgent_owned_verify_outputs = {"a": 2, "b": 3}
+    starts = {"a": (1.90, 4), "b": (1.98 if case == "second_peer_within_delivery_budget" else 1.91, 4)}
+    q._draft_deadline = NS(last_commit=starts)
+    q._verify_cache_debt = {"b": 1} if case == "rebuild_needed" else {}
+    q.ready = {"a": {"tokens": [3, 4]}, "b": {"tokens": [7, 8]}}
+    if case == "resolved_witness":
+        q.ready["pin"] = {"tokens": [1]}
+    request_ids = ("pin", "b", "a")
+    requests = {rid: NS(request_id=rid, num_output_placeholders=0,
+                        num_computed_tokens=14 if rid == "b" and case == "missing_second_owned_page" else 13,
+                        is_finished=lambda: False)
+                for rid in request_ids}
+    q.s = NS(requests=requests, running=list(requests.values()), max_model_len=128,
+             max_num_scheduled_tokens=5 if case == "short_token_budget" else 64,
+             max_num_running_reqs=4, kv_cache_manager=NS(get_block_ids=lambda _: ([1],)))
+    assert q._offer_urgent_owned_verify() is expected
+    assert q._kv_progress_request_id == "pin"
+    if expected:
+        assert q.select_target_ready(request_ids, ("a", "b"), {"pin"}, 64) == ("a", "b")
+        assert [request.request_id for request in q.s.running] == ["a", "b", "pin"]
+        assert q._urgent_owned_verify_dispatch == ("pin", ("a", "b"))
+        assert q._kv_progress_request_id == "pin"

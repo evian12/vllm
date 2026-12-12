@@ -1042,6 +1042,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
+        urgent = self.__dict__.pop("_urgent_owned_verify_offer", None)
+        if handoff is None and urgent is not None:
+            witness, offered = urgent
+            if (progress == witness and witness not in ready_ids
+                    and set(offered) <= set(ready_ids) & set(running_ids)):
+                rank = {rid: index for index, rid in enumerate(offered)}
+                self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
+                self._urgent_owned_verify_dispatch = urgent
+                return offered
         if handoff is not None:
             offered, priority, released_at = handoff
             if offered and set(offered) <= set(ready_ids) & set(running_ids):
@@ -2697,6 +2706,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._urgent_owned_verify_tpot = None
+        if os.getenv("CDB_AV_URGENT_OWNED_VERIFY_TPOT_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            self._urgent_owned_verify_tpot = online_wait_seconds("CDB_AV_URGENT_OWNED_VERIFY_TPOT_MS", 0)
+            if (not self._urgent_owned_verify_tpot or not self._coordinate_verify_recovery
+                    or self._draft_deadline is None):
+                raise ValueError("Urgent READY Verify requires coordinated Target and an observed TPOT budget")
+        self._urgent_owned_verify_outputs = {}
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3078,6 +3096,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                    getattr(self, "_urgent_owned_verify_outputs", {}).pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3127,6 +3146,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        if getattr(self, "_urgent_owned_verify_tpot", None) is not None:
+            verify = tuple(output.scheduled_spec_decode_tokens)
+            self._urgent_owned_last_verified = verify
+            dispatch = self.__dict__.pop("_urgent_owned_verify_dispatch", None)
+            if dispatch is not None:
+                witness, offered = dispatch
+                self._urgent_owned_last_window = self.window
+                logger.info("[CDB_URGENT_OWNED_VERIFY] %s", json.dumps(dict(
+                    witness=witness, planned=offered, verify=verify,
+                    matched=set(verify) == set(offered), window=self.window,
+                    at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
@@ -3207,6 +3237,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            if getattr(self, "_urgent_owned_verify_tpot", None) is not None:
+                self._urgent_owned_verify_outputs[req.request_id] = len(generated)
             self._draft_deadline.observe_commit(
                 req.request_id, time.monotonic(), len(drafts or ()), len(generated),
             )
@@ -3781,12 +3813,57 @@ class ReuseDraftQueue(PersistentDraftQueue):
             planned.append(rid)
         return planned
 
+    def _offer_urgent_owned_verify(self):
+        """Serve overdue READY rows while the preceding witness returns to Draft."""
+        budget = getattr(self, "_urgent_owned_verify_tpot", None)
+        pin = getattr(self, "_kv_progress_request_id", None)
+        if (budget is None or len(self.ready) < 2 or pin in self.ready
+                or getattr(self, "_urgent_owned_last_window", None) == self.window
+                or pin not in getattr(self, "_urgent_owned_last_verified", ())):
+            return False
+        s = self.s
+        if pin not in s.requests or s.requests[pin].is_finished():
+            return False
+        # Need a real already committed/protected witness plus two paid
+        # queries fit without adding any new durable pages to either pool.
+        available = s.max_num_scheduled_tokens
+        now = time.monotonic()
+        offers = []
+        for rid, row in self.ready.items():
+            request = s.requests.get(rid)
+            count = self._urgent_owned_verify_outputs.get(rid, 0)
+            observed = self._draft_deadline.last_commit.get(rid)
+            if (request is None or request.is_finished() or request.num_output_placeholders
+                    or not count or observed is None or self.target_rebuild_inputs(rid, row)):
+                continue
+            age = (now - observed[0]) / count
+            if age < budget:
+                continue
+            work = len(row["tokens"]) + 1
+            end = request.num_computed_tokens + work
+            held = len(s.kv_cache_manager.get_block_ids(rid)[0])
+            if end <= held * self.block_size and end < s.max_model_len:
+                offers.append((age, rid, work))
+        selected = []
+        for _, rid, work in sorted(offers, reverse=True):
+            if work <= available:
+                selected.append(rid)
+                available -= work
+            if len(selected) == s.max_num_running_reqs:
+                break
+        if len(selected) < 2:
+            return False
+        self._urgent_owned_verify_offer = pin, tuple(selected)
+        return True
+
     def online_continue_target(self):
         joint = getattr(self, "_joint_reclaim_batch", False)
         normal = False if joint else super().online_continue_target()
         if not getattr(self, "_coordinate_verify_recovery", False):
             return normal
         released_at = getattr(self, "_target_release_at", None)
+        if not normal and not joint and released_at is None and self._offer_urgent_owned_verify():
+            return True
         wait = getattr(self, "_target_page_wait", {})
         released_ready = wait.keys() & self.ready.keys() if released_at else set()
         debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
