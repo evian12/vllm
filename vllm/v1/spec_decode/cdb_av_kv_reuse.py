@@ -1043,11 +1043,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
-            offered, priority, released_at = handoff
+            offered, priority, notification = handoff
             if offered and set(offered) <= set(ready_ids) & set(running_ids):
                 rank = {rid: index for index, rid in enumerate(offered)}
                 self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
-                self._target_release_ticket = priority, released_at
+                self._target_release_ticket = priority, notification
                 return offered
         if getattr(self, "_joint_reclaim_batch", False) and ready_ids:
             # Finalize the durable rows before evaluating a temporary loan.
@@ -2154,7 +2154,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_forward_settled_ns = time.monotonic_ns()
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
-            self._target_release_at = self._target_forward_settled_ns
+            self._target_release_at = self._target_forward_settled_ns, "physical_release"
         sample = self.__dict__.pop("_target_batch_observation", None)
         if sample is not None:
             settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
@@ -2328,6 +2328,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and self._prefer_settled_verify_finisher(request, verify_ids, free, claims, pin)):
                 keep = True
                 previous_progress = pin
+                self._target_release_at = time.monotonic_ns(), "finisher_handoff"
             if not keep:
                 if not self._release_target_suffix(rid, prior_pages, owned):
                     raise RuntimeError("Temporary Target Verify release lacked Worker ACK")
@@ -3141,12 +3142,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         allocation = self.__dict__.pop("_target_release_allocation", None)
         self.__dict__.pop("_target_release_ticket", None)
         if allocation is not None:
-            rid, released_at, reserved_at = allocation
+            rid, notification, reserved_at = allocation
             if rid not in output.scheduled_spec_decode_tokens:
                 raise RuntimeError("Target page handoff was reserved without a Verify")
-            logger.info("[CDB_TARGET_RELEASE_TO_FORWARD] %s", json.dumps(dict(
-                id=rid, released_at_ns=released_at, reserved_at_ns=reserved_at,
-                dispatch_ready_at_ns=time.monotonic_ns())))
+            ready_again_at, reason = notification
+            record = dict(id=rid, reserved_at_ns=reserved_at, dispatch_ready_at_ns=time.monotonic_ns())
+            if reason == "physical_release":
+                logger.info("[CDB_TARGET_RELEASE_TO_FORWARD] %s",
+                            json.dumps(record | {"released_at_ns": ready_again_at}))
+            else:
+                logger.info("[CDB_TARGET_PROOF_TO_FORWARD] %s",
+                            json.dumps(record | {"proof_changed_at_ns": ready_again_at}))
         for rid in output.scheduled_spec_decode_tokens:
             record = self.inflight[rid]
             rebuild = self.target_rebuild_inputs(rid, record)
@@ -3786,9 +3792,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         normal = False if joint else super().online_continue_target()
         if not getattr(self, "_coordinate_verify_recovery", False):
             return normal
-        released_at = getattr(self, "_target_release_at", None)
+        notification = getattr(self, "_target_release_at", None)
         wait = getattr(self, "_target_page_wait", {})
-        released_ready = wait.keys() & self.ready.keys() if released_at else set()
+        released_ready = (
+            {rid for rid in wait.keys() & self.ready.keys() if wait[rid] <= notification[0]}
+            if notification else set()
+        )
         debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
         if joint and not self.ready:
             return normal
@@ -3806,7 +3815,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         released = released_ready & set(planned)
         if released:
             winner = min(released, key=wait.__getitem__)
-            self._target_released_batch = tuple(planned), winner, released_at
+            self._target_released_batch = tuple(planned), winner, notification
             self._target_release_at = None
             return True
         if joint:

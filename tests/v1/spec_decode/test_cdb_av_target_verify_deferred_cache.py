@@ -152,7 +152,8 @@ def test_ready_row_commits_only_after_it_gets_all_pages():
     assert "row" not in q._target_page_wait
 
 
-def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):
+@pytest.mark.parametrize("cause", ["physical_release", "finisher_handoff"])
+def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch, cause):
     monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
     q, row, _, ending, pool = make_queue()
     q._coordinate_verify_recovery = True
@@ -165,10 +166,16 @@ def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):
     assert not q.online_continue_target()
     free = pool.get_num_free_blocks()
     pool.free_blocks(ending)
-    q.note_target_pages_available(free)
-    released = q._target_release_at
+    if cause == "physical_release":
+        q.note_target_pages_available(free)
+    else:
+        q._target_release_at = 98, "physical_release"
+        assert not q.online_continue_target()
+        q._target_release_at = 101, cause
+    notification = q._target_release_at
+    assert notification[1] == cause
     assert q.online_continue_target()
-    assert q._target_released_batch == (("row",), "row", released)
+    assert q._target_released_batch == (("row",), "row", notification)
 
 
 @pytest.mark.parametrize("draft_rows, prefill, ready_at, admit", [
@@ -397,6 +404,11 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     row.num_computed_tokens, row.num_tokens = now_valid, now_valid + 1
     q.settle_temporary_verify_page(("pin", "row"))
     assert q._kv_progress_request_id == next_finisher
+    notification = getattr(q, "_target_release_at", None)
+    if retained:
+        assert notification[1] == "finisher_handoff"
+    else:
+        assert notification is None
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
