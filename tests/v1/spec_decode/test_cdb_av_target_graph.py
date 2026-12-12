@@ -305,3 +305,23 @@ def test_replay_host_slot_guard_matches_original_for_all_layers(case, expected):
         slots[-1] = storage[:7]
     assert slot_mappings_match(slots, reference) is expected
     assert slot_mappings_match(slots, reference, fast=True) is expected
+
+
+@pytest.mark.parametrize("queries", [(1,), (2,), (4,), (9,), (1, 3), (2, 2, 3, 1)])
+def test_exact_solo_capture_preserves_non_solo_replay_domains(queries):
+    live = metadata(queries)
+    args = dict(n=live.num_actual_tokens, capacity=4, max_query=9,
+                max_model_len=1024, dynamic=True, seq_floor=256)
+    starts = live.query_start_loc.tolist()
+    selected = graph_key(live, starts, **args, exact_solo=True)
+    original = graph_key(live, starts, **args)
+    if len(queries) > 1:
+        assert selected == original
+        return
+    assert selected[:2] == original[:2]
+    assert selected[2] == queries[0]
+    assert selected[3:6] == original[3:6]
+    assert selected[-1] == "exact"
+    captured = clone_metadata(live, selected[3], query_bound=selected[2])
+    update_metadata(captured, live, mixed_bound=None)
+    assert torch.equal(captured.query_start_loc, live.query_start_loc)

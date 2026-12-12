@@ -61,7 +61,7 @@ def validate_sequence_floor(floor, max_model_len):
 
 
 def graph_key(meta, starts, *, n, capacity, max_query, max_model_len,
-              dynamic=False, seq_floor=0):
+              dynamic=False, seq_floor=0, exact_solo=False):
     """Use the already prepared CPU shadow, never a hot-path D2H reduction."""
     validate_sequence_floor(seq_floor, max_model_len)
     nr = meta.seq_lens.numel()
@@ -87,6 +87,9 @@ def graph_key(meta, starts, *, n, capacity, max_query, max_model_len,
         return None
     # Query1 stays separate for FA2 packed-GQA. Mixed bounds are explicit;
     # layouts update GPU offsets, sequence lengths and KV on every replay.
+    # A one-row graph's fixed token dimension already determines its query length.
+    if exact_solo and nr == 1:
+        dynamic = False
     query_max = max_query if dynamic and meta.max_query_len > 1 else meta.max_query_len
     return (n, nr, query_max, bucket, meta.block_table.shape[1],
             meta.max_num_splits, 'bounded' if dynamic else 'exact')
@@ -229,6 +232,7 @@ class TargetFullGraph:
                 or getattr(cfg.model_config, 'enable_sleep_mode', False)):
             raise ValueError('Unsupported Target full Graph size/training domain')
         self.dynamic = os.getenv('CDB_AV_TARGET_GRAPH_DYNAMIC', '0') == '1'
+        self.exact_solo = os.getenv('CDB_AV_TARGET_GRAPH_EXACT_SOLO', '0') == '1'
         self.seq_floor = int(os.getenv('CDB_AV_TARGET_GRAPH_SEQ_FLOOR', '0'))
         validate_sequence_floor(self.seq_floor, self.max_model_len)
         self.limit = int(os.getenv('CDB_AV_TARGET_GRAPH_MAX_KEYS', '16'))
@@ -326,10 +330,11 @@ class TargetFullGraph:
         starts = r.query_start_loc.cpu[:nr + 1].tolist()
         key = graph_key(live, starts, n=n, capacity=self.capacity,
                         max_query=self.max_query, max_model_len=self.max_model_len,
-                        dynamic=self.dynamic, seq_floor=self.seq_floor)
+                        dynamic=self.dynamic, seq_floor=self.seq_floor, exact_solo=self.exact_solo)
         if key is None:
             self._record('fallback_layout')
             return None
+        mixed_bound = self.max_query if key[-1] == 'bounded' else None
         entry = self.cache.get(key)
         requested_key = key
         if entry is None and self.reuse_bounds:
@@ -351,7 +356,7 @@ class TargetFullGraph:
             entry = dict(meta=static, ids=input_ids.clone(), positions=positions.clone())
         else:
             static = entry['meta']
-            update_metadata(static, live, mixed_bound=self.max_query if self.dynamic else None)
+            update_metadata(static, live, mixed_bound=mixed_bound)
             entry['ids'].copy_(input_ids)
             entry['positions'].copy_(positions)
         capturing = key not in self.cache
@@ -389,7 +394,7 @@ class TargetFullGraph:
             if self.timing_enabled:
                 # In timing mode, sample only warmed Graph replays. Capture calls
                 # are not representative of steady-state replay cost.
-                should_validate = (action == 'replay'
+                should_validate = (action == 'replay' and (not self.exact_solo or nr == 1)
                                    and self.timing_samples < self.timing_max_samples)
                 if not should_validate and self.timing_samples >= self.timing_max_samples:
                     if not self.timing_limit_logged:
