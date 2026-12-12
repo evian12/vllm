@@ -205,9 +205,16 @@ def test_one_real_page_can_widen_a_backed_draft_forward_with_separate_target_ver
     assert not exact_draft_funding_plan((0, 0), claims, "next", 1, offers, **args,
                                         **active)
     blocked = [KVClaim("pin", 1, 1, 1, 2), *claims[1:]]
-    assert not exact_draft_funding_plan((1, 0), blocked, "next", 1, offers, **args, **active)
+    failures = set()
+    assert not exact_draft_funding_plan((1, 0), blocked, "next", 1, offers, **args,
+                                        **active, failures=failures)
+    assert failures == {("joint_verify", "next", "physical_target_pages"),
+                        ("separate_verify", "next", "pinned_draft_completion")}
     target_reserved = [KVClaim("pin", 1, 1, 2, 1), *claims[1:]]
-    assert not exact_draft_funding_plan((1, 0), target_reserved, "next", 1, offers, **args, **active)
+    failures.clear()
+    assert not exact_draft_funding_plan((1, 0), target_reserved, "next", 1, offers, **args,
+                                        **active, failures=failures)
+    assert ("separate_verify", "next", "pinned_target_completion") in failures
     assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers,
                                         **(args | {"budget": 5}), **active)
 

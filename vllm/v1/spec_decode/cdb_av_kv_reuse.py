@@ -2916,15 +2916,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     exact_offers.append((offer, growth, 0 if terminal else valid + 2))
         if exact:
             receiver_growth = verify_growth(request, 1 if first_draft else cap)
+            proof_failures = set() if exact_offers and (packed_decode or packed_prefill) else None
             plan = exact_draft_funding_plan(
                 free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
                 target_growth=receiver_growth, budget=self.s.max_num_scheduled_tokens,
                 capacity=self.s.max_num_running_reqs, packed_decode=packed_decode,
-                packed_prefill=packed_prefill)
+                packed_prefill=packed_prefill, failures=proof_failures)
         else:
             plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                       progress=pin, target_growth=verify_growth(request,cap))
-        marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan))
+        marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan),
+                  bool(window_ready), packed_decode, packed_prefill)
         if same_window:
             logger.info('[CDB_WINDOW_READY_FUNDING] %s', json.dumps(dict(
                 receiver=rid, position=request.num_tokens, window=self.window,
@@ -2934,6 +2936,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request._cdb_ready_funding_offer = marker
             exact_quote = (dict(target_growth=receiver_growth, packed_decode=packed_decode,
                                 packed_prefill=packed_prefill) if exact else {})
+            if exact and proof_failures and not plan:
+                exact_quote['proof_failures'] = sorted(proof_failures)
             logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
                 id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
                 offers=offers, plan=plan, pin=pin, physical=extra>free[1], **exact_quote)))
@@ -3452,10 +3456,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                 for _, _, position, blocks in self._draft_decode_page_positions()
                             ))
                         )
+                        same_window = (packed_prefill
+                                       and getattr(self, '_same_window_ready_funding', False)
+                                       and bool(self._window_ready_offers()))
                         funded = self._fund_blocked_resident_draft(
                             req, extra, cap,
                             first_draft=commit is None and req.num_output_tokens == 1,
-                            packed_prefill=packed_prefill)
+                            packed_prefill=packed_prefill, same_window=same_window)
                     else:
                         funded = self._fund_blocked_resident_draft(req, extra, cap)
                 if not funded:

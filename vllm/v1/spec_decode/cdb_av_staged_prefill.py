@@ -69,24 +69,35 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
 
 def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
                              block, progress, target_growth, budget, capacity,
-                             packed_decode=False, packed_prefill=False):
+                             packed_decode=False, packed_prefill=False, failures=None):
     """Pay the actual shortfall while retaining each row's next Verify path."""
     from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
     deficit = draft_growth - free[1]
     owners = {claim.request_id: claim for claim in claims}
+
+    def reject(stage, rid, reason):
+        if failures is not None:
+            failures.add((stage, rid, reason))
+        return False
+
     if deficit <= 0 or progress not in owners or receiver not in owners:
+        reject('transfer', receiver, 'no_physical_deficit_or_live_completion_claim')
         return ()
     rec = owners[receiver]
-    if (rec.draft + draft_growth > rec.max_draft
-            or rec.target + target_growth > rec.max_target):
+    if rec.draft + draft_growth > rec.max_draft:
+        reject('transfer', receiver, 'receiver_draft_claim')
+        return ()
+    if rec.target + target_growth > rec.max_target:
+        reject('verify', receiver, 'receiver_target_claim')
         return ()
     by_id = {offer.request_id: (offer, growth, restore)
              for offer, growth, restore in offers if offer.request_id not in (progress, receiver)}
 
     def usable(taken, *, separate_verify=False):
+        stage = 'separate_verify' if separate_verify else 'joint_verify'
         if len(taken) > capacity:
-            return False
+            return reject(stage, receiver, 'donor_row_budget')
         revised = dict(owners)
         revised[receiver] = replace(rec, draft=rec.draft + draft_growth)
         growths = {receiver: target_growth}
@@ -95,29 +106,38 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
             offer, growth, restore = by_id[rid]
             claim = owners[rid]
             if claim.target + growth > claim.max_target:
-                return False
+                return reject(stage, rid, 'donor_target_claim')
             keep = offer.held - count
             if restore:
                 inputs += max(0, restore - keep * block) - 1
             growths[rid] = growth
             revised[rid] = replace(claim, draft=keep)
         if inputs > budget:
+            return reject(stage, receiver, 'rebuild_token_budget')
+
+        def prove(target_growths, rid):
+            remaining_target = free[0] - sum(target_growths.values())
+            if remaining_target < 0:
+                return reject(stage, rid, 'physical_target_pages')
+            projected = (replace(claim, target=claim.target + target_growths.get(cid, 0))
+                         for cid, claim in revised.items())
+            if progress_sequence(remaining_target, 0, projected, margin=0, progress=progress) is not None:
+                return True
+            if failures is not None:
+                witness = revised[progress]
+                witness_target = witness.max_target - witness.target - target_growths.get(progress, 0)
+                if witness_target > remaining_target:
+                    reject(stage, rid, 'pinned_target_completion')
+                if witness.max_draft > witness.draft:
+                    reject(stage, rid, 'pinned_draft_completion')
+                if witness_target <= remaining_target and witness.max_draft == witness.draft:
+                    reject(stage, rid, 'remaining_completion_order')
             return False
+
         if separate_verify:
-            # The ACK-backed Draft transfer must preserve the original finisher.
-            # Check donors and receiver separately with today's exact Target
-            # pages. Neither verification needs the other one's pages to be
-            # held simultaneously, or speculative credit for a pending release.
-            return all(progress_after_growth(
-                free[0], 0, revised.values(), rid, target=growth, margin=0, progress=progress,
-            ) is not None for rid, growth in growths.items())
-        target = sum(growths.values())
-        return target <= free[0] and progress_sequence(
-            free[0] - target, 0,
-            (replace(claim, target=claim.target + growths.get(rid, 0))
-             for rid, claim in revised.items()),
-            margin=0, progress=progress,
-        ) is not None
+            # Check the ACK-backed transfer plus each Verify independently.
+            return all(prove({rid: growth}, rid) for rid, growth in growths.items())
+        return prove(growths, receiver)
 
     suffixes = [offer for offer, _, _ in by_id.values()]
     taken = choose_ready_suffixes(suffixes, deficit, block, usable)
