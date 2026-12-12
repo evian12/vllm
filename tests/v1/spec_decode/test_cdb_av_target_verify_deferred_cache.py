@@ -368,3 +368,32 @@ def test_first_prefill_can_wait_once_and_add_funded_draft_in_same_cohort():
     assert not q._can_supply_another_first_draft(request, 3)
     q._first_target_commit.clear()
     assert q._can_supply_another_first_draft(request, 0)
+
+
+@pytest.mark.parametrize("age, scheduled, query, admit", [
+    (0.049, True, 9, False),
+    (0.050, False, 9, False),
+    (0.051, True, 17, False),
+    (0.051, True, 9, True),
+])
+def test_overdue_ready_with_debt_can_use_one_temporary_page_in_existing_verify(
+    monkeypatch, age, scheduled, query, admit,
+):
+    monkeypatch.setattr("time.monotonic", lambda: age)
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = True
+    q._online_ready_wait = 0.05
+    q.ready["row"]["ready_at"] = 0.0
+    q._verify_cache_debt["row"] = 1
+    row.num_computed_tokens, row.num_tokens = 48, 50
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    others = {"pin": [1, 2]} if scheduled else {}
+    assert q.admit_temporary_verify_page(row, query, others) is admit
+    if admit:
+        owned.extend(pool.get_new_blocks(1))
+        # Target has committed the old debt and one new verified suffix.
+        row.num_computed_tokens, row.num_tokens = 51, 52
+        q._verify_cache_debt.pop("row")
+        q.settle_temporary_verify_page({"pin": [1, 2], "row": list(range(7))})
+        assert len(owned) == 3 and q._verify_cache_debt["row"] == 3
+        assert q.rpc.call_count == 1 and pool.get_num_free_blocks() == 1
