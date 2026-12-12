@@ -83,6 +83,7 @@ class ReuseDraftSession(PersistentDraftSession):
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
         self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._report_delivery_draft_width = os.getenv("CDB_AV_ADAPT_DELIVERY_PREFILL_ROWS") == "1"
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
@@ -794,6 +795,8 @@ class ReuseDraftSession(PersistentDraftSession):
 
         # Parent executes one packed forward and updates token/progress state.
         status = super().step()
+        if getattr(self, '_report_delivery_draft_width', False) and (decode_inputs or pending):
+            status['delivery_draft_width'] = len(decode_inputs) + len(pending)
         for _, start, end, _, rid, _ in pending:
             finishing_peer = self.members[rid].pop('ready_pin_slot', None)
             if finishing_peer is not None:
@@ -1031,7 +1034,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _delivery_prefill_buffer_full(self, fully_reserved=None):
         """Spend a Target row on Prefill only while the service buffer needs it."""
         spare = getattr(self, '_delivery_prefill_spare_rows', None)
-        if spare is None or len(self.s.running) < self.s.max_num_running_reqs + spare:
+        if spare is None:
+            return False
+        capacity = self.s.max_num_running_reqs
+        width = getattr(self, '_delivery_draft_width', None)
+        if width is not None:
+            # The observed Forward width can fund up to two more staged requests.
+            spare += int(width < capacity - .5) + int(width < capacity - 1)
+            spare = min(spare, capacity - 1)
+        if len(self.s.running) < capacity + spare:
             return False
         return self._complete_domain_reservations_fit() if fully_reserved is None else fully_reserved
 
@@ -2813,6 +2824,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 not self._exact_reclaim_deficit or not self.online_phase_enabled
                 or not 0 <= self._delivery_prefill_spare_rows < self.s.max_num_running_reqs):
             raise ValueError('Delivery Prefill buffer requires online exact reclaim and a spare row count below capacity')
+        self._adapt_delivery_prefill_rows = is_enabled('CDB_AV_ADAPT_DELIVERY_PREFILL_ROWS')
+        if self._adapt_delivery_prefill_rows and self._delivery_prefill_spare_rows is None:
+            raise ValueError('Adaptive Prefill buffer requires a base spare row count')
+        self._delivery_draft_width = None
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -4293,6 +4308,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         priced = getattr(self, "_priced_prefill_draft", False)
         started = time.monotonic() if measure_step or (priced and operation == "prepare") else 0
         result=super().rpc(operation,payload)
+        if operation == 'step' and getattr(self, '_adapt_delivery_prefill_rows', False):
+            width = result.get('delivery_draft_width')
+            if width is not None:
+                if type(width) is not int or not 1 <= width <= self.s.max_num_running_reqs:
+                    raise RuntimeError('Invalid acknowledged Draft Forward width')
+                previous = self._delivery_draft_width
+                self._delivery_draft_width = width if previous is None else previous + (width-previous)/16
         if operation == "step" and priced:
             self._priced_step += 1
         if (operation == "step" and getattr(self, "_prefill_draft_handoff", False)

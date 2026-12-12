@@ -578,3 +578,15 @@ def test_delivery_prefill_buffer_uses_residents_only_when_kv_is_independently_re
     assert q.target_refill_demand_allows() is admits
     assert q.fund_target_prefill(request, 12, {}) is admits
     assert q._fund_prefill_after_target_commit.called is admits
+
+
+@pytest.mark.parametrize('width, blocked_at', [(None, 5), (3.75, 5), (3.25, 6), (2.75, 7)])
+def test_adaptive_prefill_buffer_uses_acknowledged_draft_width(width, blocked_at):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._delivery_prefill_spare_rows = 1
+    q._delivery_draft_width = width
+    q.s = NS(max_num_running_reqs=4, running=[object()] * (blocked_at - 1))
+    assert not q._delivery_prefill_buffer_full(True)
+    q.s.running.append(object())
+    assert q._delivery_prefill_buffer_full(True)
+    assert not q._delivery_prefill_buffer_full(False)
