@@ -959,6 +959,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def progress_kv_enabled(self):
         return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
 
+    def _kv_progress_margin(self):
+        if getattr(self, "_settled_verify_admission", False):
+            return 0
+        return 2 * self.s.max_num_running_reqs
+
     @property
     def preempt_protected(self):
         protected = super().preempt_protected
@@ -1015,7 +1020,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return complete_reservations_fit(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
-            margin=2*self.s.max_num_running_reqs)
+            margin=self._kv_progress_margin())
 
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
@@ -1129,7 +1134,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.draft_pool.get_num_free_blocks())
         pinned = running[progress]
         handoff = blocked_ready_progress_handoff(
-            free, claims, offers, margin=2 * scheduler.max_num_running_reqs, progress=progress,
+            free, claims, offers, margin=self._kv_progress_margin(), progress=progress,
             remaining_output_tokens=pinned.max_tokens - pinned.num_output_tokens,
             token_budget=token_budget)
         if not handoff:
@@ -1238,14 +1243,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pin_might_consume_slot = (pin is not None and pin != rid and pin not in contenders
                                   and len(contenders)+1 >= capacity)
         if ((prioritize or pin_might_consume_slot)
-                and not complete_reservations_fit(*free, claims, margin=2*capacity)):
+                and not complete_reservations_fit(*free, claims, margin=self._kv_progress_margin())):
             if prioritize:
                 if not can_refill_with_progress(capacity, active, (), rid, progress=pin):
                     return False
             else:
                 return False
         return progress_after_growth(*free, claims, rid, target=target, draft=draft,
-                                     margin=2*capacity, progress=pin) is not None
+                                     margin=self._kv_progress_margin(), progress=pin) is not None
 
     def _handoff_first_draft(self):
         """Choose a funded first Draft only after Target and Worker have settled."""
@@ -1607,7 +1612,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             claims = self._safe_kv_claims()
             free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                     self.draft_pool.get_num_free_blocks())
-            margin = 2 * self.s.max_num_running_reqs
+            margin = self._kv_progress_margin()
             progress = self._live_progress_id(claims)
             order = progress_sequence(*free, claims, margin=margin, progress=progress)
             if (order and progress is None
@@ -1620,10 +1625,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             order = domain_safe_sequence(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self._kv_progress_margin())
         else:
             order = safe_sequence(self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
-                                  self._safe_kv_claims(), margin=2*self.s.max_num_running_reqs)
+                                  self._safe_kv_claims(), margin=self._kv_progress_margin())
         if order is None:
             raise RuntimeError('Safe KV sequence invariant lost')
         return {rid: i for i, rid in enumerate(order)}
@@ -1637,7 +1642,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
 
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
             return True
 
@@ -1673,7 +1678,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return
         block = self.block_size
         context = self.s.max_model_len
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         members = (*self.s.running, request)
         room, horizon = cohort_room(
             free, claims, members, block=block, context=context, k=self.max_k,
@@ -1792,7 +1797,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             after[rid] = replace(vc, target=restore)
             available = post_target_free - (restore - keep), post_draft_free - first_draft
             if min(available) < 0 or progress_sequence(
-                    *available, after.values(), margin=2 * s.max_num_running_reqs,
+                    *available, after.values(), margin=self._kv_progress_margin(),
                     progress=pin if pin not in terminal else None) is None:
                 continue
             contenders.append((rebuild, rid, keep, computed, owned))
@@ -1871,7 +1876,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 revised[donor_id] = replace(claim, target=claim.target - take)
                 return progress_sequence(
                     target_free + take - first_pages, available_draft,
-                    revised.values(), margin=2 * s.max_num_running_reqs,
+                    revised.values(), margin=self._kv_progress_margin(),
                     progress=pin) is not None
 
             if not fits(upper):
@@ -1911,7 +1916,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         block = self.block_size
         short = first_pages - target_free
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         holding = {rid: (computed, owned, limit) for rid, computed, owned, limit in offers}
         taken = {}
         heap = []
@@ -1998,7 +2003,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         growth = max(0, needed - claims[rid].target)
         if not growth:
             return False
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         missing = max(1, growth + margin - free[0])
         pin = self._live_progress_id(claims.values())
         committed = getattr(self, "_target_committed_slots", {})
@@ -2036,8 +2041,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager = self.s.kv_cache_manager
         held = len(manager.get_block_ids(rid)[0])
         needed = (request.num_computed_tokens + count + self.block_size - 1) // self.block_size
+        settle = getattr(self, "_settled_verify_admission", False)
+        temporary = settle and needed > held and self._verify_growth_can_settle(
+            request, count, held, manager.block_pool.get_num_free_blocks())
         if not (
-            needed <= held
+            temporary
+            or needed <= held
             or self.target_allocation_fits_kv(request, count, lookahead=0)
             or self.reclaim_unwritten_after_verify(request, count, scheduled)
             or self.admit_temporary_verify_page(request, count, scheduled_verify)
@@ -2051,11 +2060,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
         blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
         if blocks is None:
             raise RuntimeError("Target READY promise lost before a completed reservation")
+        if temporary:
+            self._verify_temporary[rid] = held
         self._target_page_wait.pop(rid, None)
         ticket = getattr(self, "_target_release_ticket", None)
         if ticket is not None and rid == ticket[0]:
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
+
+    def _verify_growth_can_settle(self, request, count, held, free):
+        """Preview exact writes and the largest suffix a rejection can leave to rebuild."""
+        end = request.num_computed_tokens + count
+        growth = (end + self.block_size - 1) // self.block_size - held
+        if growth > free or request.num_computed_tokens > held * self.block_size:
+            return False
+        return (
+            end - held * self.block_size + self.max_k + 1 <= self.s.max_num_scheduled_tokens
+            or self.target_allocation_fits_kv(request, count, lookahead=0)
+        )
 
     def note_target_pages_available(self, free_before):
         self._target_forward_settled_ns = time.monotonic_ns()
@@ -2129,7 +2151,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
-                             margin=2 * self.s.max_num_running_reqs, progress=pin) is None:
+                             margin=self._kv_progress_margin(), progress=pin) is None:
             return False
         self._verify_temporary[rid] = current.target
         if incumbent is not None:
@@ -2165,7 +2187,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             projected = dict(claims_by_id)
             projected[rid] = replace(claim, target=claim.target - 1)
             if progress_sequence(free[0] + 1, free[1], projected.values(),
-                                 margin=2 * s.max_num_running_reqs, progress=pin) is not None:
+                                 margin=self._kv_progress_margin(), progress=pin) is not None:
                 remaining_room = (claim.target - 1) * block - valid
                 candidates.append((-remaining_room, rid, owned))
         for _, rid, owned in sorted(candidates, key=lambda row: row[:2]):
@@ -2175,6 +2197,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def settle_temporary_verify_page(self, verify_ids=()):
         """Settle after rejection and all normal Target finish releases."""
+        if getattr(self, "_settled_verify_admission", False):
+            self._settle_verify_batch_cache(verify_ids)
+            return
         if not self._verify_temporary:
             return
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
@@ -2200,7 +2225,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
             pin = self._live_progress_id(claims)
             keep = valid > retain and progress_sequence(
-                *free, claims, margin=2 * s.max_num_running_reqs, progress=pin) is not None
+                *free, claims, margin=self._kv_progress_margin(), progress=pin) is not None
             if valid > retain and not keep and getattr(self, "_coordinate_verify_recovery", False):
                 rejected_donor = self._keep_deferred_verify_using_rejections(
                     rid, verify_ids, claims, free, pin)
@@ -2221,6 +2246,66 @@ class ReuseDraftQueue(PersistentDraftQueue):
             deferred_inputs=debt, free_after=manager.block_pool.get_num_free_blocks(),
             at_ns=time.monotonic_ns())))
 
+    def _settle_verify_batch_cache(self, verify_ids):
+        """Keep the current forward's writes whenever the settled pools can carry them."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        manager = self.s.kv_cache_manager
+        provisional = self._verify_temporary
+        live = {}
+        for rid in dict.fromkeys((*verify_ids, *provisional)):
+            request = self.s.requests.get(rid)
+            if request is None or request.is_finished():
+                continue
+            if rid not in provisional and not self._target_committed_slots.get(rid):
+                continue
+            owned, = manager.coordinator.get_blocks(rid)
+            valid = request.num_computed_tokens
+            if valid != request.num_tokens - 1:
+                raise RuntimeError("Target Verify did not settle uniquely")
+            required = (valid + self.block_size - 1) // self.block_size
+            if not 0 < required <= len(owned):
+                raise RuntimeError("Invalid Target Verify ownership at settlement")
+            released = len(owned) - required
+            if released and not self._release_target_suffix(rid, required, owned):
+                raise RuntimeError("Rejected Target tail release lacked Worker ACK")
+            if rid in provisional:
+                live[rid] = request, owned, released
+
+        def can_keep():
+            claims = self._safe_kv_claims()
+            return progress_sequence(
+                manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks(),
+                claims, margin=0, progress=self._live_progress_id(claims)) is not None
+
+        returned = {}
+        if live:
+            pin = self._live_progress_id(self._safe_kv_claims())
+            # Every candidate page here was allocated for this Verify. Return
+            # the cheapest suffix page, protecting the existing finisher first.
+            while not can_keep():
+                offers = [
+                    (rid == pin, request.num_computed_tokens - (len(owned) - 1) * self.block_size, rid)
+                    for rid, (request, owned, _) in live.items() if len(owned) > provisional[rid]
+                ]
+                if not offers:
+                    raise RuntimeError("Returning provisional Verify pages did not restore progress")
+                _, debt, rid = min(offers)
+                request, owned, _ = live[rid]
+                if not self._release_target_suffix(rid, len(owned) - 1, owned):
+                    raise RuntimeError("Provisional Target Verify release lacked Worker ACK")
+                request.num_computed_tokens -= debt
+                returned[rid] = returned.get(rid, 0) + 1
+                self._verify_cache_debt[rid] = self._verify_cache_debt.get(rid, 0) + debt
+
+        for rid, (request, _, rejected_pages) in live.items():
+            logger.info("[CDB_TARGET_VERIFY_DEFERRED_CACHE] %s", json.dumps(dict(
+                id=rid, rejected_pages=rejected_pages, returned_pages=returned.get(rid, 0),
+                deferred_inputs=self._verify_cache_debt.get(rid, 0),
+                retained_valid=request.num_computed_tokens,
+                free_after=manager.block_pool.get_num_free_blocks())))
+        provisional.clear()
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -2240,13 +2325,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             )
             target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
             draft_free = self.draft_pool.get_num_free_blocks()
-            margin = 2 * self.s.max_num_running_reqs
+            margin = self._kv_progress_margin()
             # A speculative replacement of Ready work must leave every
             # resident and the new Prefill fully reserved in both domains.
-            if require_complete_reservation:
+            if require_complete_reservation and not getattr(self, "_settled_verify_admission", False):
                 if not complete_reservations_fit(target_free, draft_free, claims, margin=margin):
                     return False
-            elif (waiting_admission and self.s.running
+            elif (not getattr(self, "_settled_verify_admission", False)
+                    and waiting_admission and self.s.running
                     and getattr(self, '_preserve_prefill_kv_headroom', False)
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
@@ -2266,12 +2352,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims, request.request_id,
                 target=max(0, pages-claim.target),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self._kv_progress_margin())
         else:
             order = sequence_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(), claims,
                 request.request_id, target=max(0, pages-claim.target),
-                margin=2*self.s.max_num_running_reqs)
+                margin=self._kv_progress_margin())
         if order is None and not self.s.running:
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
@@ -2284,7 +2370,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return progress_after_growth(
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), claims, request.request_id,
-                draft=extra, margin=2*self.s.max_num_running_reqs,
+                draft=extra, margin=self._kv_progress_margin(),
                 progress=self._live_progress_id(claims)) is not None
         if self.model_domains_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_domain_safety import domain_sequence_after_growth
@@ -2292,11 +2378,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
                 request.request_id, draft=extra,
-                margin=2*self.s.max_num_running_reqs) is not None
+                margin=self._kv_progress_margin()) is not None
         return sequence_after_growth(
             self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
             self._safe_kv_claims(), request.request_id, draft=extra,
-            margin=2*self.s.max_num_running_reqs) is not None
+            margin=self._kv_progress_margin()) is not None
 
     def begin_target_schedule(self, token_budget=None):
         if self.safe_kv_enabled:
@@ -2350,7 +2436,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return requests
         budget = self.s.max_num_scheduled_tokens
         token_limit = self._cdb_admit_token_limit
-        if (self.max_k + 1 > budget or self.draft_pool.get_num_free_blocks() < 2 * self.s.max_num_running_reqs):
+        if (self.max_k + 1 > budget or self.draft_pool.get_num_free_blocks() < self._kv_progress_margin()):
             return requests
 
         from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
@@ -2491,6 +2577,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
+        self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
+        if self._settled_verify_admission and not self._target_verify_deferred_cache:
+            raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
@@ -2651,7 +2740,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         owners = {claim.request_id: claim for claim in claims}
         free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks())
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         def verify_growth(req, candidates):
             # Joint Verify allocates the actual query and any folded cache debt.
             extra_query = (self._verify_cache_debt.get(req.request_id, 0) if same_window
@@ -2751,7 +2840,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         revised = [replace(c, draft=keep) if c.request_id == rid else c for c in claims]
         if progress_sequence(
                 target_free, draft_free + released, revised,
-                margin=2 * self.s.max_num_running_reqs, progress=pin) is None:
+                margin=self._kv_progress_margin(), progress=pin) is None:
             return None
         self.draft_pool.validate_owned(blocks)
         ids = [page.block_id for page in blocks]
@@ -3160,7 +3249,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             necessary_inputs = req.num_tokens if on_demand else req.num_tokens + cap - int(packed_recovery)
             n = (necessary_inputs + self.block_size - 1) // self.block_size
             extra = max(0, n - len(cached))
-            alloc_floor = extra + (n if audit else 0) + self.s.max_num_running_reqs * 2
+            alloc_floor = extra + (n if audit else 0) + self._kv_progress_margin()
             short = ((not packed_recovery or extra > 0)
                      and pool.get_num_free_blocks() < alloc_floor)
             denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
@@ -3490,9 +3579,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             claim = claims[rid]
             growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
-            if not growth or (growth <= claim.max_target - claim.target and progress_after_growth(
+            physical = getattr(self, "_settled_verify_admission", False) and (
+                self._verify_growth_can_settle(req, work, claim.target, free))
+            if not growth or physical or (growth <= claim.max_target - claim.target and progress_after_growth(
                     free, draft_free, claims.values(), rid, target=growth,
-                    margin=capacity * 2, progress=pin) is not None):
+                    margin=self._kv_progress_margin(), progress=pin) is not None):
                 claims[rid] = replace(claim, target=claim.target + growth)
                 free -= growth
                 budget -= work

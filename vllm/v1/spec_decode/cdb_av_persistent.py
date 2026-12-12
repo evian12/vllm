@@ -586,7 +586,9 @@ class PersistentDraftQueue:
             return 'target_verify_budget'
         if req.num_tokens + cap >= self.s.max_model_len:
             return 'model_length'
-        nblocks = (req.num_tokens + cap + self.block_size - 1) // self.block_size
+        on_demand = getattr(self, "_settled_verify_admission", False)
+        next_inputs = req.num_tokens if on_demand else req.num_tokens + cap
+        nblocks = (next_inputs + self.block_size - 1) // self.block_size
         pool = self.draft_pool
         cached = getattr(self, "cached_leases", {}).get(req.request_id, ())
         # A first mixed Draft prefill must fit its entire confirmed prefix.
@@ -602,7 +604,8 @@ class PersistentDraftQueue:
         audit = (hasattr(self, "cached_leases")
                  and os.getenv("CDB_AV_REUSE_VALIDATE", "0") == "1")
         required = extra + (nblocks if audit else 0)
-        if pool.get_num_free_blocks() < required + self.s.max_num_running_reqs * 2:
+        margin = 0 if on_demand else self.s.max_num_running_reqs * 2
+        if pool.get_num_free_blocks() < required + margin:
             return 'kv_resource'
         return None
 

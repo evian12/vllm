@@ -208,3 +208,54 @@ def test_joint_phase_can_continue_a_physically_full_batch(monkeypatch):
     assert not q.online_continue_target()
     q._durable_verify_batch.return_value = ["row", "pin"]
     assert q.online_continue_target()
+
+
+@pytest.mark.parametrize("pin_draft_growth, fits", [(0, True), (1, False)])
+def test_settled_profile_uses_one_free_draft_page_without_a_fixed_reserve(
+    pin_draft_growth, fits,
+):
+    q, row, _, _, _ = make_queue()
+    q._kv_reservation_policy = "domain_refill"
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 1)
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 1, 1, 1, 1 + pin_draft_growth),
+        KVClaim("row", 3, 1, 4, 2),
+    ]
+    assert not q.draft_allocation_fits_kv(row, 1)
+    q._settled_verify_admission = True
+    assert q.draft_allocation_fits_kv(row, 1) is fits
+
+
+@pytest.mark.parametrize("release_in_same_forward", [True, False])
+def test_verify_uses_exact_page_and_settles_it_after_other_batch_releases(
+    release_in_same_forward,
+):
+    q, row, owned, ending, pool = make_queue(other_pages=4)
+    q._settled_verify_admission = True
+    q._target_page_wait = {}
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 1, 1, 2, 1), KVClaim("row", len(owned), 1, 4, 1),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+
+    def allocate(*args, **kwargs):
+        new = pool.get_new_blocks(1)
+        owned.extend(new)
+        return new
+
+    manager.allocate_slots = allocate
+    q.target_allocation_fits_kv = Mock(return_value=False)
+    original_page, = q.reserve_target_ready(row, 8, {}, {})
+    q.target_allocation_fits_kv.assert_not_called()
+    assert len(owned) == 4 and pool.get_num_free_blocks() == 0
+    assert not q.rpc.called
+    row.num_computed_tokens, row.num_tokens = 51, 52
+    if release_in_same_forward:
+        pool.free_blocks(ending[:1])
+    q.settle_temporary_verify_page({"row": list(range(7))})
+    assert not q._verify_temporary
+    assert q.rpc.called is not release_in_same_forward
+    assert (original_page in owned) is release_in_same_forward
+    assert q._verify_cache_debt.get("row", 0) == (0 if release_in_same_forward else 3)
