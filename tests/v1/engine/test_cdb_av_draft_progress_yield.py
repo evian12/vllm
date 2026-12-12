@@ -108,3 +108,25 @@ def test_post_target_prefill_reopens_regular_target_only_for_funded_arrival(fund
     assert engine._process_engine_step() is True
     can_prefill.assert_called_once_with('new')
     assert calls == (['committed'] if funded else ['committed', 'draft'])
+
+
+@pytest.mark.parametrize('enabled, waiting, offered', [
+    (False, True, False), (True, False, False), (True, True, True),
+])
+def test_settled_target_checks_already_waiting_head_for_a_deadline(enabled, waiting, offered):
+    engine = object.__new__(core.EngineCoreProc)
+    engine._cdb_target_boundary_ingress = True
+    engine._cdb_queued_prefill_deadline = enabled
+    engine.scheduler = SimpleNamespace(waiting=[object()] if waiting else [])
+    engine.step_fn = lambda: ({}, True)
+    engine._accept_one_add_after_target = Mock(return_value=None)
+    probe = Mock(return_value=True)
+    engine._cdb_persistent = SimpleNamespace(prefill_before_next_draft=probe)
+    engine.post_step = Mock()
+    assert engine._process_engine_step()
+    if offered:
+        probe.assert_called_once_with(None)
+        engine.post_step.assert_not_called()
+    else:
+        probe.assert_not_called()
+        engine.post_step.assert_called_once_with(True)

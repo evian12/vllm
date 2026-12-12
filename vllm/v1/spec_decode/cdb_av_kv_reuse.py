@@ -3169,10 +3169,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().before_target(output)
         post_target = self.__dict__.pop('_post_target_prefill_candidate', None)
         if post_target and post_target[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
-            rid, age, deadline_advanced = post_target
+            rid, age, deadline_advanced, already_waiting = post_target
             logger.info('[CDB_POST_TARGET_PREFILL_EXECUTED] %s', json.dumps(dict(
                 id=rid, age_s=age, verify_rows=len(output.scheduled_spec_decode_tokens),
-                deadline_advanced=deadline_advanced,
+                deadline_advanced=deadline_advanced, already_waiting=already_waiting,
                 at_ns=time.monotonic_ns())))
         light_prefill = self.__dict__.pop('_light_prefill_candidate', None)
         if light_prefill and light_prefill[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
@@ -3718,7 +3718,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or any(not req.num_output_tokens for req in s.running)):
             return False
         head = s.waiting.peek_request()
-        if (head.request_id != rid or head.status != RequestStatus.WAITING
+        already_waiting = rid is None
+        if ((not already_waiting and head.request_id != rid) or head.status != RequestStatus.WAITING
                 or head.num_computed_tokens or head.num_output_tokens
                 or head.has_encoder_inputs or head.lora_request is not None):
             return False
@@ -3728,7 +3729,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             len(row['tokens']) + 1 + self.target_rebuild_inputs(key, row)
             for key, row in self.ready.items())
         deadline_advanced = False
-        if age < age_limit:
+        if already_waiting or age < age_limit:
             strict = getattr(self, "_paced_light_prefill_ttft", None)
             if strict is None or self.ready:
                 return False
@@ -3742,7 +3743,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not self.target_allocation_fits_kv(
                     head, prompt, computed=0, lookahead=0, require_complete_reservation=True)):
             return False
-        self._post_target_prefill_candidate = rid, age, deadline_advanced
+        self._post_target_prefill_candidate = head.request_id, age, deadline_advanced, already_waiting
         return True
 
     def _wait_one_draft_before_light_prefill(self, head, age, status):
