@@ -75,6 +75,7 @@ def graph_case(monkeypatch):
     graph.model_ref = weakref.ref(model)
     graph.layers = {'layer': layer}
     graph.capacity, graph.max_query, graph.max_model_len = 4, 9, 1024
+    graph.max_rows = graph.capacity
     graph.dynamic, graph.seq_floor = True, 0
     graph.limit, graph.min_hits = 1, 1
     graph.cache, graph.hits, graph.counts = {}, Counter(), Counter()
@@ -117,6 +118,17 @@ def test_memory_precheck_boundary_prevents_capture(graph_case, monkeypatch, free
     assert (output is not None) is captured
     assert graph.r.model.forward.call_count == int(captured)
     assert graph.counts['capture' if captured else 'fallback_memory'] == 1
+
+
+def test_narrow_graph_keeps_wider_verify_outside_the_capture_budget(graph_case, monkeypatch):
+    graph, args, _, _ = graph_case
+    graph.max_rows = 1
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', fail('unexpected memory call'))
+    graph.r.model.forward = Mock(side_effect=AssertionError('unexpected model call'))
+    assert graph.forward(*args) is None
+    assert graph.counts['fallback_rows'] == 1
+    assert not graph.cache and not graph.hits
+    graph.r.model.forward.assert_not_called()
 
 
 @pytest.mark.parametrize('kind', ['budget', 'warmup'])
