@@ -247,7 +247,7 @@ def test_verify_uses_exact_page_and_settles_it_after_other_batch_releases(
 
     manager.allocate_slots = allocate
     q.target_allocation_fits_kv = Mock(return_value=False)
-    original_page, = q.reserve_target_ready(row, 8, {}, {})
+    original_page, = q.reserve_target_ready(row, 8, {}, {"pin": [1]})
     q.target_allocation_fits_kv.assert_not_called()
     assert len(owned) == 4 and pool.get_num_free_blocks() == 0
     assert not q.rpc.called
@@ -272,6 +272,8 @@ def test_verify_restores_old_confirmed_prefix_only_when_it_can_keep_it(
     q._verify_cache_debt["row"] = 14
     row.num_computed_tokens, row.num_tokens = 48, 63
     q.s.running = [row]
+    q.s.requests["pin"] = NS(num_tokens=12, num_computed_tokens=11, is_finished=lambda: False)
+    q.ready["pin"] = {"tokens": [4]}
     q.s.num_lookahead_tokens, q.s.max_model_len = 8, 128
     q._safe_kv_claims = lambda *args: [
         KVClaim("pin", 1, 1, 1 + pin_needs, 1), KVClaim("row", len(owned), 1, 5, 1),
@@ -288,9 +290,10 @@ def test_verify_restores_old_confirmed_prefix_only_when_it_can_keep_it(
 
     manager.allocate_slots = Mock(side_effect=allocate)
     q.reclaim_unwritten_after_verify = Mock(return_value=False)
-    ready = q._durable_verify_batch(["row"], 64)
-    assert bool(ready) is (pin_needs == 1)
-    granted = q.reserve_target_ready(row, 22, {}, {})
+    ready = q._durable_verify_batch(["row", "pin"], 64)
+    assert ready == (["pin", "row"] if pin_needs == 1 else ["pin"])
+    assert not q._durable_verify_batch(["row"], 64)
+    granted = q.reserve_target_ready(row, 22, {}, {"pin": [4]})
     if pin_needs == 1:
         assert granted and q._verify_temporary == {"row": 4}
         # Commit consumes the old debt before posting any newly deferred inputs.
@@ -349,3 +352,19 @@ def test_narrow_target_yields_only_for_one_backed_step_and_joint_verify(monkeypa
     q._durable_verify_batch.reset_mock()
     assert not q._observe_phase_delivery(["row"], True, one_step=True)
     q._durable_verify_batch.assert_not_called()
+
+
+def test_first_prefill_can_wait_once_and_add_funded_draft_in_same_cohort():
+    q, _, _, _, _ = make_queue()
+    q.s.running = []
+    request = NS(request_id="next", num_prompt_tokens=14)
+    assert q._can_supply_another_first_draft(request, 0)
+    first = NS(request_id="first", num_output_tokens=1, num_prompt_tokens=31)
+    q.s.running = [first]
+    q._first_target_commit = {"first": 1.0}
+    assert not q._can_supply_another_first_draft(request, 2)
+    assert q._can_supply_another_first_draft(request, 3)
+    q.s.max_num_scheduled_tokens = 32
+    assert not q._can_supply_another_first_draft(request, 3)
+    q._first_target_commit.clear()
+    assert q._can_supply_another_first_draft(request, 0)

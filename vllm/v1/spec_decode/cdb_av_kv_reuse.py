@@ -1252,6 +1252,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return progress_after_growth(*free, claims, rid, target=target, draft=draft,
                                      margin=self._kv_progress_margin(), progress=pin) is not None
 
+    def _can_supply_another_first_draft(self, request, free):
+        """Allow one pending first Draft, then require real pages for the next cohort."""
+        awaiting = getattr(self, "_first_target_commit", {})
+        pending = [req for req in self.s.running if req is not request
+                   and (req.request_id in awaiting or not req.num_output_tokens)]
+        if not pending:
+            return True
+        inputs = [req.num_prompt_tokens + 1 for req in (*pending, request)]
+        pages = sum((count + self.block_size - 1) // self.block_size for count in inputs)
+        return pages <= free and sum(inputs) <= self.s.max_num_scheduled_tokens
+
     def _handoff_first_draft(self):
         """Choose a funded first Draft only after Target and Worker have settled."""
         if not getattr(self, "_prefill_draft_handoff", False) or not self._first_target_commit:
@@ -1826,6 +1837,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager = s.kv_cache_manager
         target_free = manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
+        if (getattr(self, "_settled_verify_admission", False)
+                and not self._can_supply_another_first_draft(request, draft_free)):
+            return False
         first_pages = (count + block - 1) // block
         draft_pages = (count + block) // block
         short = first_pages - target_free
@@ -2044,7 +2058,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         settle = getattr(self, "_settled_verify_admission", False)
         rebuild = self.target_rebuild_inputs(rid, self.ready.get(rid, {})) if settle else 0
         keep = self._verified_rebuild_floor(request, held, rebuild)
-        temporary = settle and needed > held and self._verify_growth_can_settle(
+        temporary = settle and bool(scheduled_verify) and needed > held and self._verify_growth_can_settle(
             request, count, held, keep, manager.block_pool.get_num_free_blocks())
         if temporary and keep > held:
             temporary = self.target_allocation_fits_kv(request, rebuild, lookahead=0)
@@ -2339,13 +2353,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
             draft_free = self.draft_pool.get_num_free_blocks()
             margin = self._kv_progress_margin()
+            settled = getattr(self, "_settled_verify_admission", False)
+            if (settled and waiting_admission and not request.num_output_tokens
+                    and not self._can_supply_another_first_draft(request, draft_free)):
+                return False
             # A speculative replacement of Ready work must leave every
             # resident and the new Prefill fully reserved in both domains.
-            if require_complete_reservation and not getattr(self, "_settled_verify_admission", False):
+            if require_complete_reservation and not settled:
                 if not complete_reservations_fit(target_free, draft_free, claims, margin=margin):
                     return False
-            elif (not getattr(self, "_settled_verify_admission", False)
-                    and waiting_admission and self.s.running
+            elif (not settled and waiting_admission and self.s.running
                     and getattr(self, '_preserve_prefill_kv_headroom', False)
                     and not request.num_output_tokens
                     and all(req is not request for req in self.s.running)
@@ -3463,6 +3480,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
+        if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
+                and self.s.waiting and all(req.num_output_tokens for req in self.s.running)):
+            waiting = self.s.waiting.peek_request()
+            if not self._can_supply_another_first_draft(waiting, self.draft_pool.get_num_free_blocks()):
+                reason = None
         backed = getattr(self, "_draft_before_verify", None)
         if backed is not None and backed[0] == self.window and self._p3_steps >= 1:
             self._draft_before_verify = None
@@ -3583,7 +3605,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return []
             claims[rid] = replace(claim, draft=claim.draft+additional)
             draft_free -= additional
-        planned = []
+        planned, provisional = [], []
         for rid in sorted(ready_order, key=lambda rid: rid != pin):
             if len(planned) == capacity:
                 break
@@ -3598,21 +3620,35 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             claim = claims[rid]
             growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
-            physical = False
-            if getattr(self, "_settled_verify_admission", False):
-                keep = self._verified_rebuild_floor(req, claim.target, rebuild)
-                physical = self._verify_growth_can_settle(req, work, claim.target, keep, free)
-                if physical and keep > claim.target:
-                    physical = progress_after_growth(
-                        free, draft_free, claims.values(), rid, target=keep - claim.target,
-                        margin=self._kv_progress_margin(), progress=pin) is not None
-            if not growth or physical or (growth <= claim.max_target - claim.target and progress_after_growth(
+            if not growth or (growth <= claim.max_target - claim.target and progress_after_growth(
                     free, draft_free, claims.values(), rid, target=growth,
                     margin=self._kv_progress_margin(), progress=pin) is not None):
                 claims[rid] = replace(claim, target=claim.target + growth)
                 free -= growth
                 budget -= work
                 planned.append(rid)
+            elif getattr(self, "_settled_verify_admission", False):
+                provisional.append((rid, work, growth, rebuild))
+        if not planned:
+            return planned
+        for rid, work, growth, rebuild in provisional:
+            if len(planned) == capacity:
+                break
+            if work > budget:
+                continue
+            claim = claims[rid]
+            req = s.requests[rid]
+            keep = self._verified_rebuild_floor(req, claim.target, rebuild)
+            if not self._verify_growth_can_settle(req, work, claim.target, keep, free):
+                continue
+            if keep > claim.target and progress_after_growth(
+                    free, draft_free, claims.values(), rid, target=keep - claim.target,
+                    margin=self._kv_progress_margin(), progress=pin) is None:
+                continue
+            claims[rid] = replace(claim, target=claim.target + growth)
+            free -= growth
+            budget -= work
+            planned.append(rid)
         return planned
 
     def online_continue_target(self):
