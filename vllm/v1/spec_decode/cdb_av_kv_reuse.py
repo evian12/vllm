@@ -58,15 +58,10 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
-    common = 0
-    for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
-        if cached_token != current_token:
-            break
-        common += 1
-
-    # The final candidate and Target bonus token are not cached Draft inputs.
-    bound = len(old_prefix) + accepted
-    return min(common, bound), None, None
+    # The exact equalities above already agree through the accepted materialized
+    # Draft inputs. The final offered candidate and Target bonus have no cached KV.
+    materialized = max(0, len(drafts) - 1)
+    return len(old_prefix) + min(accepted, materialized), None, None
 
 
 def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
