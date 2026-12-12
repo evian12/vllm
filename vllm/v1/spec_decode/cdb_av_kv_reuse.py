@@ -1046,7 +1046,42 @@ class ReuseDraftQueue(PersistentDraftQueue):
             spare = min(spare, capacity - 1)
         if len(self.s.running) < capacity + spare:
             return False
-        return self._complete_domain_reservations_fit() if fully_reserved is None else fully_reserved
+        if fully_reserved is None:
+            fully_reserved = self._complete_domain_reservations_fit()
+        if not fully_reserved:
+            return False
+        limits = getattr(self, '_prefill_burst_budgets', ())
+        if (limits and len(self.s.running) == capacity + spare
+                and self._prefill_burst_can_save_deadline(limits)):
+            return False
+        return True
+
+    def _prefill_burst_can_save_deadline(self, limits):
+        """Spend one spare row when the head could still meet a frozen TTFT tier."""
+        s = self.s
+        if (not s.waiting or len(self.ready.keys() | set(getattr(self, '_worker_step_ready_ids', ())))
+                >= s.max_num_running_reqs):
+            return False
+        head = s.waiting.peek_request()
+        if head.num_output_tokens:
+            return False
+        history = self._draft_deadline
+        cycle = history.target_cycle_s
+        if cycle is None or history.target_s is None:
+            return False
+        head_age = max(0., time.time() - head.arrival_time)
+        earliest = head_age + cycle + history.target_s
+        # Give the capped policy the optimistic next completion. Every
+        # resident gets one Verify per cycle, even if currently in Draft.
+        next_free = float('inf')
+        for req in s.running:
+            remaining = req.max_tokens - req.num_output_tokens
+            calls, _, tokens = history.service.get(req.request_id, (1, 0, self.max_k + 1))
+            next_free = min(next_free, cycle * remaining / max(1, tokens / calls))
+        if not any(earliest <= limit < earliest + next_free for limit in limits):
+            return False
+        self._prefill_burst_candidate = head.request_id, earliest, next_free
+        return True
 
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
@@ -2830,6 +2865,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._adapt_delivery_prefill_rows and self._delivery_prefill_spare_rows is None:
             raise ValueError('Adaptive Prefill buffer requires a base spare row count')
         self._delivery_draft_width = None
+        burst = os.getenv('CDB_AV_SLO_PREFILL_BURST_LIMITS_S')
+        self._prefill_burst_budgets = ()
+        if burst is not None:
+            from math import isfinite
+
+            limits = tuple(float(value) for value in burst.split(','))
+            if (not self._adapt_delivery_prefill_rows or self._draft_deadline is None
+                    or len(limits) != 3 or not all(isfinite(value) and value > 0 for value in limits)
+                    or not limits[0] < limits[1] < limits[2]):
+                raise ValueError('Prefill burst requires three ordered finite TTFT budgets and adaptive history')
+            self._prefill_burst_budgets = limits
         self._early_ready_draft_refill = is_enabled('CDB_AV_EARLY_READY_DRAFT_REFILL')
         if self._early_ready_draft_refill and (
                 not self._adapt_delivery_prefill_rows or self._draft_deadline is None):
@@ -3292,6 +3338,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        burst = self.__dict__.pop('_prefill_burst_candidate', None)
+        if burst and burst[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
+            rid, earliest, next_free = burst
+            logger.info('[CDB_SLO_PREFILL_BURST] %s', json.dumps(dict(
+                id=rid, predicted_first_s=earliest, saved_wait_s=next_free,
+                resident=len(self.s.running), at_ns=time.monotonic_ns())))
         backfill = self.__dict__.pop('_target_ready_backfill', ())
         if backfill:
             extra = [rid for rid in backfill if rid in output.scheduled_spec_decode_tokens]

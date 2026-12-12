@@ -590,3 +590,29 @@ def test_adaptive_prefill_buffer_uses_acknowledged_draft_width(width, blocked_at
     q.s.running.append(object())
     assert q._delivery_prefill_buffer_full(True)
     assert not q._delivery_prefill_buffer_full(False)
+
+
+@pytest.mark.parametrize('age, near_finish, ready_rows, residents, admits', [
+    (10., False, 2, 6, True), (15., False, 2, 6, False), (10., True, 2, 6, False),
+    (10., False, 4, 6, False), (10., False, 2, 7, False), (2., False, 2, 6, False),
+])
+def test_prefill_burst_protects_a_reachable_deadline_with_a_spare_verify_row(
+        monkeypatch, age, near_finish, ready_rows, residents, admits):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    monkeypatch.setattr('time.time', lambda: 50.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._delivery_prefill_spare_rows, q.max_k = 2, 8
+    q._prefill_burst_budgets = (6.98, 10.48, 13.97)
+    active = [NS(request_id=str(i), num_output_tokens=50, max_tokens=150) for i in range(residents)]
+    if near_finish:
+        active[0].max_tokens = 51
+    q.s = NS(waiting=NS(peek_request=lambda: NS(request_id='head', num_output_tokens=0,
+                                              arrival_time=50.-age)), running=active,
+             max_num_running_reqs=4)
+    q.ready = dict.fromkeys(str(i) for i in range(ready_rows))
+    history = q._draft_deadline = DraftDeadline('shadow', .05, objective='joint')
+    history.target_cycle_s, history.target_s = .05, .01
+    history.service = {r.request_id: (5, 35, 35) for r in active}
+    assert q._delivery_prefill_buffer_full(True) is not admits
+    assert hasattr(q, '_prefill_burst_candidate') is admits
