@@ -400,3 +400,63 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retry):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+                                 max_model_len=128, num_blocks=8, skip_tokenizer_init=True)
+    manager = scheduler.kv_cache_manager
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    scheduler._cdb_p2 = q
+    q.s, q.window, q.target_epoch, q.block_size, q.max_k = scheduler, 1, 0, 16, 8
+    q._coordinate_verify_recovery = q._target_verify_deferred_cache = True
+    q._exact_reclaim_deficit = q.online_phase_enabled = True
+    q._retry_ready_with_verify_peer = retry
+    q._kv_reservation_policy, q._kv_progress_request_id = 'domain_refill', 'pin'
+    q._model_domain_pool = DraftDomainBlockPool(16, False, 16)
+    q._verify_temporary, q._verify_cache_debt, q._target_page_wait, q._target_committed_slots = {}, {}, {}, {}
+    q.ready, q.cached_leases, q.commits, q.carry, q.contexts, q.leases, q.inflight = {}, {}, {}, {}, {}, {}, {}
+    q.draft_wait = {'pin': {}}
+    q.rpc = Mock(side_effect=lambda _, p: dict(
+        serial=p['serial'], request=p['request'], released=p['pages'][p['keep']:]))
+    for rid, maximum, outputs, offered in [('pin', 16, 8, []), ('borrower', 32, 16, list(range(7))),
+                                            ('peer', 8, 4, [90, 91])]:
+        req, = create_requests(num_requests=1, num_tokens=16, max_tokens=maximum, req_ids=[rid])
+        assert manager.allocate_slots(req, 32) is not None
+        req.append_output_token_ids([90] * outputs)
+        req.num_computed_tokens = req.num_tokens - 1
+        req.status, req.spec_token_ids = RequestStatus.RUNNING, offered.copy()
+        scheduler.requests[rid] = req
+        scheduler.running.append(req)
+        q.cached_leases[rid] = q.draft_pool.get_new_blocks(2)
+        if offered:
+            prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+            q.ready[rid] = dict(tokens=offered, context_tokens=req.num_tokens,
+                                fingerprint=token_fingerprint(prefix), window=1, ready_at=1)
+    row = scheduler.requests['borrower']
+    assert manager.block_pool.get_num_free_blocks() == 1
+    assert not q.target_allocation_fits_kv(row, 8, lookahead=0)
+    result = scheduler.schedule()
+    expected = {'peer': [90, 91]} | ({'borrower': list(range(7))} if retry else {})
+    assert result.scheduled_spec_decode_tokens == expected and not result.preempted_req_ids
+    assert manager.block_pool.get_num_free_blocks() == int(not retry)
+    if retry:
+        assert q._verify_temporary == {'borrower': 2}
+        q.before_target(result)
+        row.append_output_token_ids([0, 91])
+        row.num_computed_tokens = 33
+        q.settle_temporary_verify_page(expected)
+        assert q._verify_cache_debt == {'borrower': 1}
+        assert manager.block_pool.get_num_free_blocks() == 1
+        assert q.rpc.call_args.args[1]['request'] == 'borrower'
+    else:
+        assert not q._verify_temporary and not q.rpc.called

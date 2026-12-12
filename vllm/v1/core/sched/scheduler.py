@@ -400,15 +400,21 @@ class Scheduler(SchedulerInterface):
         if p2 is not None:
             p2.begin_target_schedule(token_budget)
         coordinated_ready = getattr(p2, "_coordinate_verify_recovery", False) is True
+        peer_retry = (coordinated_ready
+                      and getattr(p2, "_retry_ready_with_verify_peer", False) is True)
+        ready_without_peer: deque[Request] | None = deque() if peer_retry else None
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while (
-            req_index < len(self.running)
-            and token_budget > 0
-            and (p2 is None or len(num_scheduled_tokens) < self.max_num_running_reqs)
-        ):
-            request = self.running[req_index]
+        while (token_budget > 0
+               and (p2 is None or len(num_scheduled_tokens) < self.max_num_running_reqs)):
+            retrying_ready = req_index >= len(self.running)
+            if not retrying_ready:
+                request = self.running[req_index]
+            elif ready_without_peer and scheduled_spec_decode_tokens:
+                request = ready_without_peer.popleft()
+            else:
+                break
             p2 = getattr(self, "_cdb_p2", None)
             offered_ready = coordinated_ready and request.request_id in p2._target_ready_candidates
             if p2 is not None and request.request_id in p2.frozen and not offered_ready:
@@ -500,6 +506,8 @@ class Scheduler(SchedulerInterface):
                         request, num_new_tokens, num_scheduled_tokens,
                         scheduled_spec_decode_tokens)
                 if new_blocks is None:
+                    if ready_without_peer is not None and not scheduled_spec_decode_tokens:
+                        ready_without_peer.append(request)
                     req_index += 1
                     continue
             elif (getattr(p2, 'safe_kv_enabled', False) is True
@@ -608,6 +616,8 @@ class Scheduler(SchedulerInterface):
                 if num_scheduled_spec_tokens > 0:
                     # Trim spec_token_ids list to num_scheduled_spec_tokens.
                     del request.spec_token_ids[num_scheduled_spec_tokens:]
+                    if retrying_ready:
+                        p2.note_ready_verify_peer_retry(request.request_id, scheduled_spec_decode_tokens)
                     scheduled_spec_decode_tokens[request.request_id] = (
                         request.spec_token_ids
                     )

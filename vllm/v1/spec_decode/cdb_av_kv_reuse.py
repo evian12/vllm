@@ -2098,6 +2098,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return True
         return False
 
+    def note_ready_verify_peer_retry(self, rid, scheduled_verify):
+        logger.info("[CDB_TARGET_READY_VERIFY_PEER_RETRY] %s", json.dumps(dict(
+            id=rid, peers=list(scheduled_verify), temporary=rid in self._verify_temporary,
+            free=self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+            at_ns=time.monotonic_ns())))
+
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
@@ -2697,6 +2703,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._retry_ready_with_verify_peer = is_enabled("CDB_AV_RETRY_READY_WITH_VERIFY_PEER")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
