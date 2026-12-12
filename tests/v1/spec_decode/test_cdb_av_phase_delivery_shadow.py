@@ -558,3 +558,38 @@ def test_light_prefill_preserves_high_load_and_real_kv_checks(
         assert queue._light_prefill_candidate[0] == 'new'
         queue.target_allocation_fits_kv.assert_called_once_with(
             head, 34, computed=0, lookahead=0, require_complete_reservation=True)
+
+
+@pytest.mark.parametrize('ready, fitted, needs_draft, allowed', [
+    (2, 2, True, True), (3, 2, True, False), (4, 3, True, False),
+    (1, 1, False, False), (0, 0, True, False),
+])
+def test_prefill_burst_uses_a_spare_target_row_without_evicting_ready(
+        monkeypatch, ready, fitted, needs_draft, allowed):
+    from vllm.v1.request import RequestStatus
+
+    class Waiting(list):
+        def peek_request(self):
+            return self[0]
+
+    monkeypatch.setattr('time.monotonic', lambda: 10.)
+    monkeypatch.setattr('time.time', lambda: 20.)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._online_last_target = 9.97
+    queue._light_prefill_wait = .008
+    queue._light_prefill_use_spare_rows = True
+    queue.max_k = 8
+    head = NS(request_id='new', arrival_time=19.97, num_prompt_tokens=34,
+              num_computed_tokens=0, num_output_tokens=0, has_encoder_inputs=False,
+              lora_request=None, status=RequestStatus.WAITING)
+    queue.s = NS(running=[NS(num_output_tokens=3)] * 4, waiting=Waiting([head]),
+                 max_num_running_reqs=4, max_num_scheduled_tokens=128)
+    queue.ready = {str(i): {} for i in range(ready)}
+    queue.target_allocation_fits_kv = Mock(return_value=True)
+    queue._durable_verify_batch = Mock(return_value=list(queue.ready)[:fitted])
+    queue.target_refill_demand_allows = Mock(return_value=needs_draft)
+    status = {'active_req_ids': ['carry'], 'ready_req_ids': [], 'progress': {}}
+    assert queue._light_prefill_can_run(status) is allowed
+    if allowed:
+        assert queue._light_prefill_candidate[0] == 'new'
+        queue._durable_verify_batch.assert_called_once_with(tuple(queue.ready), 94, worker_ready={})

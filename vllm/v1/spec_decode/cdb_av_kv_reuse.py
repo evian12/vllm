@@ -2679,7 +2679,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not self.progress_kv_enabled or not self.online_phase_enabled:
                 raise ValueError('Light Prefill requires online split KV progress')
         self._light_prefill_verify_only = is_enabled('CDB_AV_LIGHT_PREFILL_VERIFY_ONLY')
-        if self._light_prefill_verify_only and self._light_prefill_wait is None:
+        self._light_prefill_use_spare_rows = is_enabled('CDB_AV_LIGHT_PREFILL_USE_SPARE_ROWS')
+        if (self._light_prefill_verify_only or self._light_prefill_use_spare_rows
+                ) and self._light_prefill_wait is None:
             raise ValueError('A mixed Light Prefill requires a wait threshold')
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
@@ -3674,7 +3676,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _light_prefill_can_run(self, status):
         """Resume Target early for a fresh arrival while forward rows are spare."""
         s = self.s
-        if (len(s.waiting) != 1 or not 0 < len(s.running) <= s.max_num_running_reqs // 2
+        running = len(s.running)
+        capacity = s.max_num_running_reqs
+        burst = running > capacity // 2
+        if (len(s.waiting) != 1 or not 0 < running <= capacity
+                or (burst and not getattr(self, '_light_prefill_use_spare_rows', False))
                 or not status['active_req_ids']
                 or any(not req.num_output_tokens for req in s.running)
                 or time.monotonic() - self._online_last_target < self._light_prefill_wait):
@@ -3690,12 +3696,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not self.target_allocation_fits_kv(
                 head, prompt, computed=0, lookahead=0, require_complete_reservation=True):
             return False
-        if getattr(self, '_light_prefill_verify_only', False):
+        if burst or getattr(self, '_light_prefill_verify_only', False):
             fresh = {rid: status['progress'][rid] for rid in status['ready_req_ids']}
-            if not (self.ready or fresh) or not self._durable_verify_batch(
-                    (*self.ready, *fresh), s.max_num_scheduled_tokens - prompt, worker_ready=fresh):
+            ready = tuple(dict.fromkeys((*self.ready, *fresh)))
+            if not 0 < len(ready) < capacity:
                 return False
-        self._light_prefill_candidate = head.request_id, age, len(s.running)
+            verify = self._durable_verify_batch(
+                ready, s.max_num_scheduled_tokens - prompt, worker_ready=fresh)
+            if not verify or (burst and (
+                    len(verify) != len(ready) or not self.target_refill_demand_allows())):
+                return False
+        self._light_prefill_candidate = head.request_id, age, running
         return True
 
     def _empty_target_state(self, worker_ready):
