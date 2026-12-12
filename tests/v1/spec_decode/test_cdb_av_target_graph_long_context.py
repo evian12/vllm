@@ -121,5 +121,19 @@ def test_default_domain_and_opt_in_constructor(monkeypatch):
             graph.TargetFullGraph(bad)
 
 
+@pytest.mark.parametrize('limit', [None, '2', '0', '5'])
+def test_target_graph_row_limit(monkeypatch, limit):
+    if limit is None:
+        monkeypatch.delenv('CDB_AV_TARGET_GRAPH_MAX_ROWS', raising=False)
+        assert graph.TargetFullGraph(runner(1024)).max_rows == 4
+    elif limit == '2':
+        monkeypatch.setenv('CDB_AV_TARGET_GRAPH_MAX_ROWS', limit)
+        assert graph.TargetFullGraph(runner(1024)).max_rows == 2
+    else:
+        monkeypatch.setenv('CDB_AV_TARGET_GRAPH_MAX_ROWS', limit)
+        with pytest.raises(ValueError, match='Invalid Target Graph row limit'):
+            graph.TargetFullGraph(runner(1024))
+
+
 def test_real_long_metadata_copies_and_reject_boundaries():
     check_shape_guards()

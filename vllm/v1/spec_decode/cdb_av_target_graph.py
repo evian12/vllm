@@ -222,6 +222,9 @@ class TargetFullGraph:
             dtype=str(cfg.model_config.dtype), context_limit=self.context_limit,
             max_model_len=cfg.model_config.max_model_len)))
         self.capacity = cfg.scheduler_config.max_num_seqs
+        self.max_rows = int(os.getenv('CDB_AV_TARGET_GRAPH_MAX_ROWS', str(self.capacity)))
+        if not 1 <= self.max_rows <= self.capacity:
+            raise ValueError('Invalid Target Graph row limit')
         self.max_query = cfg.speculative_config.num_speculative_tokens + 1
         self.max_model_len = cfg.model_config.max_model_len
         if (self.capacity != 4 or not 1 <= self.max_query <= 9
@@ -323,6 +326,9 @@ class TargetFullGraph:
             return None
         n = input_ids.numel()
         nr = live.seq_lens.numel()
+        if nr > self.max_rows:
+            self._record('fallback_rows', request_rows=nr)
+            return None
         starts = r.query_start_loc.cpu[:nr + 1].tolist()
         key = graph_key(live, starts, n=n, capacity=self.capacity,
                         max_query=self.max_query, max_model_len=self.max_model_len,
