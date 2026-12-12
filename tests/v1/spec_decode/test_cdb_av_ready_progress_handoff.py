@@ -75,16 +75,18 @@ def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path,
     assert queue.draft_pool.get_num_free_blocks() == 14
 
 
-@pytest.mark.parametrize(('mode', 'prior', 'waiting', 'approved', 'expected'), [
-    ('off', 'gone', True, True, 'long'),
-    ('shadow', 'gone', True, True, 'long'),
-    ('on', 'gone', True, True, 'short'),
-    ('on', 'long', True, True, 'long'),
-    ('on', 'gone', False, True, 'long'),
-    ('on', 'gone', True, False, 'long'),
+@pytest.mark.parametrize(('mode', 'prior', 'waiting', 'approved', 'observed_output', 'expected'), [
+    ('off', 'gone', True, True, None, 'long'),
+    ('shadow', 'gone', True, True, None, 'long'),
+    ('on', 'gone', True, True, None, 'short'),
+    ('on', 'long', True, True, None, 'long'),
+    ('on', 'gone', False, True, None, 'long'),
+    ('on', 'gone', True, False, None, 'long'),
+    ('on', 'gone', True, True, 4, 'long'),
+    ('on', 'gone', True, True, 28, 'short'),
 ])
-def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior,
-                                                 waiting, approved, expected):
+def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior, waiting,
+                                                 approved, observed_output, expected):
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
     scheduler = create_scheduler(
         model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
@@ -98,6 +100,13 @@ def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior,
     queue.max_k = 8
     queue._kv_reservation_policy = 'domain_refill'
     queue._natural_finisher_choice = mode
+    if observed_output is not None:
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+        queue._price_natural_finisher = True
+        queue._draft_deadline = DraftDeadline('shadow', .040, draft_step_s=.004, target_s=.020,
+                                              objective='joint',
+                                              service={'long': (4, 16, 30), 'short': (4, 16, observed_output)})
     queue._kv_progress_request_id = prior
     queue._model_domain_pool = DraftDomainBlockPool(23, False, 16)
     queue.leases, queue.cached_leases, queue.ready, queue.carry = {}, {}, {}, {}

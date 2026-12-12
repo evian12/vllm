@@ -148,3 +148,12 @@ def test_order_estimate_requires_real_history_and_valid_mode(monkeypatch):
     monkeypatch.setenv("CDB_AV_DRAFT_ORDER_OBJECTIVE", "unknown")
     with pytest.raises(ValueError, match="OBJECTIVE"):
         DraftDeadline.from_env()
+
+
+def test_completion_time_uses_acknowledged_draft_and_committed_outputs():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    deadline = DraftDeadline('shadow', .040, draft_step_s=.004, target_s=.020,
+                              objective='joint', service={'long': (4, 16, 30)})
+    assert deadline.estimated_completion_time('long', 95) == pytest.approx(.456)
+    assert deadline.estimated_completion_time('missing', 95) is None

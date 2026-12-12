@@ -65,6 +65,14 @@ class DraftDeadline:
                 self.target_cycle_s = self._mean(self.target_cycle_s, at - self._last_verified)
             self._last_verified = at
 
+    def estimated_completion_time(self, rid, remaining):
+        """Estimate solo completion time from prior committed service."""
+        calls, drafts, output = self.service.get(rid, (0, 0, 0))
+        if (calls < 3 or not drafts or output < calls
+                or self.draft_step_s is None or self.target_s is None):
+            return None
+        return remaining * (calls * self.target_s + drafts * self.draft_step_s) / output
+
     def prefer_swap(self, first, second, now):
         if (self.draft_step_s is None or self.target_s is None
                 or self.target_cycle_s is None or first not in self.last_commit

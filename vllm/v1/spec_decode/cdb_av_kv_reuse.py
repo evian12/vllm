@@ -1064,9 +1064,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and claim.target >= by_id[original].target):
                 choices.append((remaining, -claim.target, rid))
 
+        price_finisher = getattr(self, "_price_natural_finisher", False)
+        deadline = getattr(self, "_draft_deadline", None)
+        old_seconds = (deadline.estimated_completion_time(original, old_remaining)
+                       if price_finisher and deadline is not None else None)
         # This is the first proof for a new finisher. The selected request
         # must still admit a complete finish order at the current balances.
         for remaining, negative_target, rid in sorted(choices):
+            seconds = (deadline.estimated_completion_time(rid, remaining)
+                       if old_seconds is not None else None)
+            if price_finisher:
+                # Small savings rarely compensate for changing which live stream
+                # owns the scarce next service slot.
+                if seconds is None and 4 * remaining > 3 * old_remaining:
+                    continue
+                if seconds is not None and 4 * seconds > 3 * old_seconds:
+                    continue
             alternative = progress_sequence(*free, claims, margin=margin, progress=rid)
             if alternative is not None:
                 active = self._natural_finisher_choice == 'on'
@@ -1075,6 +1088,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     previous_remaining=old_remaining, remaining=remaining,
                     previous_target_pages=by_id[original].target,
                     target_pages=-negative_target, window=self.window,
+                    previous_estimated_finish_s=old_seconds, estimated_finish_s=seconds,
                     at_ns=time.monotonic_ns())))
                 return alternative if active else order
         return order
@@ -1608,6 +1622,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
             raise ValueError("Draft deadlines require online domain_refill with HF confidence")
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
+        self._price_natural_finisher = is_enabled("CDB_AV_PRICE_NATURAL_FINISHER")
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
