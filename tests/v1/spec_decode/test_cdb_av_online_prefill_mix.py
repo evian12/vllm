@@ -167,3 +167,54 @@ def test_owned_ready_phase_retains_witness_and_uses_only_real_pages(monkeypatch,
         assert [request.request_id for request in q.s.running] == ["a", "b", "pin"]
         assert q._urgent_owned_verify_dispatch == ("pin", ("a", "b"))
         assert q._kv_progress_request_id == "pin"
+
+
+@pytest.mark.parametrize("can_settle, expected", [(True, True), (False, False)])
+def test_owned_ready_phase_can_offer_one_already_payable_temporary_peer(monkeypatch, can_settle, expected):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 2.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.block_size = 8, 16
+    q._urgent_owned_verify_tpot = .020
+    q._urgent_settled_verify_page = True
+    q._kv_progress_request_id = "pin"
+    q._urgent_owned_last_verified = ("pin",)
+    q._urgent_owned_verify_outputs = {"a": 2, "b": 2, "c": 2}
+    q._draft_deadline = NS(last_commit={rid: (1.90, 5) for rid in ("a", "b", "c")})
+    q._verify_cache_debt = {}
+    q.ready = {rid: {"tokens": [3, 4]} for rid in ("a", "b", "c")}
+    requests = {rid: NS(request_id=rid, num_output_placeholders=0,
+                        num_computed_tokens=13 if rid == "a" else 14, is_finished=lambda: False)
+                for rid in ("pin", "a", "b", "c")}
+    q.s = NS(requests=requests, max_model_len=128, max_num_scheduled_tokens=64, max_num_running_reqs=4,
+             kv_cache_manager=NS(get_block_ids=lambda _: ([1],)))
+    offered = []
+
+    def preview(request, count):
+        offered.append((request.request_id, count))
+        return 1 if can_settle else None
+
+    q._temporary_verify_page_floor = preview
+    assert q._offer_urgent_owned_verify() is expected
+    assert offered == ([("c", 3)] if can_settle else [("c", 3), ("b", 3)])
+    if can_settle:
+        assert q._urgent_owned_verify_offer == ("pin", ("a", "c"))
+
+
+def test_a_release_without_a_waiting_recipient_allows_an_owned_ready_batch(monkeypatch):
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda _: False)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._coordinate_verify_recovery = True
+    q._online_target_verify_rows = 1
+    q.ready = {"a": {}, "b": {}}
+    q._target_page_wait = {"already_gone": 100}
+    q._target_release_at = 200
+    q._verify_cache_debt = {}
+    q._offer_urgent_owned_verify = Mock(return_value=True)
+    assert q.online_continue_target()
+    q._offer_urgent_owned_verify.assert_called_once_with()
+    assert q._target_release_at == 200

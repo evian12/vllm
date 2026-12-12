@@ -2214,6 +2214,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (missing_rows > 0 and self._draft_successor_rows() >= missing_rows
                     and time.monotonic() - self.ready[rid]["ready_at"] < self._online_ready_wait):
                 return False
+        held = self._temporary_verify_page_floor(request, count)
+        if held is None:
+            return False
+        self._verify_temporary[rid] = held
+        if incumbent is not None:
+            self._defer_prefill_for(incumbent, "temporary_verify")
+        return True
+
+    def _temporary_verify_page_floor(self, request, count):
+        rid = request.request_id
+        if (not getattr(self, "_target_verify_deferred_cache", False) or self._verify_temporary
+                or request.num_output_placeholders or rid in self._verify_cache_debt
+                or rid not in self.ready):
+            return None
         manager, block = self.s.kv_cache_manager, self.block_size
         claims = self._safe_kv_claims()
         current = next(c for c in claims if c.request_id == rid)
@@ -2225,18 +2239,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or current.target == 0 or request.num_computed_tokens > current.target * block
                 or needed > current.max_target
                 or max_rebuild + self.max_k + 1 > self.s.max_num_scheduled_tokens):
-            return False
+            return None
         # The existing proof must hold if this one temporary page is returned.
         # Counting the new page here would turn it into a durable reservation.
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
-            return False
-        self._verify_temporary[rid] = current.target
-        if incumbent is not None:
-            self._defer_prefill_for(incumbent, "temporary_verify")
-        return True
+            return None
+        return current.target
 
     def _keep_deferred_verify_using_rejections(self, receiver, verify_ids, claims, free, pin):
         """Retire a rejected tail before choosing to defer valid Target inputs."""
@@ -2715,6 +2726,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or self._draft_deadline is None):
                 raise ValueError("Urgent READY Verify requires coordinated Target and an observed TPOT budget")
         self._urgent_owned_verify_outputs = {}
+        self._urgent_settled_verify_page = is_enabled("CDB_AV_URGENT_SETTLED_VERIFY_PAGE")
+        if self._urgent_settled_verify_page and (
+                self._urgent_owned_verify_tpot is None or not self._target_verify_deferred_cache):
+            raise ValueError("Urgent settled Verify requires the strict READY budget and deferred cache")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3155,6 +3170,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._urgent_owned_last_window = self.window
                 logger.info("[CDB_URGENT_OWNED_VERIFY] %s", json.dumps(dict(
                     witness=witness, planned=offered, verify=verify,
+                    temporary=sorted(self._verify_temporary.keys() & set(verify)),
                     matched=set(verify) == set(offered), window=self.window,
                     at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
@@ -3829,21 +3845,30 @@ class ReuseDraftQueue(PersistentDraftQueue):
         available = s.max_num_scheduled_tokens
         now = time.monotonic()
         offers = []
+        loans = []
+        allow_loan = getattr(self, "_urgent_settled_verify_page", False)
         for rid, row in self.ready.items():
             request = s.requests.get(rid)
             count = self._urgent_owned_verify_outputs.get(rid, 0)
             observed = self._draft_deadline.last_commit.get(rid)
             if (request is None or request.is_finished() or request.num_output_placeholders
-                    or not count or observed is None or self.target_rebuild_inputs(rid, row)):
+                    or not count or observed is None):
+                continue
+            rebuild = self.target_rebuild_inputs(rid, row)
+            if rebuild and not allow_loan:
                 continue
             age = (now - observed[0]) / count
             if age < budget:
                 continue
-            work = len(row["tokens"]) + 1
+            work = len(row["tokens"]) + 1 + rebuild
             end = request.num_computed_tokens + work
             held = len(s.kv_cache_manager.get_block_ids(rid)[0])
-            if end <= held * self.block_size and end < s.max_model_len:
+            if end >= s.max_model_len:
+                continue
+            if end <= held * self.block_size:
                 offers.append((age, rid, work))
+            elif allow_loan and not rebuild and held * self.block_size < end <= (held + 1) * self.block_size:
+                loans.append((age, rid, work))
         selected = []
         for _, rid, work in sorted(offers, reverse=True):
             if work <= available:
@@ -3851,6 +3876,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 available -= work
             if len(selected) == s.max_num_running_reqs:
                 break
+        if selected and len(selected) < s.max_num_running_reqs:
+            for _, rid, work in sorted(loans, reverse=True):
+                if work <= available and self._temporary_verify_page_floor(s.requests[rid], work) is not None:
+                    selected.append(rid)
+                    break
         if len(selected) < 2:
             return False
         self._urgent_owned_verify_offer = pin, tuple(selected)
@@ -3862,8 +3892,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not getattr(self, "_coordinate_verify_recovery", False):
             return normal
         released_at = getattr(self, "_target_release_at", None)
-        if not normal and not joint and released_at is None and self._offer_urgent_owned_verify():
-            return True
         wait = getattr(self, "_target_page_wait", {})
         released_ready = wait.keys() & self.ready.keys() if released_at else set()
         debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
@@ -3871,7 +3899,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return normal
         if not released_ready and (normal or not self._online_target_verify_rows
                                    or len(self.ready) < 2 or not debt_ready) and not joint:
-            return normal
+            return normal or (bool(self._online_target_verify_rows) and self._offer_urgent_owned_verify())
         s = self.s
         capacity, budget = s.max_num_running_reqs, s.max_num_scheduled_tokens
         if (not released_ready and len(self.ready) < capacity
@@ -3885,6 +3913,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             winner = min(released, key=wait.__getitem__)
             self._target_released_batch = tuple(planned), winner, released_at
             self._target_release_at = None
+            return True
+        if not normal and not joint and self._offer_urgent_owned_verify():
             return True
         if joint:
             if len(planned) == capacity:
