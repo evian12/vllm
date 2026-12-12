@@ -90,10 +90,9 @@ class ReadyVerifyGrowth:
 
 
 def blocked_ready_progress_handoff(free, claims, offers, *, margin, progress,
-                                   remaining_output_tokens, token_budget, keep_pinned_ready=False):
+                                   remaining_output_tokens, token_budget):
     """Pick a shorter completion witness and a jointly safe Verify batch."""
-    pin_is_ready = any(row.request_id == progress for row in offers)
-    if not offers or pin_is_ready != keep_pinned_ready:
+    if not offers or progress in {row.request_id for row in offers}:
         return ()
     if complete_reservations_fit(*free, claims, margin=margin):
         return ()
@@ -101,14 +100,12 @@ def blocked_ready_progress_handoff(free, claims, offers, *, margin, progress,
     pinned = by_id[progress]
     if any(progress_after_growth(*free, claims, row.request_id, target=row.target_pages,
                                  margin=margin, progress=progress) is not None
-           for row in offers if row.request_id != progress):
+           for row in offers):
         return ()
 
     pinned_demand = (pinned.max_target - pinned.target, pinned.max_draft - pinned.draft)
     witnesses = []
     for row in offers:
-        if row.request_id == progress:
-            continue
         claim = by_id[row.request_id]
         demand = (claim.max_target - claim.target, claim.max_draft - claim.draft)
         if (0 < row.remaining_output_tokens < remaining_output_tokens
@@ -117,13 +114,11 @@ def blocked_ready_progress_handoff(free, claims, offers, *, margin, progress,
             witnesses.append(row)
     witnesses.sort(key=lambda row: row.remaining_output_tokens)
 
-    for width in range(len(offers), int(keep_pinned_ready), -1):
+    for width in range(len(offers), 0, -1):
         for witness in witnesses:
             others = [row for row in offers if row != witness]
             for rest in combinations(others, width - 1):
                 rows = (witness, *rest)
-                if keep_pinned_ready and not any(row.request_id == progress for row in rest):
-                    continue
                 if sum(row.tokens for row in rows) > token_budget:
                     continue
                 target_free = free[0] - sum(row.target_pages for row in rows)

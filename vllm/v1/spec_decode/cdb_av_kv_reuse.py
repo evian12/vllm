@@ -1105,9 +1105,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         )
 
         progress = self._kv_progress_request_id
-        exact = getattr(self, "_exact_reclaim_deficit", False)
-        pin_ready = progress in self.ready
-        if (not selected or progress is None or (pin_ready and not exact) or token_budget is None):
+        if not selected or progress is None or progress in self.ready or token_budget is None:
             return ()
         scheduler = self.s
         running = {request.request_id: request for request in scheduler.running}
@@ -1117,22 +1115,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = self._safe_kv_claims()
         by_id = {claim.request_id: claim for claim in claims}
         offers = []
-        lookahead = 0 if exact else scheduler.num_lookahead_tokens
-        now = time.monotonic() if pin_ready else 0.
+        lookahead = 0 if getattr(self, "_exact_reclaim_deficit", False) else scheduler.num_lookahead_tokens
         for rid in selected:
             request = running[rid]
-            record = self.ready[rid]
-            expected = record['tokens']
-            rebuild = self.target_rebuild_inputs(rid, record) if exact else 0
-            if pin_ready and rid != progress and now - record["ready_at"] < self._online_ready_wait:
-                continue
+            expected = self.ready[rid]['tokens']
             if (request.status != RequestStatus.RUNNING or request.is_finished()
                     or request.has_encoder_inputs or request.num_output_placeholders
-                    or request.num_computed_tokens != request.num_tokens - 1 - rebuild
+                    or request.num_computed_tokens != request.num_tokens - 1
                     or request.spec_token_ids != list(expected)):
                 return ()
             tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
-            if tokens != len(expected) + 1 + rebuild:
+            if tokens != len(expected) + 1:
                 return ()
             length = min(request.num_computed_tokens + tokens + lookahead,
                          scheduler.max_model_len)
@@ -1145,7 +1138,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         handoff = blocked_ready_progress_handoff(
             free, claims, offers, margin=self._kv_progress_margin(), progress=progress,
             remaining_output_tokens=pinned.max_tokens - pinned.num_output_tokens,
-            token_budget=token_budget, keep_pinned_ready=pin_ready)
+            token_budget=token_budget)
         if not handoff:
             return ()
 
