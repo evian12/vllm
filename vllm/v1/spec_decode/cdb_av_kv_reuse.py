@@ -1747,6 +1747,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or request.has_encoder_inputs or request.lora_request is not None
                 or count != request.num_prompt_tokens or count <= 0):
             return False
+        if (getattr(self, "_funded_first_draft_prefill", False)
+                and getattr(self, "_staged_first_draft_id", None) is None
+                and not self._first_target_commit
+                and self.target_refill_demand_allows()
+                and self._first_draft_fits(
+                    request, scheduled_verify, first_target_pending=True, prioritize=True)):
+            self._staged_first_draft_quote = request.request_id, count
+            return True
         if post_forward:
             return self._fund_prefill_after_target_commit(request, count, scheduled_verify)
         from dataclasses import replace
@@ -2616,6 +2624,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self.safe_kv_enabled:
             order = self._safe_kv_order()
             first = self.__dict__.pop("_prefill_draft_priority", None)
+            stage_id = getattr(self, "_staged_first_draft_id", None)
+            if first is None and stage_id is not None and stage_id in self._first_target_commit:
+                first = stage_id
             pin = getattr(self, "_kv_progress_request_id", None)
             if first is None:
                 requests.sort(key=lambda request: order[request.request_id])
@@ -2812,6 +2823,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
+        self._funded_first_draft_prefill = is_enabled("CDB_AV_FUNDED_FIRST_DRAFT_PREFILL")
+        if self._funded_first_draft_prefill and (
+                not self._combined_prefill_reclaim or not self._exact_reclaim_deficit
+                or not self.progress_kv_enabled or not self.online_phase_enabled
+                or not self._uses_mixed_prefill):
+            raise ValueError("Staged Prefill requires exact split KV with a real first Draft")
         self._balanced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_BALANCED")
         self._priced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_PRICED")
         self._two_target_order_pricing = is_enabled("CDB_AV_TWO_TARGET_ORDER_PRICING")
@@ -3203,7 +3220,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
-        if getattr(self, "_prefill_draft_handoff", False):
+        stage_id = getattr(self, "_staged_first_draft_id", None)
+        if stage_id is not None and stage_id not in self.s.requests:
+            del self._staged_first_draft_id
+        if (getattr(self, "_prefill_draft_handoff", False)
+                or getattr(self, "_funded_first_draft_prefill", False)):
             for rid in tuple(self._first_target_commit):
                 if rid not in self.s.requests:
                     del self._first_target_commit[rid]
@@ -3235,6 +3256,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        staged = self.__dict__.pop("_staged_first_draft_quote", None)
+        if staged is not None:
+            rid, count = staged
+            if (rid in output.scheduled_spec_decode_tokens
+                    or output.num_scheduled_tokens.get(rid) != count):
+                raise RuntimeError("Staged first Draft lost its actual Target Prefill")
+            self._staged_first_draft_id = rid
+            logger.info("[CDB_FUNDED_FIRST_DRAFT_PREFILL] %s", json.dumps(dict(
+                id=rid, prompt_inputs=count, verify_rows=len(output.scheduled_spec_decode_tokens),
+                at_ns=time.monotonic_ns())))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:
@@ -3325,9 +3356,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
-        if (getattr(self, "_prefill_draft_handoff", False)
+        staged = getattr(self, "_staged_first_draft_id", None) == req.request_id
+        if ((getattr(self, "_prefill_draft_handoff", False) or staged)
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
+            if staged and not req.is_finished():
+                self._prefill_draft_priority = req.request_id
         if getattr(self, "_draft_deadline", None) is not None and generated:
             self._draft_deadline.observe_commit(
                 req.request_id, time.monotonic(), len(drafts or ()), len(generated),
@@ -4192,16 +4226,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
         result=super().rpc(operation,payload)
         if operation == "step" and priced:
             self._priced_step += 1
-        if (operation == "step" and getattr(self, "_prefill_draft_handoff", False)
-                and result.get("forwarded_prefill")):
+        if (operation == "step" and result.get("forwarded_prefill")
+                and (getattr(self, "_prefill_draft_handoff", False)
+                     or getattr(self, "_funded_first_draft_prefill", False))):
             for rid in result["forwarded_prefill"]:
+                staged = getattr(self, "_staged_first_draft_id", None) == rid
+                if staged:
+                    del self._staged_first_draft_id
                 at = self._first_target_commit.pop(rid, None)
                 if at is not None:
                     if priced:
                         self._first_draft_started.setdefault(
                             rid, (self.s.requests[rid].num_tokens, self._priced_step, started))
                     logger.info("[CDB_PREFILL_DRAFT_EXECUTED] %s", json.dumps(dict(
-                        id=rid, first_commit_at_ns=at, window=self.window,
+                        id=rid, first_commit_at_ns=at, window=self.window, staged=staged,
                         at_ns=time.monotonic_ns())))
         if operation == "step" and priced:
             for rid in result.get("newly_completed_req_ids", ()):

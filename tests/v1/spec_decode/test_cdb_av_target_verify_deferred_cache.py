@@ -528,3 +528,37 @@ def test_real_scheduler_fills_an_unnominated_ready_row_only_on_owned_pages(
     assert manager.block_pool.get_num_free_blocks() == free
     q.before_target(result)
     assert set(q.inflight) == set(expected)
+
+
+@pytest.mark.parametrize("available, already_staged, remaining_demand, expected", [
+    (4, False, True, True), (3, False, True, False),
+    (4, True, True, False), (4, False, False, False),
+])
+def test_staged_prefill_relaxes_cohort_only_with_funded_first_draft(
+    available, already_staged, remaining_demand, expected,
+):
+    from vllm.v1.request import RequestStatus
+
+    q, _, _, _, pool = make_queue()
+    q._kv_reservation_policy = "domain_refill"
+    q._exact_reclaim_deficit = q._combined_prefill_reclaim = q._post_forward_reclaim = True
+    q._funded_first_draft_prefill = True
+    q._staged_first_draft_id = "waiting_for_worker" if already_staged else None
+    q._first_target_commit = {}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: available)
+    q.s.max_model_len = 128
+    q.leases, q.carry, q.draft_wait = {}, {}, {}
+    q.target_refill_demand_allows = Mock(return_value=remaining_demand)
+    q._fund_prefill_after_target_commit = Mock(return_value=False)
+    q._safe_kv_claims = lambda head: [KVClaim("pin", 1, 1, 2, 2), KVClaim("head", 0, 0, 5, 5)]
+    head = NS(request_id="head", status=RequestStatus.WAITING, num_computed_tokens=0,
+              num_output_tokens=0, has_encoder_inputs=False, lora_request=None, num_prompt_tokens=32)
+    free_before = pool.get_num_free_blocks()
+    assert q.fund_target_prefill(head, 32, {}) is expected
+    assert not q.rpc.called and pool.get_num_free_blocks() == free_before
+    if expected:
+        assert q._staged_first_draft_quote == ("head", 32)
+        q._fund_prefill_after_target_commit.assert_not_called()
+    else:
+        assert not hasattr(q, "_staged_first_draft_quote")
+        q._fund_prefill_after_target_commit.assert_called_once()
