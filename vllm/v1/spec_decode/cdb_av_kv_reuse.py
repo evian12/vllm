@@ -1943,8 +1943,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         holding = {rid: (computed, owned, limit) for rid, computed, owned, limit in offers}
         if getattr(self, "_exact_reclaim_deficit", False):
             taken = self._price_exact_target_reclaim(short, holding, claims, pin, available_draft)
-            return bool(taken) and self._transfer_target_prefill_pages(
-                head, taken, holding, short, target_free, committed)
+            if not taken:
+                return False
+            return self._transfer_target_prefill_pages(head, taken, holding, short, target_free, committed)
         taken = {}
         heap = []
         now = time.monotonic()
@@ -3573,10 +3574,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
-        if (reason == "prefill_wait" and getattr(self, "_exact_reclaim_deficit", False)
-                and not self._prefill_can_use_target_turn(status, admitted)):
-            emit("p2_prefill_without_work", window=self.window)
-            return None
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
                 and self.s.waiting and all(req.num_output_tokens for req in self.s.running)):
             waiting = self.s.waiting.peek_request()
@@ -3617,29 +3614,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
-
-    def _prefill_can_use_target_turn(self, status, admitted):
-        """Keep backed Draft running when the requested Target turn has no fundable Prefill."""
-        s = self.s
-        if (not s.waiting or any(not req.num_output_tokens for req in s.running)
-                or self.ready or status["ready_req_ids"]):
-            return True
-        if not admitted and not any(
-            rid in self.leases and status["progress"][rid] > 0
-            and s.requests[rid].num_tokens - 1 + status["progress"][rid]
-            < len(self.leases[rid]) * self.block_size
-            for rid in status["active_req_ids"]
-        ):
-            return True
-        request = s.waiting.peek_request()
-        if (request.status != RequestStatus.WAITING or request.num_computed_tokens
-                or request.num_output_tokens or request.has_encoder_inputs
-                or request.lora_request is not None):
-            return True
-        count = min(request.num_prompt_tokens, s.max_num_scheduled_tokens,
-                    s.scheduler_config.long_prefill_token_threshold or request.num_prompt_tokens)
-        needed = (count + self.block_size - 1) // self.block_size
-        return 0 < needed <= s.kv_cache_manager.block_pool.get_num_free_blocks()
 
     def _empty_target_state(self, worker_ready):
         """Compare a real empty schedule against a later state without reserving pages."""

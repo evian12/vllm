@@ -171,31 +171,3 @@ def test_exact_profile_prefill_reclaims_one_page_only_after_settlement(ending_in
     assert pool.get_num_free_blocks() == 3 + int(expected)
     if expected:
         assert q.ready["donor"]["target_rebuild"] == 3
-
-
-@pytest.mark.parametrize("free, ready, next_write, reason", [
-    (3, [], 5, None),
-    (4, [], 5, "prefill_wait"),
-    (3, ["verify"], 5, "prefill_wait"),
-    (3, [], 16, "prefill_wait"),
-])
-def test_only_unfunded_prefill_yields_to_draft_that_has_a_page(
-    monkeypatch, free, ready, next_write, reason,
-):
-    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
-
-    monkeypatch.setattr(PersistentDraftQueue, "online_target_reason", lambda *_: "prefill_wait")
-    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
-    queue._exact_reclaim_deficit = True
-    queue.window, queue.block_size = 1, 16
-    draft = NS(num_tokens=next_write, num_output_tokens=1)
-    head = NS(status=RequestStatus.WAITING, num_computed_tokens=0, num_output_tokens=0,
-              has_encoder_inputs=False, lora_request=None, num_prompt_tokens=64)
-    queue.leases, queue.ready = {"draft": [object()]}, {}
-    queue.s = NS(
-        waiting=NS(peek_request=lambda: head), running=[draft], requests={"draft": draft},
-        max_num_scheduled_tokens=128, scheduler_config=NS(long_prefill_token_threshold=0),
-        kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: free)))
-    status = {"active_req_ids": ["draft"], "ready_req_ids": ready,
-              "progress": {"draft": 1}}
-    assert queue.online_target_reason(status, []) == reason
