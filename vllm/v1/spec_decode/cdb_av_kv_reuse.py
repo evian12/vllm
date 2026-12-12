@@ -82,7 +82,9 @@ class ReuseDraftSession(PersistentDraftSession):
             self.policy == 'hf_confidence'
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
-        self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._draft_boundary_delivery = (
+            os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+            or os.getenv('CDB_AV_EARLY_READY_DRAFT_REFILL') == '1')
         self._report_delivery_draft_width = os.getenv("CDB_AV_ADAPT_DELIVERY_PREFILL_ROWS") == "1"
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
@@ -2828,6 +2830,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._adapt_delivery_prefill_rows and self._delivery_prefill_spare_rows is None:
             raise ValueError('Adaptive Prefill buffer requires a base spare row count')
         self._delivery_draft_width = None
+        self._early_ready_draft_refill = is_enabled('CDB_AV_EARLY_READY_DRAFT_REFILL')
+        if self._early_ready_draft_refill and (
+                not self._adapt_delivery_prefill_rows or self._draft_deadline is None):
+            raise ValueError('Early READY Draft refill requires the adaptive Prefill buffer and service history')
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -3295,6 +3301,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
+        refill = self.__dict__.pop('_early_ready_refill_plan', None)
+        if refill:
+            logger.info('[CDB_EARLY_READY_DRAFT_REFILL_TARGET] %s', json.dumps(dict(
+                window=self.window, planned=refill, actual=list(output.scheduled_spec_decode_tokens),
+                at_ns=time.monotonic_ns())))
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
         if boundary is not None:
             window, priced_step, step, reason = boundary
@@ -3330,7 +3341,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             rows = (len(output.scheduled_spec_decode_tokens)
                     if (getattr(self, "_joint_phase_delivery_shadow", False)
-                        or getattr(self, "_priced_prefill_draft", False))
+                        or getattr(self, "_priced_prefill_draft", False)
+                        or getattr(self, '_early_ready_draft_refill', False))
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
@@ -3882,11 +3894,64 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
+        if (reason is None and not admitted and not status.get('prefill_pending')
+                and getattr(self, '_early_ready_draft_refill', False)
+                and self._early_ready_refill_is_faster(status)):
+            reason = 'early_ready_draft_refill'
         if (getattr(self, "_joint_draft_boundary_shadow", False)
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def _early_ready_refill_is_faster(self, status):
+        """Price a short Verify against continuing a narrow Draft window."""
+        active = status.get('delivery_active') or {}
+        capacity = self.s.max_num_running_reqs
+        if not 0 < len(active) <= capacity - 2:
+            return False
+        counts = status['progress']
+        fresh = {rid: counts[rid] for rid in status['ready_req_ids']}
+        if len(self.ready) + len(fresh) < 2 or not self._complete_domain_reservations_fit():
+            return False
+        history = self._draft_deadline
+        if history.draft_step_s is None:
+            return False
+        budget = self.s.max_num_scheduled_tokens
+        verify = self._durable_verify_batch((*self.ready, *fresh), budget, worker_ready=fresh)
+        if not 2 <= len(verify) < capacity:
+            return False
+        continuing = 0
+        for rid in verify:
+            request = self.s.requests[rid]
+            k = fresh[rid] if rid in fresh else len(self.ready[rid]['tokens'])
+            continuing += request.max_tokens - request.num_output_tokens > k + 1
+        open_rows = min(continuing, capacity-len(active))
+        if not open_rows:
+            return False
+        times = history.target_seconds_by_rows
+        split = (times.get(len(verify)), times.get(len(active)))
+        together = times.get(min(capacity, len(verify) + len(active)))
+        if any(cost is None for cost in split) or together is None:
+            return False
+        future = []
+        for rid, (cap, position) in active.items():
+            previous = history.last_commit.get(rid)
+            if previous is None or rid not in self.leases:
+                return False
+            steps = max(1, min(cap, previous[1]) - counts[rid])
+            if (position + steps > len(self.leases[rid]) * self.block_size
+                    or (status['remaining_steps'] is not None and steps > status['remaining_steps'])):
+                return False
+            future.append(steps)
+        draft_saved = min(future) * history.draft_step_s * open_rows / capacity
+        if draft_saved <= max(0., sum(split) - together):
+            return False
+        self._early_ready_refill_plan = tuple(verify)
+        logger.info('[CDB_EARLY_READY_DRAFT_REFILL] %s', json.dumps(dict(
+            window=self.window, planned=verify, draft_rows=len(active), next_rows=open_rows,
+            estimated_draft_saving=draft_saved, estimated_target_cost=sum(split) - together)))
+        return True
 
     def _empty_target_state(self, worker_ready):
         """Compare a real empty schedule against a later state without reserving pages."""

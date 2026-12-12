@@ -515,3 +515,27 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     queue._can_continue_after_empty_target = Mock(return_value=True)
     assert queue.online_target_reason({}, []) == expected
     assert queue._can_continue_after_empty_target.called == (expected is None)
+
+
+@pytest.mark.parametrize('fault', [None, 'no_owned_input', 'unreserved', 'terminal_peers',
+                                  'expensive_target', 'only_one_ready', 'too_short'])
+def test_early_ready_refill_pays_for_an_extra_target_dispatch(fault):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.block_size = 8, 16
+    q.s = NS(max_num_scheduled_tokens=128, max_num_running_reqs=4,
+             requests={rid: NS(max_tokens=14 if fault == 'terminal_peers' else 60,
+                               num_output_tokens=10) for rid in ('r', 's')})
+    q.ready = {'r': {'tokens': [1, 2, 3]}}
+    q.leases = {'x': [object()], 'y': [object()]}
+    q._complete_domain_reservations_fit = Mock(return_value=fault != 'unreserved')
+    q._durable_verify_batch = Mock(return_value=['r'] if fault == 'only_one_ready' else ['r', 's'])
+    q._draft_deadline = DraftDeadline('priced', .05, objective='joint')
+    q._draft_deadline.draft_step_s = .001 if fault == 'too_short' else .006
+    q._draft_deadline.target_seconds_by_rows = {2: .020 if fault == 'expensive_target' else .009, 4: .014}
+    q._draft_deadline.last_commit = {'x': (0., 7), 'y': (0., 8)}
+    status = {'ready_req_ids': ['s'], 'progress': {'s': 3, 'x': 2, 'y': 2},
+              'delivery_active': {'x': (8, 15 if fault == 'no_owned_input' else 10), 'y': (8, 9)},
+              'remaining_steps': None}
+    assert q._early_ready_refill_is_faster(status) is (fault is None)
+    if fault is None:
+        assert q._early_ready_refill_plan == ('r', 's')
