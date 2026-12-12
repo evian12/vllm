@@ -1031,6 +1031,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
             margin=self._kv_progress_margin())
 
+    def _has_delivery_slack_for_successor(self, resident_limit):
+        """Open one paced Prefill slot only if every live stream can afford it."""
+        budget = getattr(self, "_delivery_slack_tpot_s", None)
+        if budget is None or len(self.s.running) != resident_limit or not self.s.waiting:
+            return False
+        target_time = self._draft_deadline.target_s
+        if target_time is None:
+            return False
+        now = time.monotonic()
+        head = self.s.waiting.peek_request()
+        smallest_slack = float("inf")
+        for request in self.s.running:
+            delivery = self._delivery_last_batch.get(request.request_id)
+            if delivery is None or not request.num_output_tokens:
+                return False
+            committed, output_tokens = delivery
+            remaining = budget * output_tokens - (now - committed)
+            if remaining < target_time:
+                return False
+            smallest_slack = min(smallest_slack, remaining)
+        self._delivery_slack_offer = (self.target_epoch, head.request_id, smallest_slack, target_time)
+        return True
+
     def _delivery_prefill_buffer_full(self, fully_reserved=None):
         """Spend a Target row on Prefill only while the service buffer needs it."""
         spare = getattr(self, '_delivery_prefill_spare_rows', None)
@@ -1047,7 +1070,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if fully_reserved is None:
             fully_reserved = self._complete_domain_reservations_fit()
         if fully_reserved or not getattr(self, "_cap_pressured_delivery_prefill", False):
-            return fully_reserved
+            return fully_reserved and not self._has_delivery_slack_for_successor(capacity + spare)
 
         # Keep one staged successor when the four physical lanes are busy.
         spare = max(1, spare)
@@ -1059,6 +1082,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pin = getattr(self, "_kv_progress_request_id", None)
         if not any(request.request_id == pin and request.num_output_tokens
                    and not request.is_finished() for request in self.s.running):
+            return False
+        if self._has_delivery_slack_for_successor(capacity + spare):
             return False
         if self.s.waiting:
             head = self.s.waiting.peek_request().request_id
@@ -2856,6 +2881,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._cap_pressured_delivery_prefill and not self._adapt_delivery_prefill_rows:
             raise ValueError("Pressure delivery cap requires actual Draft width feedback")
         self._last_pressure_cap_head = None
+        self._delivery_slack_tpot_s = None
+        self._delivery_last_batch = {}
+        if os.getenv("CDB_AV_DELIVERY_SLACK_STRICT_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            self._delivery_slack_tpot_s = online_wait_seconds("CDB_AV_DELIVERY_SLACK_STRICT_MS", 0)
+            if (not self._delivery_slack_tpot_s or not self._cap_pressured_delivery_prefill
+                    or self._draft_deadline is None):
+                raise ValueError("Delivery slack requires a positive TPOT budget, delivery cap and time history")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -3243,6 +3277,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def reconcile(self):
         super().reconcile()
+        if getattr(self, "_delivery_slack_tpot_s", None) is not None:
+            for rid in self._delivery_last_batch.keys() - self.s.requests.keys():
+                del self._delivery_last_batch[rid]
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
@@ -3314,6 +3351,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        delivery_offer = self.__dict__.pop("_delivery_slack_offer", None)
+        if delivery_offer is not None:
+            epoch, head, slack, target_time = delivery_offer
+            if (epoch + 1 == self.target_epoch
+                    and any(req.req_id == head for req in output.scheduled_new_reqs)):
+                logger.info("[CDB_DELIVERY_SLACK_PREFILL] %s", json.dumps(dict(
+                    id=head, epoch=epoch, slack_s=slack, target_cost_s=target_time,
+                    verify_rows=len(output.scheduled_spec_decode_tokens), at_ns=time.monotonic_ns())))
         backfill = self.__dict__.pop('_target_ready_backfill', ())
         if backfill:
             extra = [rid for rid in backfill if rid in output.scheduled_spec_decode_tokens]
@@ -3406,6 +3451,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            if getattr(self, "_delivery_slack_tpot_s", None) is not None:
+                self._delivery_last_batch[req.request_id] = time.monotonic(), len(generated)
             self._draft_deadline.observe_commit(
                 req.request_id, time.monotonic(), len(drafts or ()), len(generated),
             )

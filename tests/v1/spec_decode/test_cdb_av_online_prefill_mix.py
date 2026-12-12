@@ -125,3 +125,38 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
+
+
+@pytest.mark.parametrize("case, offered", [
+    ("full_cadence", True), ("aged_peer", False), ("no_history", False),
+    ("one_token_not_enough", False), ("no_measured_cost", False),
+    ("already_extra_resident", False), ("no_waiter", False), ("disabled", False),
+])
+def test_paced_prefill_uses_one_successor_only_when_all_live_streams_have_slack(
+    monkeypatch, case, offered,
+):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._delivery_slack_tpot_s = None if case == "disabled" else .020
+    q._draft_deadline = NS(target_s=None if case == "no_measured_cost" else .010)
+    q.target_epoch = 42
+    q._delivery_last_batch = {"keep": (9.99, 2), "peer": (9.97, 3)}
+    if case == "aged_peer":
+        q._delivery_last_batch["peer"] = (9.94, 3)
+    if case == "no_history":
+        del q._delivery_last_batch["peer"]
+    if case == "one_token_not_enough":
+        q._delivery_last_batch["peer"] = (9.97, 1)
+    rows = [NS(request_id=rid, num_output_tokens=10) for rid in ("keep", "peer")]
+    if case == "already_extra_resident":
+        rows.append(NS(request_id="beyond", num_output_tokens=1))
+    q.s = NS(running=rows,
+             waiting=None if case == "no_waiter" else NS(peek_request=lambda: NS(request_id="head")))
+    assert q._has_delivery_slack_for_successor(2) is offered
+    if offered:
+        epoch, rid, remaining, cost = q._delivery_slack_offer
+        assert (epoch, rid) == (42, "head")
+        assert remaining == pytest.approx(.030)
+        assert cost == .010
