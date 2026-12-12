@@ -1221,7 +1221,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
              winner=winner, selected=handoff)
         return handoff
 
-    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False):
+    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False,
+                            funded_idle_row=False):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
         if not self.s.waiting or token_budget is None:
             return False
@@ -1246,7 +1247,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # The scheduler repeats the safety test against the actual live allocation.
         if not self.target_allocation_fits_kv(
                 request, prompt_tokens, computed=0, lookahead=0,
-                require_complete_reservation=True):
+                require_complete_reservation=not funded_idle_row):
             return False
         if not getattr(self, "_prefill_draft_handoff", False) or request.max_tokens <= 1:
             return True
@@ -2246,6 +2247,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def note_target_pages_available(self, free_before, verify_ids=()):
         self._target_forward_settled_ns = time.monotonic_ns()
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        if getattr(self, "_settled_finish_refill", False):
+            self.__dict__.pop("_settled_finish_release", None)
+            if free_after > free_before and self.s.waiting:
+                ended = tuple(rid for rid in verify_ids if rid not in self.s.requests)
+                if ended:
+                    self._settled_finish_release = (
+                        self.target_epoch, self.s.waiting.peek_request().request_id, ended,
+                        free_after - free_before, self._target_forward_settled_ns,
+                    )
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns, "physical_release"
         if getattr(self, '_exact_reclaim_deficit', False) and len(verify_ids) == 1:
@@ -2856,6 +2866,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._cap_pressured_delivery_prefill and not self._adapt_delivery_prefill_rows:
             raise ValueError("Pressure delivery cap requires actual Draft width feedback")
         self._last_pressure_cap_head = None
+        self._settled_finish_refill = is_enabled("CDB_AV_SETTLED_FINISH_REFILL")
+        if self._settled_finish_refill and (
+                not self._cap_pressured_delivery_prefill or not self._online_mix_waiting_prefill
+                or not is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")):
+            raise ValueError("Settled finish refill requires online Target mixing and delivery pacing")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -3314,6 +3329,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        finish_mix = self.__dict__.pop("_settled_finish_mix", None)
+        if finish_mix is not None:
+            head, planned, ended, released, settled_at = finish_mix
+            verify = tuple(output.scheduled_spec_decode_tokens)
+            prefill = [request.req_id for request in output.scheduled_new_reqs]
+            logger.info("[CDB_SETTLED_FINISH_REFILL] %s", json.dumps(dict(
+                id=head, finished=ended, released_pages=released, verify=verify,
+                prefill=prefill, planned=planned,
+                matched=head in prefill and set(verify) == set(planned),
+                settled_at_ns=settled_at, dispatch_at_ns=time.monotonic_ns())))
         backfill = self.__dict__.pop('_target_ready_backfill', ())
         if backfill:
             extra = [rid for rid in backfill if rid in output.scheduled_spec_decode_tokens]
@@ -4046,9 +4071,42 @@ class ReuseDraftQueue(PersistentDraftQueue):
             planned.append(rid)
         return planned
 
+    def _refill_mixed_target_after_finish(self, release):
+        """Continue Target once when a real release funds a vacant mixed row."""
+        s = self.s
+        epoch, head, ended, released, settled_at = release
+        if (epoch != self.target_epoch or not s.waiting or not self.ready
+                or s.waiting.peek_request().request_id != head
+                or len(self.ready) >= s.max_num_running_reqs):
+            return False
+        budget = s.max_num_scheduled_tokens
+        planned = self._durable_verify_batch(self.ready, budget)
+        if len(planned) != len(self.ready):
+            return False
+        # No selected Verify may spend the pages that fund this Prefill.
+        for rid in planned:
+            request = s.requests[rid]
+            work = len(self.ready[rid]["tokens"]) + 1 + self.target_rebuild_inputs(rid, self.ready[rid])
+            held, = s.kv_cache_manager.coordinator.get_blocks(rid)
+            if request.num_computed_tokens + work > len(held) * self.block_size:
+                return False
+        occupied = self.leases.keys() | self.inflight.keys() | self.draft_wait.keys()
+        request = s.waiting.peek_request()
+        threshold = s.scheduler_config.long_prefill_token_threshold
+        if (threshold and request.num_prompt_tokens > threshold
+                or not self.online_prefill_fits(planned, occupied, budget, funded_idle_row=True)
+                or (request.max_tokens > 1 and not self._first_draft_fits(
+                    request, planned, first_target_pending=True))):
+            return False
+        self._settled_finish_mix = head, tuple(planned), ended, released, settled_at
+        return True
+
     def online_continue_target(self):
         joint = getattr(self, "_joint_reclaim_batch", False)
         normal = False if joint else super().online_continue_target()
+        release = self.__dict__.pop("_settled_finish_release", None)
+        if release is not None and not normal and self._refill_mixed_target_after_finish(release):
+            return True
         if not getattr(self, "_coordinate_verify_recovery", False):
             return normal
         notification = getattr(self, "_target_release_at", None)

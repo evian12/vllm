@@ -125,3 +125,46 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
+
+
+@pytest.mark.parametrize("case, continued", [
+    ("actual_release", True), ("no_release", False), ("not_finished", False),
+    ("head_replaced", False), ("full_batch", False), ("needs_target_page", False),
+    ("first_draft_denied", False), ("no_ready", False), ("whole_prompt_denied", False),
+])
+def test_finish_refill_uses_actual_pages_in_a_vacant_verify_row(case, continued):
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    head = NS(request_id="head", num_prompt_tokens=32, max_tokens=16)
+    ready = NS(request_id="ready", num_computed_tokens=13 if case != "needs_target_page" else 15)
+    release = 4 if case != "no_release" else 0
+    requests = {"ready": ready, "head": head}
+    if case == "not_finished":
+        requests["finished"] = NS()
+    manager = NS(block_pool=NS(get_num_free_blocks=lambda: 8 + release),
+                 coordinator=NS(get_blocks=lambda rid: ([object()],)))
+    waiting = [head]
+    q.s = NS(requests=requests, waiting=NS(peek_request=lambda: waiting[0]),
+             max_num_running_reqs=4 if case != "full_batch" else 1,
+             max_num_scheduled_tokens=64, kv_cache_manager=manager,
+             scheduler_config=NS(long_prefill_token_threshold=16 if case == "whole_prompt_denied" else 0))
+    q._settled_finish_refill = True
+    q.target_epoch = 3
+    q.block_size = 16
+    q.ready = {"ready": {"tokens": [2]}} if case != "no_ready" else {}
+    q.leases, q.inflight, q.draft_wait, q._target_page_wait = {}, {}, {}, {}
+    q._online_target_verify_rows = 0
+    q._durable_verify_batch = lambda ready, budget: list(ready)
+    q.online_prefill_fits = lambda *args, **kwargs: kwargs == {"funded_idle_row": True}
+    q._first_draft_fits = lambda *args, **kwargs: case != "first_draft_denied"
+
+    q.note_target_pages_available(8, ["finished"])
+    if case == "head_replaced":
+        waiting[0] = NS(request_id="later")
+    assert q.online_continue_target() is continued
+    assert not q.online_continue_target()
+    if continued:
+        assert q._settled_finish_mix[:4] == ("head", ("ready",), ("finished",), 4)
+    else:
+        assert "_settled_finish_mix" not in q.__dict__
