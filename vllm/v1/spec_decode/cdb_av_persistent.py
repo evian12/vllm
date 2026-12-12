@@ -382,7 +382,41 @@ def trim_target_suffix_for_prefill(runner, payload):
     return ack
 
 
+def detach_finished_prompt_page(runner, payload):
+    """Retire the finished request's mapping without modifying its prompt KV."""
+    import torch
+
+    ack = dict(serial=payload["serial"], request=payload["request"], page=payload["page"])
+    if getattr(runner, "_cdb_last_prompt_detach", None) == (payload, ack):
+        return ack
+    rid, block = payload["request"], payload["page"]
+    state = runner.requests.get(rid)
+    tokens = payload["tokens"]
+    if (state is None or state.prompt_token_ids is None
+            or tuple(state.prompt_token_ids[:len(tokens)]) != tuple(tokens)
+            or len(state.block_ids) != 1 or not state.block_ids[0]
+            or state.block_ids[0][0] != block):
+        return {"declined": True, "serial": payload["serial"]}
+    index = runner.input_batch.req_id_to_index.get(rid)
+    if index is not None:
+        table, = runner.input_batch.block_table.block_tables
+        expected = state.block_ids[0]
+        if (table.use_hybrid_blocks or table.num_blocks_per_row[index] != len(expected)
+                or table.block_table.np[index, 0] != block):
+            return {"declined": True, "serial": payload["serial"]}
+    torch.cuda.synchronize()
+    if index is not None:
+        table.block_table.np[index, 0] = 0
+        table.commit_block_table(runner.input_batch.num_reqs)
+        torch.cuda.synchronize()
+    state.block_ids[0][0] = 0
+    runner._cdb_last_prompt_detach = (payload, ack)
+    return ack
+
+
 def worker_rpc(runner, operation, payload):
+    if operation == 'p2_detach_finished_prompt_page':
+        return detach_finished_prompt_page(runner, payload)
     if operation == 'p2_trim_target_suffix_for_prefill':
         return trim_target_suffix_for_prefill(runner, payload)
     if operation == 'p2_kv_domains':

@@ -875,16 +875,27 @@ class Scheduler(SchedulerInterface):
                     self.encoder_cache_manager.free(request)
                     break
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
+                new_blocks = None
+                if (getattr(p2, "exclusive_target_prompt_pages", False)
+                        and request.status == RequestStatus.WAITING and not cdb_funded
+                        and not (num_computed_tokens or num_encoder_tokens or effective_lookahead_tokens
+                                 or request.num_output_tokens or load_kv_async)
+                        and num_new_tokens == request.num_prompt_tokens):
+                    new_blocks, reused = p2.allocate_target_prefill_from_prompt_page(request, num_new_tokens)
+                    if new_blocks is not None:
+                        num_new_tokens -= reused
+                        num_computed_tokens += reused
+                if new_blocks is None:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                    )
 
                 if new_blocks is None:
                     if cdb_funded:
@@ -1579,7 +1590,11 @@ class Scheduler(SchedulerInterface):
                 if finished:
                     if cdb_epoch_trace:
                         self._cdb_epoch_registry.remove(req_id)
+                    prompt_page = (p2.detach_finished_target_prompt_page(request)
+                                   if getattr(p2, "exclusive_target_prompt_pages", False) else None)
                     kv_transfer_params = self._free_request(request)
+                    if prompt_page is not None:
+                        p2.remember_released_target_prompt_page(prompt_page)
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -2286,6 +2301,10 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        p2 = getattr(self, "_cdb_p2", None)
+        if getattr(p2, "exclusive_target_prompt_pages", False):
+            p2.clear_exclusive_target_prompt_pages()
+
         if reset_running_requests:
             # CDB-AV: release persistent Draft state before native
             # Scheduler preemption.

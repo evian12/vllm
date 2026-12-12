@@ -164,6 +164,8 @@ class BlockPool:
         # list of free blocks (including eviction candidates when caching is
         # enabled).
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        self.cdb_released_target_tags: dict[int, object] = {}
+        self.cdb_preferred_target_block: KVCacheBlock | None = None
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
@@ -311,7 +313,16 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        preferred = self.cdb_preferred_target_block
+        if preferred is not None and num_blocks:
+            self.cdb_preferred_target_block = None
+            self.free_block_queue.remove(preferred)
+            ret = [preferred, *self.free_block_queue.popleft_n(num_blocks - 1)]
+        else:
+            ret = self.free_block_queue.popleft_n(num_blocks)
+        if self.cdb_released_target_tags:
+            for block in ret:
+                self.cdb_released_target_tags.pop(block.block_id, None)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -382,6 +393,7 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0 and not block.is_null:
                 self.free_block_queue.remove(block)
+                self.cdb_released_target_tags.pop(block.block_id, None)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
