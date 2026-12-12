@@ -194,3 +194,34 @@ def test_GPU_model_replacement_uses_new_backbone(monkeypatch):
     assert session.p._cdb_decode_graphs[key] is not old_entry
     assert not torch.equal(output, first)
     assert old_model is not session.p.model
+
+
+def test_full_draft_graph_pool_follows_storage_epoch_and_replay_stream(cpu_capture, monkeypatch):
+    session, cad = session_and_metadata()
+    session.policy = "hf_confidence"
+    session.p.vllm_config.scheduler_config = NS(async_scheduling=False)
+    monkeypatch.setenv("CDB_AV_PERSISTENT", "1")
+    monkeypatch.setenv("CDB_AV_DRAFT_GRAPH_SHARED_POOL", "1")
+    monkeypatch.setenv("CDB_EXPERIMENT_DRAFT_FULL_GRAPH", "1")
+    stream = NS(cuda_stream=12)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    handle = Mock(side_effect=[(1, 1), (1, 2)])
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", handle)
+    capture = Mock(side_effect=lambda graph, pool=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", capture)
+
+    session._decode_graph_forward(cad, 1, (1, 16))
+    session._decode_graph_forward(cad, 1, (1, 32))
+    assert [call.kwargs["pool"] for call in capture.call_args_list] == [(1, 1), (1, 1)]
+    assert handle.call_count == 1
+
+    stream.cuda_stream = 21
+    session._decode_graph_forward(cad, 1, (1, 16))
+    assert capture.call_args.kwargs == {}
+    assert session.p._cdb_decode_graphs[(1, 16)]["pool_stream"] is None
+    assert session.p._cdb_decode_graphs[(1, 32)]["pool_stream"] == 12
+
+    session.p.model = TinyModel(30, "cpu")
+    session._decode_graph_forward(cad, 1, (1, 16))
+    assert capture.call_args.kwargs["pool"] == (1, 2)
+    assert handle.call_count == 2
