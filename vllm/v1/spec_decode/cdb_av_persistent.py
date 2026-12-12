@@ -1379,6 +1379,9 @@ class PersistentDraftQueue:
         progress = getattr(self, "_kv_progress_request_id", None)
         rid = progress if progress in self.ready else next(iter(self.ready))
         record = self.ready[rid]
+        if getattr(self, "_exact_reclaim_deficit", False):
+            work = len(record["tokens"]) + 1 + self.target_rebuild_inputs(rid, record)
+            return self.target_allocation_fits_kv(self.s.requests[rid], work, lookahead=0)
         return self.target_allocation_fits_kv(
             self.s.requests[rid], len(record["tokens"]) + 1)
 

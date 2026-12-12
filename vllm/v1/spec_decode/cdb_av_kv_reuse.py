@@ -1115,6 +1115,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = self._safe_kv_claims()
         by_id = {claim.request_id: claim for claim in claims}
         offers = []
+        lookahead = 0 if getattr(self, "_exact_reclaim_deficit", False) else scheduler.num_lookahead_tokens
         for rid in selected:
             request = running[rid]
             expected = self.ready[rid]['tokens']
@@ -1126,7 +1127,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
             if tokens != len(expected) + 1:
                 return ()
-            length = min(request.num_computed_tokens + tokens + scheduler.num_lookahead_tokens,
+            length = min(request.num_computed_tokens + tokens + lookahead,
                          scheduler.max_model_len)
             pages = (length + self.block_size - 1) // self.block_size
             offers.append(ReadyVerifyGrowth(rid, tokens, max(0, pages - by_id[rid].target),
@@ -1565,6 +1566,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise RuntimeError('KV candidate request identity mismatch')
             requests.append(candidate)
         claims = []
+        lookahead = self.s.num_lookahead_tokens
+        # READY Verify uses its actual candidate query without lookahead.
+        # Ordinary Target work may use lookahead, without a candidate query.
+        target_extra = (max(self.max_k, lookahead) if getattr(self, "_exact_reclaim_deficit", False)
+                        else self.max_k + lookahead)
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
@@ -1573,7 +1579,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
             claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
+                                  pages(end + target_extra),
                                   pages(end+self.max_k)))
         return claims
 
@@ -2398,6 +2404,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
+        if getattr(self, "_exact_reclaim_deficit", False) and pages > claim.max_target:
+            return False
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import (
                 complete_reservations_fit, progress_after_growth,

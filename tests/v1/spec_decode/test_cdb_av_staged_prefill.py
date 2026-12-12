@@ -203,3 +203,30 @@ def test_one_real_page_can_widen_a_backed_decode_with_separate_target_verifies()
                                         packed_decode=True)
     assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers,
                                         **(args | {"budget": 5}), packed_decode=True)
+
+
+def test_exact_target_claim_does_not_add_prefill_lookahead_to_verify_suffix():
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.block_size, queue.max_k = 16, 8
+    requests = [NS(request_id="pin", num_prompt_tokens=552, max_tokens=2048),
+                NS(request_id="next", num_prompt_tokens=32, max_tokens=128),
+                NS(request_id="donor", num_prompt_tokens=32, max_tokens=128)]
+    holdings = {"pin": 163, "next": 9, "donor": 9}
+    queue.s = NS(running=requests, max_model_len=4096, num_lookahead_tokens=8,
+                 kv_cache_manager=NS(get_blocks=lambda rid: NS(blocks=(range(holdings[rid]),))))
+    queue.leases, queue.cached_leases = {"pin": range(163), "next": range(9), "donor": range(9)}, {}
+    offers = [(ReadySuffix("donor", 9, 1, 130), 1, 132)]
+    args = dict(block=16, progress="pin", target_growth=1, budget=40, capacity=4)
+
+    old = queue._safe_kv_claims()
+    assert old[0] == KVClaim("pin", 163, 163, 164, 163)
+    assert not exact_draft_funding_plan((2, 0), old, "next", 1, offers, **args)
+
+    queue._exact_reclaim_deficit = True
+    actual = queue._safe_kv_claims()
+    assert actual[0] == KVClaim("pin", 163, 163, 163, 163)
+    assert exact_draft_funding_plan((2, 0), actual, "next", 1, offers, **args) == (("donor", 8),)
