@@ -617,8 +617,29 @@ def test_terminal_verify_refill_needs_a_real_final_row_and_draft_demand(
         assert not q.prefill_can_join_terminal_verify(request, verify)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_real_scheduler_prefills_with_a_verified_terminal_peer(tmp_path, enabled):
+@pytest.mark.parametrize('remaining, proposals, history, last, expected', [
+    (1, 1, None, 0, True),
+    (2, 2, (3, 12, 12), 3, True),
+    (3, 4, (3, 12, 12), 3, True),
+    (3, 1, (3, 12, 12), 3, False),
+    (3, 4, (2, 7, 8), 3, False),
+    (3, 4, (3, 10, 5), 3, False),
+    (3, 4, (3, 12, 12), 2, False),
+    (4, 8, (3, 12, 12), 4, False),
+])
+def test_near_terminal_verify_uses_real_accepted_tokens(remaining, proposals, history, last, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(requests={'peer': NS(max_tokens=16, num_output_tokens=16-remaining,
+                                 num_output_placeholders=0)})
+    if history:
+        q._draft_deadline = NS(service={'peer': history}, last_delivery={'peer': (1, last)})
+    assert q._verify_peer_finishes_soon('peer', proposals) is expected
+
+
+@pytest.mark.parametrize("enabled, remaining, expected", [
+    (False, 1, False), (True, 1, True), (True, 2, True), (True, 3, True),
+])
+def test_real_scheduler_prefills_with_a_verified_terminal_peer(tmp_path, enabled, remaining, expected):
     from transformers import OPTConfig
 
     from tests.v1.core.utils import create_requests, create_scheduler
@@ -646,7 +667,15 @@ def test_real_scheduler_prefills_with_a_verified_terminal_peer(tmp_path, enabled
     done, = create_requests(num_requests=1, num_tokens=16, max_tokens=4, req_ids=['done'])
     head, = create_requests(num_requests=1, num_tokens=16, max_tokens=24, req_ids=['head'])
     assert manager.allocate_slots(done, 32) is not None
-    done.append_output_token_ids([90, 91, 92])
+    done.append_output_token_ids([90, 91, 92][:4-remaining])
+    if remaining > 1:
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+        deadline = DraftDeadline('shadow', .040, objective='joint')
+        deadline.service['done'] = (4, 16, 20)
+        deadline.last_delivery['done'] = (1, 4)
+        q._draft_deadline = deadline
+
     done.num_computed_tokens = done.num_tokens - 1
     done.status = RequestStatus.RUNNING
     tokens = [93, 94]
@@ -659,8 +688,8 @@ def test_real_scheduler_prefills_with_a_verified_terminal_peer(tmp_path, enabled
     scheduler.add_request(head)
     result = scheduler.schedule()
     assert result.scheduled_spec_decode_tokens == {'done': tokens} and not result.preempted_req_ids
-    assert ('head' in result.num_scheduled_tokens) is enabled
-    if enabled:
+    assert ('head' in result.num_scheduled_tokens) is expected
+    if expected:
         assert result.num_scheduled_tokens['head'] == 16
         assert [row.req_id for row in result.scheduled_new_reqs] == ['head']
     q.before_target(result)

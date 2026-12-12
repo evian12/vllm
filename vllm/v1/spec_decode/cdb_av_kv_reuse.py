@@ -1061,19 +1061,36 @@ class ReuseDraftQueue(PersistentDraftQueue):
             fully_reserved=fully_reserved)
 
     def prefill_can_join_terminal_verify(self, request, verify):
-        """Use a spare execution row while a scheduled Verify delivers its last token."""
+        """Use a spare execution row alongside a scheduled Verify near completion."""
         if (not verify or getattr(self, "_terminal_prefill_offer", None) is not None
                 or request.status != RequestStatus.WAITING
                 or request.num_output_tokens or request.has_encoder_inputs or request.lora_request is not None
                 or not self._delivery_prefill_buffer_full()):
             return False
-        terminal = tuple(rid for rid in verify
-                         if (self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens == 1
-                             and not self.s.requests[rid].num_output_placeholders))
+        terminal = tuple(rid for rid, proposals in verify.items()
+                         if self._verify_peer_finishes_soon(rid, len(proposals)))
         if not terminal or not self.target_refill_demand_allows(terminal_row=True):
             return False
         self._terminal_prefill_offer = request.request_id, terminal
         return True
+
+    def _verify_peer_finishes_soon(self, rid, proposals):
+        request = self.s.requests[rid]
+        remaining = request.max_tokens - request.num_output_tokens
+        if request.num_output_placeholders or not 1 <= remaining <= 3:
+            return False
+        if remaining == 1:
+            return True
+
+        # A predicted finish only prices the extra row. The allocator still
+        # funds both requests with the pages available before this Verify.
+        deadline = getattr(self, "_draft_deadline", None)
+        if deadline is None or proposals + 1 < remaining:
+            return False
+        delivery = deadline.last_delivery.get(rid)
+        calls, drafted, generated = deadline.service.get(rid, (0, 0, 0))
+        return (delivery is not None and delivery[1] >= remaining and calls >= 3
+                and drafted > 0 and (generated - calls) * proposals >= (remaining - 1) * drafted)
 
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
@@ -3297,6 +3314,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if rid in output.num_scheduled_tokens and rid not in output.scheduled_spec_decode_tokens:
                 logger.info("[CDB_TERMINAL_VERIFY_PREFILL] %s", json.dumps(dict(
                     id=rid, terminal_verify=terminal, verify_rows=len(output.scheduled_spec_decode_tokens),
+                    peer_remaining={
+                        peer: self.s.requests[peer].max_tokens - self.s.requests[peer].num_output_tokens
+                        for peer in terminal},
+
                     at_ns=time.monotonic_ns())))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
