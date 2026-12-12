@@ -2842,6 +2842,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
+        self._ready_witness_one_forward = is_enabled("CDB_AV_READY_WITNESS_ONE_FORWARD")
+        if self._ready_witness_one_forward and (
+                not self._exact_reclaim_deficit or not self._draft_on_demand
+                or not self.online_phase_enabled):
+            raise ValueError("Ready witness slot requires online, on-demand exact execution")
         spare = os.getenv('CDB_AV_DELIVERY_PREFILL_SPARE_ROWS')
         self._delivery_prefill_spare_rows = None if spare is None else int(spare)
         if self._delivery_prefill_spare_rows is not None and (
@@ -3501,6 +3506,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return rid
         return None
 
+    def _can_finish_on_ready_witness_slot(self, request, pin, prefill_cost):
+        """The borrower returns a vacant Draft row on its first backed Forward."""
+        if not 1 <= prefill_cost <= 2:
+            return False
+        s = self.s
+        rid = request.request_id
+        # Verify both rows without charging a physical page to either pool.
+        # The normal Target selector must still run after the Worker ACK.
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        ready = self.ready[pin]
+        owner = s.requests[pin]
+        pin_work = 1 + len(ready["tokens"])
+        if (self.target_rebuild_inputs(pin, ready) or self._verify_cache_debt.get(rid)
+                or request.num_computed_tokens + 2 > claims[rid].target * self.block_size
+                or owner.num_computed_tokens + pin_work > claims[pin].target * self.block_size
+                or request.num_computed_tokens + 2 >= s.max_model_len
+                or pin_work + 2 > s.max_num_scheduled_tokens):
+            return False
+        return any(
+            position < len(blocks) * self.block_size
+            for _, _, position, blocks in self._draft_decode_page_positions()
+        )
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
@@ -3515,6 +3543,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ordered = self._order_draft_reclaim_receivers(ordered, refill_progress)
         active = getattr(self, '_draft_admission_active_ids', getattr(self, 'carry', {}))
         ready_pin_peer = self._next_ready_peer_for_pinned_slot(refill_progress, active) if ordered else None
+        available_witness_slot = (
+            getattr(self, '_ready_witness_one_forward', False)
+            and ready_pin_peer is None and refill_progress in self.ready
+            and len(self.ready) + 1 <= self.s.max_num_running_reqs
+            and len(active) == self.s.max_num_running_reqs - 1
+            and not getattr(self, '_draft_prefill_pending', False)
+        )
         for req in ordered:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -3525,13 +3560,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or not self.has_confirmed_draft_context(req)):continue
             lends_ready_slot = (ready_pin_peer is not None
                                 and len(active) + len(plans) == self.s.max_num_running_reqs - 1)
+            returns_own_slot = False
             if self.progress_kv_enabled:
                 from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
                 if not can_refill_with_progress(
                         self.s.max_num_running_reqs, active,
                         [plan['req_id'] for plan in plans], rid,
                         progress=None if lends_ready_slot else refill_progress):
-                    continue
+                    if not available_witness_slot or plans:
+                        continue
+                    returns_own_slot = True
             reason = self.unsupported_reason(req)
             if reason is not None:
                 emit(
@@ -3648,11 +3686,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             n = (necessary_inputs + self.block_size - 1) // self.block_size
             extra = max(0, n - len(cached))
             alloc_floor = extra + (n if audit else 0) + self._kv_progress_margin()
+            if returns_own_slot:
+                if (extra or not on_demand or charge != prefill_cost
+                        or not self._can_finish_on_ready_witness_slot(
+                            req, refill_progress, prefill_cost)):
+                    continue
+                cap, k_source = 1, 'ready_witness_draft_slot'
             short = ((not packed_recovery or extra > 0)
                      and pool.get_num_free_blocks() < alloc_floor)
             denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
             funded = False
             if denied:
+                if returns_own_slot:
+                    continue
                 if (getattr(self, '_resident_draft_funding', False) and not audit
                         and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
                     if getattr(self, "_exact_reclaim_deficit", False):
@@ -3715,6 +3761,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     plan['draft_on_demand'] = True
                 if lends_ready_slot:
                     plan['ready_pin_slot'] = ready_pin_peer
+                elif returns_own_slot:
+                    plan['ready_pin_slot'] = rid
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise

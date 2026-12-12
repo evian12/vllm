@@ -296,3 +296,33 @@ def test_prefill_can_pack_only_with_current_materialized_decode_inputs():
     assert backed() == []
     q._demand_draft_progress = 5, {"new_ready": 1}
     assert backed() == ["new_ready"]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("backed", True), ("draft_page_short", False), ("long_recovery", False),
+    ("pin_target_page_short", False), ("borrower_target_page_short", False),
+    ("borrower_target_rebuild", False), ("pin_target_rebuild", False),
+    ("short_token_budget", False),
+])
+def test_last_draft_row_returns_after_one_owned_page_forward(case, expected):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = 16
+    borrower = NS(request_id="borrower",
+                  num_computed_tokens=15 if case == "borrower_target_page_short" else 14)
+    pin = NS(request_id="pin",
+             num_computed_tokens=14 if case == "pin_target_page_short" else 13)
+    q.s = NS(requests={"pin": pin}, max_model_len=256,
+             max_num_scheduled_tokens=4 if case == "short_token_budget" else 64)
+    q._safe_kv_claims = lambda: [KVClaim(rid, 1, 1, 4, 3) for rid in ("pin", "borrower")]
+    q.ready = {"pin": {"tokens": [4, 5]}}
+    q._verify_cache_debt = ({"borrower": 1} if case == "borrower_target_rebuild"
+                            else {"pin": 1} if case == "pin_target_rebuild" else {})
+    q._draft_decode_page_positions = lambda: [
+        ("peer", 1, 16 if case == "draft_page_short" else 15, [object()])
+    ]
+    prefill = 3 if case == "long_recovery" else 2
+    assert q._can_finish_on_ready_witness_slot(borrower, "pin", prefill) is expected
