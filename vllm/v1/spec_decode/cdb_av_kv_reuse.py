@@ -3268,6 +3268,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 # Do not silently lose block IDs if validation/free fails.
                 self.pending_allocations.append(list(blocks))
 
+    def _order_draft_reclaim_receivers(self, requests, progress):
+        """Offer the scarce READY page to the closest cached continuation first."""
+        if (not getattr(self, "_exact_reclaim_deficit", False)
+                or not self.ready or self.draft_pool.get_num_free_blocks()):
+            return requests
+        competing = []
+        for index, request in enumerate(requests):
+            rid = request.request_id
+            if (rid == progress or rid not in self.commits or rid in self.ready
+                    or rid in self.leases or rid in self.inflight
+                    or request.status != RequestStatus.RUNNING or request.is_finished()
+                    or request.spec_token_ids or not self.has_confirmed_draft_context(request)):
+                continue
+            cached = self.cached_leases.get(rid, ())
+            required = (request.num_tokens + self.block_size - 1) // self.block_size
+            remaining = request.max_tokens - request.num_output_tokens
+            if cached and required == len(cached) + 1 and remaining > 0:
+                competing.append((index, remaining))
+        if len(competing) < 2:
+            return requests
+        ordered = list(requests)
+        for (slot, _), (index, _) in zip(
+                competing, sorted(competing, key=lambda row: row[1]), strict=True):
+            ordered[slot] = requests[index]
+        return ordered
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
@@ -3279,6 +3305,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             refill_progress = None
         ordered = self._deadline_draft_order(requests, refill_progress)
         swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
+        ordered = self._order_draft_reclaim_receivers(ordered, refill_progress)
         for req in ordered:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):

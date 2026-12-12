@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue, ReuseDraftSession
 from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
@@ -236,3 +237,25 @@ def test_worker_temporary_page_writes_once_and_becomes_ready(monkeypatch):
         "tokens": [17, 18, 19, 1]}
     assert session.members["receiver"]["blocks"] == [3]
     assert session._forward.call_count == 1
+
+
+def test_physical_draft_deficit_prioritizes_short_receiver_without_moving_backed_work():
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._exact_reclaim_deficit = True
+    q._model_domain_pool = NS(get_num_free_blocks=Mock(return_value=0))
+    q.block_size = 16
+    q.ready, q.leases, q.inflight = {"donor": {}}, {}, {}
+    q.commits = dict.fromkeys(("pin", "long", "short", "backed", "two_pages"))
+    q.cached_leases = dict.fromkeys(q.commits, [object()])
+
+    def row(rid, length, remaining):
+        return NS(request_id=rid, num_tokens=length, num_computed_tokens=length-1,
+                  max_tokens=2048, num_output_tokens=2048-remaining,
+                  status=RequestStatus.RUNNING, is_finished=lambda: False, spec_token_ids=[])
+
+    requests = [row("pin", 18, 1900), row("long", 18, 1783), row("backed", 16, 20),
+                row("short", 17, 35), row("two_pages", 33, 10)]
+    new = q._order_draft_reclaim_receivers(requests, "pin")
+    assert [request.request_id for request in new] == ["pin", "short", "backed", "long", "two_pages"]
+    q._model_domain_pool.get_num_free_blocks.return_value = 1
+    assert q._order_draft_reclaim_receivers(requests, "pin") is requests
