@@ -593,3 +593,34 @@ def test_prefill_burst_uses_a_spare_target_row_without_evicting_ready(
     if allowed:
         assert queue._light_prefill_candidate[0] == 'new'
         queue._durable_verify_batch.assert_called_once_with(tuple(queue.ready), 94, worker_ready={})
+
+
+@pytest.mark.parametrize('age, running, next_id, funded, expected', [
+    (.030, 1, 'head', True, True), (.030, 2, 'head', True, True),
+    (.010, 2, 'head', True, False), (.040, 3, 'head', True, False),
+    (.040, 2, 'other', True, False), (.040, 2, 'head', False, False),
+])
+def test_post_target_prefill_needs_the_arriving_head_and_actual_kv(
+        monkeypatch, age, running, next_id, funded, expected):
+    from vllm.v1.request import RequestStatus
+
+    class Waiting(list):
+        def peek_request(self):
+            return self[0]
+
+    monkeypatch.setattr('time.time', lambda: 20.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._post_target_prefill_age_s = .018
+    q.ready = {}
+    head = NS(request_id=next_id, arrival_time=20-age, status=RequestStatus.WAITING,
+              num_output_tokens=0, num_computed_tokens=0, has_encoder_inputs=False,
+              lora_request=None, num_prompt_tokens=26)
+    q.s = NS(waiting=Waiting([head]), running=[NS(num_output_tokens=5)] * running,
+             max_num_running_reqs=4, max_num_scheduled_tokens=64)
+    q.target_refill_demand_allows = Mock(return_value=True)
+    q.target_allocation_fits_kv = Mock(return_value=funded)
+    assert q.prefill_before_next_draft('head') is expected
+    if expected:
+        assert q._post_target_prefill_candidate[0] == 'head'
+        q.target_allocation_fits_kv.assert_called_once_with(
+            head, 26, computed=0, lookahead=0, require_complete_reservation=True)

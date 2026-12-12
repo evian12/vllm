@@ -2678,6 +2678,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._light_prefill_wait = online_wait_seconds('CDB_AV_LIGHT_PREFILL_WAIT_MS', 8)
             if not self.progress_kv_enabled or not self.online_phase_enabled:
                 raise ValueError('Light Prefill requires online split KV progress')
+        self._post_target_prefill_age_s = None
+        if os.getenv('CDB_AV_POST_TARGET_PREFILL_AGE_MS') is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            self._post_target_prefill_age_s = online_wait_seconds('CDB_AV_POST_TARGET_PREFILL_AGE_MS', 18)
+            if not (self.progress_kv_enabled and self.online_phase_enabled
+                    and is_enabled('CDB_AV_TARGET_BOUNDARY_INGRESS')):
+                raise ValueError('Post-Target Prefill requires online progress and boundary ingress')
         self._light_prefill_verify_only = is_enabled('CDB_AV_LIGHT_PREFILL_VERIFY_ONLY')
         self._light_prefill_use_spare_rows = is_enabled('CDB_AV_LIGHT_PREFILL_USE_SPARE_ROWS')
         if (self._light_prefill_verify_only or self._light_prefill_use_spare_rows
@@ -3139,6 +3147,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        post_target = self.__dict__.pop('_post_target_prefill_candidate', None)
+        if post_target and post_target[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
+            rid, age = post_target
+            logger.info('[CDB_POST_TARGET_PREFILL_EXECUTED] %s', json.dumps(dict(
+                id=rid, age_s=age, verify_rows=len(output.scheduled_spec_decode_tokens),
+                at_ns=time.monotonic_ns())))
         light_prefill = self.__dict__.pop('_light_prefill_candidate', None)
         if light_prefill and light_prefill[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
             rid, age, active = light_prefill
@@ -3672,6 +3686,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def prefill_before_next_draft(self, rid):
+        age_limit = getattr(self, '_post_target_prefill_age_s', None)
+        if age_limit is None:
+            return False
+        s = self.s
+        if (getattr(self, '_p3_window_open', False) or len(s.waiting) != 1
+                or not 0 < len(s.running) <= s.max_num_running_reqs // 2
+                or any(not req.num_output_tokens for req in s.running)):
+            return False
+        head = s.waiting.peek_request()
+        if (head.request_id != rid or head.status != RequestStatus.WAITING
+                or head.num_computed_tokens or head.num_output_tokens
+                or head.has_encoder_inputs or head.lora_request is not None):
+            return False
+        age = time.time() - head.arrival_time
+        prompt = head.num_prompt_tokens
+        available = s.max_num_scheduled_tokens - sum(
+            len(row['tokens']) + 1 + self.target_rebuild_inputs(key, row)
+            for key, row in self.ready.items())
+        if (age < age_limit or not 0 < prompt <= available or not self.target_refill_demand_allows()
+                or not self.target_allocation_fits_kv(
+                    head, prompt, computed=0, lookahead=0, require_complete_reservation=True)):
+            return False
+        self._post_target_prefill_candidate = rid, age
+        return True
 
     def _light_prefill_can_run(self, status):
         """Resume Target early for a fresh arrival while forward rows are spare."""

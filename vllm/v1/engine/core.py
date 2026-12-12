@@ -1307,7 +1307,9 @@ class EngineCoreProc(EngineCore):
                 return
         request_type, request = self.input_queue.get_nowait()
         self._handle_client_request(request_type, request)
-        logger.info('[CDB_TARGET_BOUNDARY_INGRESS] accepted %s', request[0].request_id)
+        rid = request[0].request_id
+        logger.info('[CDB_TARGET_BOUNDARY_INGRESS] accepted %s', rid)
+        return rid
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
@@ -1316,8 +1318,11 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
+        accepted = None
         if model_executed and getattr(self, '_cdb_target_boundary_ingress', False):
-            self._accept_one_add_after_target()
+            accepted = self._accept_one_add_after_target()
+        handoff = (getattr(getattr(self, '_cdb_persistent', None), 'prefill_before_next_draft', None)
+                   if accepted is not None else None)
         # An empty Target schedule can still advance the Draft queue.
         draft = None
         if (
@@ -1330,7 +1335,8 @@ class EngineCoreProc(EngineCore):
         ):
             draft = getattr(self, "_cdb_persistent", None)
         draft_before = (draft.window, draft._p3_steps) if draft is not None else None
-        self.post_step(model_executed)
+        if handoff is None or not handoff(accepted):
+            self.post_step(model_executed)
 
         # If no model execution happened but there are waiting requests
         # (e.g., WAITING_FOR_REMOTE_KVS), yield the GIL briefly to allow

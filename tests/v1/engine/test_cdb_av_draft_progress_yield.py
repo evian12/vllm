@@ -92,3 +92,19 @@ def test_settled_target_accepts_at_most_one_leading_add_before_draft(
     assert calls == ((['committed'] if model_executed else []) + (['first'] if expected else []) + ['draft'])
     assert engine.input_queue.qsize() == (1 if expected else 2)
     assert engine.input_queue.get_nowait()[1] == (second if expected else first)
+
+
+@pytest.mark.parametrize('funded', [False, True])
+def test_post_target_prefill_reopens_regular_target_only_for_funded_arrival(funded):
+    engine = object.__new__(core.EngineCoreProc)
+    calls = []
+    engine._cdb_target_boundary_ingress = True
+    engine.step_fn = lambda: ({0: 'committed'}, True)
+    engine.output_queue = SimpleNamespace(put_nowait=lambda value: calls.append(value[1]))
+    engine._accept_one_add_after_target = lambda: 'new'
+    can_prefill = Mock(return_value=funded)
+    engine._cdb_persistent = SimpleNamespace(prefill_before_next_draft=can_prefill)
+    engine.post_step = lambda _: calls.append('draft')
+    assert engine._process_engine_step() is True
+    can_prefill.assert_called_once_with('new')
+    assert calls == (['committed'] if funded else ['committed', 'draft'])
