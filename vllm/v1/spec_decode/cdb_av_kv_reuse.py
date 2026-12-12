@@ -1068,12 +1068,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         deadline = getattr(self, "_draft_deadline", None)
         old_seconds = (deadline.estimated_completion_time(original, old_remaining)
                        if price_finisher and deadline is not None else None)
+        head_slack = None
+        ttft_budget = getattr(self, "_finisher_prefill_ttft_s", None)
+        if ttft_budget is not None and old_seconds is not None:
+            head = self.s.waiting.peek_request()
+            if (head.status == RequestStatus.WAITING and not head.num_computed_tokens
+                    and not head.num_output_tokens and not head.has_encoder_inputs
+                    and head.lora_request is None):
+                head_slack = ttft_budget - (time.time() - head.arrival_time) - deadline.target_s
         # This is the first proof for a new finisher. The selected request
         # must still admit a complete finish order at the current balances.
         for remaining, negative_target, rid in sorted(choices):
             seconds = (deadline.estimated_completion_time(rid, remaining)
                        if old_seconds is not None else None)
-            if price_finisher:
+            protects_head = (seconds is not None and head_slack is not None
+                             and seconds <= head_slack < old_seconds)
+            if price_finisher and not protects_head:
                 # Small savings rarely compensate for changing which live stream
                 # owns the scarce next service slot.
                 if seconds is None and 4 * remaining > 3 * old_remaining:
@@ -1089,6 +1099,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     previous_target_pages=by_id[original].target,
                     target_pages=-negative_target, window=self.window,
                     previous_estimated_finish_s=old_seconds, estimated_finish_s=seconds,
+                    protects_head_ttft=protects_head, head_ttft_slack_s=head_slack,
                     at_ns=time.monotonic_ns())))
                 return alternative if active else order
         return order
@@ -1623,6 +1634,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Draft deadlines require online domain_refill with HF confidence")
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         self._price_natural_finisher = is_enabled("CDB_AV_PRICE_NATURAL_FINISHER")
+        self._finisher_prefill_ttft_s = None
+        if os.getenv("CDB_AV_FINISHER_PREFILL_TTFT_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if not self._price_natural_finisher or self._draft_deadline is None:
+                raise ValueError("Finisher Prefill budget requires measured service pricing")
+            self._finisher_prefill_ttft_s = online_wait_seconds("CDB_AV_FINISHER_PREFILL_TTFT_MS", 0)
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)

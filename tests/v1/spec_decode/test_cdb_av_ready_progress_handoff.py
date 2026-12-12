@@ -75,18 +75,21 @@ def test_real_scheduler_installs_witness_only_for_blocked_verify_batch(tmp_path,
     assert queue.draft_pool.get_num_free_blocks() == 14
 
 
-@pytest.mark.parametrize(('mode', 'prior', 'waiting', 'approved', 'observed_output', 'expected'), [
-    ('off', 'gone', True, True, None, 'long'),
-    ('shadow', 'gone', True, True, None, 'long'),
-    ('on', 'gone', True, True, None, 'short'),
-    ('on', 'long', True, True, None, 'long'),
-    ('on', 'gone', False, True, None, 'long'),
-    ('on', 'gone', True, False, None, 'long'),
-    ('on', 'gone', True, True, 4, 'long'),
-    ('on', 'gone', True, True, 28, 'short'),
+@pytest.mark.parametrize(('mode', 'prior', 'waiting', 'approved', 'observed_output', 'head_budget', 'expected'), [
+    ('off', 'gone', True, True, None, None, 'long'),
+    ('shadow', 'gone', True, True, None, None, 'long'),
+    ('on', 'gone', True, True, None, None, 'short'),
+    ('on', 'long', True, True, None, None, 'long'),
+    ('on', 'gone', False, True, None, None, 'long'),
+    ('on', 'gone', True, False, None, None, 'long'),
+    ('on', 'gone', True, True, 4, None, 'long'),
+    ('on', 'gone', True, True, 28, None, 'short'),
+    ('on', 'gone', True, True, 12, .52, 'short'),
+    ('on', 'gone', True, True, 12, .48, 'long'),
+    ('on', 'gone', True, True, 12, .60, 'long'),
 ])
-def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior, waiting,
-                                                 approved, observed_output, expected):
+def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, monkeypatch, mode, prior, waiting,
+                                                 approved, observed_output, head_budget, expected):
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
     scheduler = create_scheduler(
         model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
@@ -127,6 +130,10 @@ def test_natural_finisher_choice_on_real_kv_ledger(tmp_path, mode, prior, waitin
     if waiting:
         fresh, = create_requests(num_requests=1, num_tokens=16, max_tokens=16, req_ids=['waiting'])
         scheduler.add_request(fresh)
+        if head_budget is not None:
+            monkeypatch.setattr('time.time', lambda: 1000.)
+            fresh.arrival_time = 999.9
+            queue._finisher_prefill_ttft_s = head_budget
 
     claims = queue._safe_kv_claims()
     assert queue._safe_kv_order()[expected] == 0
