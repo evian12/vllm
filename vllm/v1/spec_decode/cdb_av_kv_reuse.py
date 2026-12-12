@@ -2818,6 +2818,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
+        self._solo_draft_feedback = (is_enabled("CDB_AV_SOLO_DRAFT_FEEDBACK")
+                                     and self._exact_reclaim_deficit
+                                     and os.getenv("CDB_AV_K_POLICY") == "hf_confidence")
+        self._solo_draft_observation = None
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -3354,9 +3358,40 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if set(expected_verify) == set(verify) and expected_prefill == prefill:
             self._target_orders_pending[head] = quote | dict(observed_forwards=0, observed_output=0)
 
+    def _observe_solo_draft(self, request, proposed, delivered):
+        if (request.is_finished() or request.sampling_params.temperature != 0
+                or len(self.s.running) != 1 or self.s.running[0] is not request
+                or self.s.waiting or not 0 < delivered <= proposed):
+            self._solo_draft_observation = None
+            return
+        rid = request.request_id
+        observation = self._solo_draft_observation
+        recent = observation[1] if observation is not None and observation[0] == rid else ()
+        self._solo_draft_observation = rid, (*recent[-3:], (proposed, delivered))
+
+    def _solo_draft_cap(self, request, cap, source):
+        if (not getattr(self, "_solo_draft_feedback", False) or source != "configured"
+                or len(self.s.running) != 1 or self.s.running[0] is not request
+                or self.s.waiting or request.sampling_params.temperature != 0):
+            return cap
+        observation = self._solo_draft_observation
+        if observation is None or observation[0] != request.request_id:
+            return cap
+        recent = observation[1]
+        if len(recent) < 3:
+            return cap
+        # Keep an additional position beyond the accepted prefix. Full
+        # acceptance clears the evidence so the next window can probe K again.
+        limit = max(2, max(delivered for _, delivered in recent))
+        if limit > cap - 2 or sum(proposed >= limit + 2 for proposed, _ in recent) < 2:
+            return cap
+        return limit
+
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if getattr(self, "_solo_draft_feedback", False) and record is not None:
+            self._observe_solo_draft(req, len(drafts or ()), len(generated))
         if (getattr(self, "_prefill_draft_handoff", False)
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
@@ -3450,7 +3485,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
                 continue
             ctx = RefillQueue.context(req) if self.acceptance_replay else None
-            cap, k_source = self.resolve_k_cap(req, ctx)
+            configured_cap, k_source = self.resolve_k_cap(req, ctx)
+            cap = self._solo_draft_cap(req, configured_cap, k_source)
+            solo_cap = cap if cap < configured_cap else None
             if cap == 0:
                 continue  # Cached leases follow existing finish/preempt cleanup.
             cached_owner = self.cached_leases.get(rid)
@@ -3633,6 +3670,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if rid == swapped_id:
                 plan["deadline_reordered"] = True
             plans.append(plan)
+            if solo_cap is not None:
+                logger.info("[CDB_SOLO_DRAFT_FEEDBACK] %s", json.dumps(dict(
+                    id=rid, configured_cap=configured_cap, effective_cap=cap,
+                    output_tokens=req.num_output_tokens, window=self.window,
+                    at_ns=time.monotonic_ns())))
             if funded:
                 plan['ready_funded'] = True
                 logger.info('[CDB_DRAFT_FUNDING_PLAN] %s', json.dumps(dict(

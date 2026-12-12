@@ -64,3 +64,52 @@ def test_zero_cap_never_allocates_or_reaches_worker_plan(monkeypatch,cls):
     assert q.leases=={} and q.ready=={} and q.inflight=={}
     assert q.cached_leases is cached and len(cached['tail'])==1
     assert q.frozen==set()
+
+
+def test_solo_stop_uses_repeated_observed_rejections_and_reopens_after_full_delivery():
+    from types import SimpleNamespace
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    request = SimpleNamespace(request_id="solo", is_finished=lambda: False,
+                              sampling_params=SimpleNamespace(temperature=0.))
+    state = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    state.s = SimpleNamespace(running=[request], waiting=[])
+    state._solo_draft_feedback = True
+    state._solo_draft_observation = None
+    for proposed, delivered in [(6, 2), (7, 3)]:
+        state._observe_solo_draft(request, proposed, delivered)
+        assert state._solo_draft_cap(request, 8, "configured") == 8
+    state._observe_solo_draft(request, 8, 3)
+    assert state._solo_draft_cap(request, 8, "configured") == 3
+    assert state._solo_draft_cap(request, 4, "configured") == 4
+    assert state._solo_draft_cap(request, 8, "replay") == 8
+
+    state.s.waiting.append(object())
+    assert state._solo_draft_cap(request, 8, "configured") == 8
+    state.s.waiting.clear()
+    state._observe_solo_draft(request, 3, 4)
+    assert state._solo_draft_cap(request, 8, "configured") == 8
+
+
+def test_solo_stop_leaves_short_hf_proposals_and_other_requests_at_normal_cap():
+    from types import SimpleNamespace
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    request = SimpleNamespace(request_id="solo", is_finished=lambda: False,
+                              sampling_params=SimpleNamespace(temperature=0.))
+    state = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    state.s = SimpleNamespace(running=[request], waiting=[])
+    state._solo_draft_feedback = True
+    state._solo_draft_observation = None
+    for _ in range(6):
+        state._observe_solo_draft(request, 3, 2)
+    assert state._solo_draft_cap(request, 8, "configured") == 8
+    for _ in range(4):
+        state._observe_solo_draft(request, 7, 2)
+    assert state._solo_draft_cap(request, 8, "configured") == 2
+    request.sampling_params.temperature = 0.1
+    assert state._solo_draft_cap(request, 8, "configured") == 8
+    request.sampling_params.temperature = 0.
+    state.s.running.append(object())
+    state._observe_solo_draft(request, 7, 2)
+    assert state._solo_draft_observation is None
