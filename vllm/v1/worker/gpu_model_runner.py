@@ -2192,27 +2192,34 @@ class GPUModelRunner(
         # [0, 1, 2, 5, 6, 9]
         target_logits_indices += arange
 
-        # TODO: Optimize the CPU -> GPU copy.
-        cu_num_draft_tokens = torch.from_numpy(cu_num_draft_tokens).to(
+        # Resolve candidate input locations before transferring the indices.
+        # Pack the (possibly int64) input indices first to keep their views
+        # aligned. Each batch owns a buffer, and every field is a disjoint view.
+        input_index_dtype = (
+            torch.int64 if logits_indices.dtype == np.int64 else torch.int32
+        )
+        draft_input_indices = logits_indices[target_logits_indices + 1]
+        fields = (
+            logits_indices.view(np.int32),
+            draft_input_indices.view(np.int32),
+            cu_num_draft_tokens,
+            cu_num_sampled_tokens,
+            target_logits_indices,
+            bonus_logits_indices,
+        )
+        packed = torch.from_numpy(np.concatenate(fields)).to(
             self.device, non_blocking=True
         )
-        cu_num_sampled_tokens = torch.from_numpy(cu_num_sampled_tokens).to(
-            self.device, non_blocking=True
-        )
-        logits_indices = torch.from_numpy(logits_indices).to(
-            self.device, non_blocking=True
-        )
-        target_logits_indices = torch.from_numpy(target_logits_indices).to(
-            self.device, non_blocking=True
-        )
-        bonus_logits_indices = torch.from_numpy(bonus_logits_indices).to(
-            self.device, non_blocking=True
-        )
-
-        # Compute the draft token ids.
-        # draft_token_indices:      [  1,   2,   3, 105, 106, 208]
-        draft_token_ids = self.input_ids.gpu[logits_indices]
-        draft_token_ids = draft_token_ids[target_logits_indices + 1]
+        (
+            logits_indices,
+            draft_input_indices,
+            cu_num_draft_tokens,
+            cu_num_sampled_tokens,
+            target_logits_indices,
+            bonus_logits_indices,
+        ) = packed.split([field.size for field in fields])
+        logits_indices = logits_indices.view(input_index_dtype)
+        draft_token_ids = self.input_ids.gpu[draft_input_indices.view(input_index_dtype)]
 
         return SpecDecodeMetadata(
             draft_token_ids=draft_token_ids,
