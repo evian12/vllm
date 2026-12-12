@@ -400,3 +400,26 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize('free, donor_sched, transferred', [
+    (0, False, True), (1, False, False), (2, False, False), (0, True, False),
+])
+def test_exact_target_reclaim_only_satisfies_a_physical_shortage(free, donor_sched, transferred):
+    q, row, owned, _, pool = make_queue(other_pages=2)
+    q._exact_reclaim_deficit = True
+    manager = q.s.kv_cache_manager
+    donor_pages, = manager.coordinator.get_blocks('donor')
+    donor = NS(request_id='donor', num_computed_tokens=16, is_finished=lambda: False)
+    q.s.running = [row, donor]
+    q._target_committed_slots = {'donor': 8}
+    q._safe_kv_claims = lambda: [
+        KVClaim('pin', 12, 1, 12, 1), KVClaim('row', len(owned), 1, 4, 1),
+        KVClaim('donor', len(donor_pages), 1, 2, 1),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    scheduled = {'donor': 2} if donor_sched else {}
+    assert q.reclaim_unwritten_after_verify(row, 8, scheduled) is transferred
+    assert len(donor_pages) == 2 - int(transferred)
+    assert pool.get_num_free_blocks() == free + int(transferred)
+    assert q.rpc.called is transferred

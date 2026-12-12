@@ -2070,7 +2070,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not growth:
             return False
         margin = self._kv_progress_margin()
-        missing = max(1, growth + margin - free[0])
+        deficit = growth - free[0]
+        if getattr(self, '_exact_reclaim_deficit', False):
+            if deficit <= 0:
+                return False
+            missing = deficit
+        else:
+            missing = max(1, deficit + margin)
         pin = self._live_progress_id(claims.values())
         committed = getattr(self, "_target_committed_slots", {})
         for request in self.s.running:
@@ -2094,7 +2100,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             logger.info("[CDB_TARGET_UNWRITTEN_RELEASE] %s", json.dumps(dict(
                 donor=donor, receiver=rid, returned=missing, valid=valid,
-                prior_rejected=committed[donor], at_ns=time.monotonic_ns())))
+                prior_rejected=committed[donor], incoming_growth=growth,
+                physical_free_before=free[0], at_ns=time.monotonic_ns())))
             return True
         return False
 
