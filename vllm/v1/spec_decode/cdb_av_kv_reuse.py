@@ -2266,6 +2266,26 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return rid
         return None
 
+    def _prefer_settled_verify_finisher(self, receiver, verify_ids, free, claims, pin):
+        """Keep accepted writes when the borrower can complete a stalled cohort sooner."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        if pin is None or pin not in verify_ids:
+            return False
+        rid = receiver.request_id
+        waiting = self._target_page_wait.keys() | self._verify_cache_debt.keys()
+        if not self.ready.keys() & (waiting - {rid}):
+            return False
+        incumbent = self.s.requests[pin]
+        remaining = receiver.max_tokens - receiver.num_output_tokens
+        incumbent_remaining = incumbent.max_tokens - incumbent.num_output_tokens
+        if remaining <= 0 or remaining + self.block_size > incumbent_remaining:
+            return False
+        if progress_sequence(*free, claims, margin=0, progress=rid) is None:
+            return False
+        self._kv_progress_request_id = rid
+        return True
+
     def settle_temporary_verify_page(self, verify_ids=()):
         """Settle after rejection and all normal Target finish releases."""
         if getattr(self, "_settled_verify_admission", False):
@@ -2285,6 +2305,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager = s.kv_cache_manager
         returned, debt = int(stopped), 0
         rejected_donor = None
+        previous_progress = None
         if not stopped:
             owned, = manager.coordinator.get_blocks(rid)
             if len(owned) != prior_pages + 1:
@@ -2303,6 +2324,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 rejected_donor = self._keep_deferred_verify_using_rejections(
                     rid, verify_ids, claims, free, pin)
                 keep = rejected_donor is not None
+            if (valid > retain and not keep and getattr(self, "_exact_reclaim_deficit", False)
+                    and self._prefer_settled_verify_finisher(request, verify_ids, free, claims, pin)):
+                keep = True
+                previous_progress = pin
             if not keep:
                 if not self._release_target_suffix(rid, prior_pages, owned):
                     raise RuntimeError("Temporary Target Verify release lacked Worker ACK")
@@ -2315,7 +2340,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         logger.info("[CDB_TARGET_VERIFY_DEFERRED_CACHE] %s", json.dumps(dict(
             id=rid, temporary_pages=1, finished=stopped, valid=valid,
             rejected=self._target_committed_slots.get(rid), returned_pages=returned,
-            rejected_donor=rejected_donor,
+            rejected_donor=rejected_donor, previous_progress=previous_progress,
             deferred_inputs=debt, free_after=manager.block_pool.get_num_free_blocks(),
             at_ns=time.monotonic_ns())))
 

@@ -368,3 +368,35 @@ def test_first_prefill_can_wait_once_and_add_funded_draft_in_same_cohort():
     assert not q._can_supply_another_first_draft(request, 3)
     q._first_target_commit.clear()
     assert q._can_supply_another_first_draft(request, 0)
+
+
+@pytest.mark.parametrize(
+    ("now_valid", "pin_remains", "waiter", "row_max", "next_finisher", "retained"),
+    [(49, 80, True, 4, "row", True), (48, 80, True, 4, "pin", False),
+     (49, 58, True, 4, "pin", False), (49, 80, False, 4, "pin", False),
+     (49, 80, True, 5, "pin", False)],
+)
+def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waiting_peers(
+    now_valid, pin_remains, waiter, row_max, next_finisher, retained,
+):
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = True
+    q._release_finished_draft_for_verify = Mock()
+    q._target_page_wait = {}
+    if waiter:
+        q.ready["waiting"] = {"tokens": [1]}
+        q._target_page_wait["waiting"] = 1
+    row.max_tokens, row.num_output_tokens = 100, 48
+    q.s.requests["pin"] = NS(max_tokens=100, num_output_tokens=100 - pin_remains)
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 12, 1, 13, 1), KVClaim("row", len(owned), 1, row_max, 1),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    assert q.admit_temporary_verify_page(row, 8, {"pin": [1]})
+    owned.extend(pool.get_new_blocks(1))
+    row.num_computed_tokens, row.num_tokens = now_valid, now_valid + 1
+    q.settle_temporary_verify_page(("pin", "row"))
+    assert q._kv_progress_request_id == next_finisher
+    assert len(owned) == (4 if retained else 3)
+    assert q.rpc.called is (not retained)
+    assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
