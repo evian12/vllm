@@ -497,7 +497,13 @@ class GPUModelRunner(
                     "Unknown speculative decoding method: "
                     f"{self.speculative_config.method}"
                 )
-            self.rejection_sampler = RejectionSampler(self.sampler)
+            self.rejection_sampler = RejectionSampler(
+                self.sampler,
+                elide_unused_greedy_logits=(
+                    os.getenv('CDB_AV_PERSISTENT') == '1'
+                    and os.getenv('CDB_AV_EXACT_RECLAIM_DEFICIT') == '1'
+                ),
+            )
 
         self.num_spec_tokens = 0
         # Actual width of the most recently generated draft token tensor.

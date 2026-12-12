@@ -126,6 +126,40 @@ def create_sampling_metadata(
 
 
 ########################### Tests for Greedy Sampling ###################
+def test_unused_raw_greedy_logits_do_not_change_target_probabilities_or_bonus(monkeypatch):
+    from vllm.v1.sample import rejection_sampler as implementation
+
+    logits = torch.tensor([[3., 2., 1.], [1., 3., 2.], [1., 3., 2.],
+                           [3., 1., 2.], [1., 2., 3.], [2., 3., 1.]], device='cpu')
+    spec = SpecDecodeMetadata.make_dummy([[0, 1], [0, 1]], device=logits.device)
+    spec.target_logits_indices = torch.tensor([0, 1, 3, 4], device=logits.device)
+    spec.bonus_logits_indices = torch.tensor([2, 5], device=logits.device)
+    mask = torch.tensor([[True, False, False], [False, False, True]], device=logits.device)
+    metadata = create_sampling_metadata(all_greedy=True, output_token_ids=[[], []],
+                                        allowed_token_ids_mask=mask)
+
+    def capture(*args):
+        probabilities, bonus = args[-3:-1]
+        observed.append((probabilities.clone(), bonus.clone()))
+        return probabilities.argmax(dim=-1)
+
+    observed = []
+    monkeypatch.setattr(implementation, 'rejection_sample', capture)
+    original_logits = logits.clone()
+    for elide in (False, True):
+        sampler = Mock(spec=Sampler)
+        sampler.logprobs_mode = 'raw_logprobs'
+        sampler.side_effect = lambda **kw: SamplerOutput(
+            sampled_token_ids=kw['logits'].masked_fill(mask, -torch.inf).argmax(-1, keepdim=True),
+            logprobs_tensors=None)
+        output = RejectionSampler(sampler, elide_unused_greedy_logits=elide)(spec, None, logits, metadata)
+        assert output.logprobs_tensors is None
+        used_metadata = sampler.call_args.kwargs['sampling_metadata']
+        assert used_metadata.max_num_logprobs == (None if elide else -1)
+        assert torch.equal(logits, original_logits)
+    assert all(torch.equal(old, new) for old, new in zip(*observed, strict=True))
+
+
 def test_perfect_match(rejection_sampler):
     """Test when output tokens perfectly match speculated tokens"""
     spec_tokens = [[1, 2, 3]]

@@ -49,9 +49,10 @@ class RejectionSampler(nn.Module):
         output tokens = accepted tokens + recovered tokens + bonus tokens
     """
 
-    def __init__(self, sampler: Sampler):
+    def __init__(self, sampler: Sampler, *, elide_unused_greedy_logits: bool = False):
         super().__init__()
         self.sampler = sampler
+        self.elide_unused_greedy_logits = elide_unused_greedy_logits
         logprobs_mode = self.sampler.logprobs_mode
         self.is_processed_logprobs_mode = logprobs_mode.startswith("processed")
         self.is_logits_logprobs_mode = logprobs_mode.endswith("logits")
@@ -91,6 +92,10 @@ class RejectionSampler(nn.Module):
 
         bonus_logits_indices = metadata.bonus_logits_indices
         target_logits_indices = metadata.target_logits_indices
+        elide_unused_logits = (self.elide_unused_greedy_logits and sampling_metadata.all_greedy
+                               and sampling_metadata.max_num_logprobs is None)
+        bonus_metadata = (sampling_metadata if elide_unused_logits else
+                          replace(sampling_metadata, max_num_logprobs=-1))
 
         # When indexing with a tensor (bonus_logits_indices), PyTorch
         # creates a new tensor with separate storage from the original
@@ -100,10 +105,7 @@ class RejectionSampler(nn.Module):
         bonus_logits = logits[bonus_logits_indices]
         bonus_sampler_output = self.sampler(
             logits=bonus_logits,
-            sampling_metadata=replace(
-                sampling_metadata,
-                max_num_logprobs=-1,
-            ),
+            sampling_metadata=bonus_metadata,
             predict_bonus_token=True,
             # Override the logprobs mode to return logits because they are
             # needed later to compute the accepted token logprobs.
@@ -120,7 +122,7 @@ class RejectionSampler(nn.Module):
         # Use float32 for the target_logits.
         raw_target_logits = raw_target_logits.to(torch.float32)
         target_logits = raw_target_logits
-        if not self.is_processed_logprobs_mode:
+        if not self.is_processed_logprobs_mode and not elide_unused_logits:
             # Clone raw_target_logits before applying processors to preserve
             # the original raw logits for logprobs computation, since
             # apply_logits_processors modifies the tensor in-place.
