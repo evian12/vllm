@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import json
 import itertools
 import time
 from collections import defaultdict, deque
@@ -624,6 +625,7 @@ class Scheduler(SchedulerInterface):
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
+        protected_prefill_backfill = None
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
@@ -641,6 +643,8 @@ class Scheduler(SchedulerInterface):
                     break
 
                 request = self.waiting.peek_request()
+                if protected_prefill_backfill is not None and request is not protected_prefill_backfill[1]:
+                    break
 
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
@@ -841,6 +845,17 @@ class Scheduler(SchedulerInterface):
                             or p2.target_admission_fits_kv(request))
                 if not fits:
                     self.encoder_cache_manager.free(request)
+                    if (protected_prefill_backfill is None and scheduled_spec_decode_tokens
+                            and self.policy == SchedulingPolicy.FCFS
+                            and getattr(p2, "protected_prefill_backfill", False)):
+                        alternate = p2.protected_waiting_prefill(request, token_budget)
+                        if alternate is not None:
+                            blocked = self.waiting.pop_request()
+                            if blocked is not request:
+                                raise RuntimeError("Prefill backfill lost the waiting head")
+                            skipped_waiting_requests.prepend_request(blocked)
+                            protected_prefill_backfill = request, alternate
+                            continue
                     break
 
                 new_blocks = self.kv_cache_manager.allocate_slots(
@@ -933,6 +948,13 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+                if protected_prefill_backfill is not None:
+                    head = protected_prefill_backfill[0]
+                    head._cdb_prefill_backfilled = True
+                    logger.info("[CDB_PREFILL_PROTECTED_BACKFILL] %s", json.dumps(dict(
+                        head=head.request_id, alternate=request.request_id,
+                        verify_rows=len(scheduled_spec_decode_tokens), at_ns=time.monotonic_ns())))
+                    break
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
@@ -1070,7 +1092,6 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if os.getenv("CDB_AV_TRACE_STEPS", "0") == "1" and scheduled_spec_decode_tokens:
-            import json
             logger.info("[CDB_VERIFY_TIMING] %s", json.dumps(dict(
                 scheduled_at=time.monotonic(),req_ids=list(scheduled_spec_decode_tokens))))
         return scheduler_output

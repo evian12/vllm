@@ -1350,6 +1350,52 @@ class ReuseDraftQueue(PersistentDraftQueue):
             *free, claims, request.request_id, target=target, draft=draft,
             margin=2 * self.s.max_num_running_reqs, progress=pin) is not None
 
+    def protected_waiting_prefill(self, head, token_budget):
+        """Use a spare Target row without changing the head's completion opportunity."""
+        waiting = self.s.waiting
+        if (len(waiting) < 2 or getattr(head, "_cdb_prefill_backfilled", False)
+                or not self.target_refill_demand_allows()):
+            return None
+        pending = iter(waiting)
+        if next(pending) is not head:
+            return None
+        candidate = next(pending)
+        for request in (head, candidate):
+            if (request.status != RequestStatus.WAITING or request.num_computed_tokens
+                    or request.num_output_tokens or request.has_encoder_inputs
+                    or self.unsupported_reason(request) is not None):
+                return None
+        length = candidate.num_prompt_tokens
+        chunk_limit = self.s.scheduler_config.long_prefill_token_threshold
+        if (not 0 < length < head.num_prompt_tokens or length > token_budget
+                or (chunk_limit and length > chunk_limit)):
+            return None
+
+        block = self.block_size
+        target_pool = self.s.kv_cache_manager.block_pool
+        free = target_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
+        claims = self._safe_kv_claims(candidate)
+        pin = self._live_progress_id(claims)
+        if pin is None:
+            return None
+        witness = next(claim for claim in claims if claim.request_id == pin)
+        target = (length + block - 1) // block
+        draft = (min(length + 1 + self.max_k, self.s.max_model_len) + block - 1) // block
+        original_target = (head.num_prompt_tokens + block - 1) // block
+        original_draft = (min(head.num_prompt_tokens + 1 + self.max_k, self.s.max_model_len)
+                          + block - 1) // block
+        margin = 2 * self.s.max_num_running_reqs
+        # Growth while completing the witness is returned with its current
+        # holdings, so the net release is exactly the holdings seen now.
+        if (free[0] - target + witness.target - margin < original_target
+                or free[1] - draft + witness.draft - margin < original_draft):
+            return None
+        if not self._first_prefill_can_stage(candidate, length, claims, free, target):
+            return None
+        if not self.target_allocation_fits_kv(candidate, length, computed=0, lookahead=0):
+            return None
+        return candidate
+
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
                                  require_complete_reservation=False):
@@ -1616,6 +1662,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             and is_enabled('CDB_AV_READY_PROGRESS_HANDOFF', default=False))
         self._online_mix_waiting_prefill = (
             self.online_phase_enabled and is_enabled("CDB_AV_ONLINE_MIX_WAITING_PREFILL"))
+        self.protected_prefill_backfill = (
+            self.online_phase_enabled and self.progress_kv_enabled
+            and is_enabled("CDB_AV_PROTECTED_PREFILL_BACKFILL"))
         self._preserve_prefill_kv_headroom = is_enabled(
             'CDB_AV_PRESERVE_PREFILL_KV_HEADROOM', default=False)
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
