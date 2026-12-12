@@ -68,7 +68,8 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
 
 
 def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
-                             block, progress, target_growth, budget, capacity):
+                             block, progress, target_growth, budget, capacity,
+                             packed_decode=False):
     """Pay only the actual shortfall and keep donor restoration in an ordinary batch."""
     from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
@@ -83,12 +84,12 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
     by_id = {offer.request_id: (offer, growth, restore)
              for offer, growth, restore in offers if offer.request_id not in (progress, receiver)}
 
-    def usable(taken):
+    def usable(taken, *, separate_verify=False):
         if len(taken) > capacity:
             return False
         revised = dict(owners)
-        revised[receiver] = replace(rec, target=rec.target + target_growth, draft=rec.draft + draft_growth)
-        target = target_growth
+        revised[receiver] = replace(rec, draft=rec.draft + draft_growth)
+        growths = {receiver: target_growth}
         inputs = capacity
         for rid, count in taken.items():
             offer, growth, restore = by_id[rid]
@@ -98,13 +99,31 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
             keep = offer.held - count
             if restore:
                 inputs += max(0, restore - keep * block) - 1
-            target += growth
-            revised[rid] = replace(claim, draft=keep, target=claim.target + growth)
-        return (inputs <= budget and target <= free[0]
-                and progress_sequence(free[0] - target, 0, revised.values(), margin=0,
-                                      progress=progress) is not None)
+            growths[rid] = growth
+            revised[rid] = replace(claim, draft=keep)
+        if inputs > budget:
+            return False
+        if separate_verify:
+            # The ACK-backed Draft transfer must preserve the original finisher.
+            # Check donors and receiver separately with today's exact Target
+            # pages. Neither verification needs the other one's pages to be
+            # held simultaneously, or speculative credit for a pending release.
+            return all(progress_after_growth(
+                free[0], 0, revised.values(), rid, target=growth, margin=0, progress=progress,
+            ) is not None for rid, growth in growths.items())
+        target = sum(growths.values())
+        return target <= free[0] and progress_sequence(
+            free[0] - target, 0,
+            (replace(claim, target=claim.target + growths.get(rid, 0))
+             for rid, claim in revised.items()),
+            margin=0, progress=progress,
+        ) is not None
 
-    taken = choose_ready_suffixes([offer for offer, _, _ in by_id.values()], deficit, block, usable)
+    suffixes = [offer for offer, _, _ in by_id.values()]
+    taken = choose_ready_suffixes(suffixes, deficit, block, usable)
+    if not taken and packed_decode and deficit == 1:
+        taken = choose_ready_suffixes(suffixes, deficit, block,
+                                     lambda plan: usable(plan, separate_verify=True))
     return tuple((rid, by_id[rid][0].held - count) for rid, count in taken.items())
 
 

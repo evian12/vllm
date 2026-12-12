@@ -184,3 +184,22 @@ def test_exact_draft_deficit_uses_alternative_when_donor_verify_cannot_fit():
     assert exact_draft_funding_plan(
         (1, 0), claims, "next", 1, offers, block=16, progress="pin",
         target_growth=1, budget=40, capacity=4) == (("alternate", 1),)
+
+
+def test_one_real_page_can_widen_a_backed_decode_with_separate_target_verifies():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    claims = [KVClaim("pin", 1, 1, 1, 1), KVClaim("next", 1, 1, 2, 2),
+              KVClaim("donor", 2, 3, 3, 3)]
+    offers = [(ReadySuffix("donor", 3, 1, 33), 1, 35)]
+    args = dict(block=16, progress="pin", target_growth=1, budget=40, capacity=4)
+    assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers, **args)
+    assert exact_draft_funding_plan((1, 0), claims, "next", 1, offers, **args,
+                                    packed_decode=True) == (("donor", 2),)
+    assert not exact_draft_funding_plan((0, 0), claims, "next", 1, offers, **args,
+                                        packed_decode=True)
+    blocked = [KVClaim("pin", 1, 1, 1, 2), *claims[1:]]
+    assert not exact_draft_funding_plan((1, 0), blocked, "next", 1, offers, **args,
+                                        packed_decode=True)
+    assert not exact_draft_funding_plan((1, 0), claims, "next", 1, offers,
+                                        **(args | {"budget": 5}), packed_decode=True)

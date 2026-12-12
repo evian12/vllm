@@ -2824,7 +2824,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return min(self.block_size, overdue * history.last_delivery[rid][1])
 
     def _fund_blocked_resident_draft(self, request, extra, cap, *, same_window=False,
-                                     first_draft=False):
+                                     first_draft=False, packed_decode=False):
         """Try READY-only recovery after the ordinary Draft plan was actually denied."""
         from vllm.v1.spec_decode.cdb_av_staged_prefill import (
             ReadySuffix, exact_draft_funding_plan, ready_funding_plan,
@@ -2880,10 +2880,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     offer = ReadySuffix(did, len(pages), expendable, 0 if terminal else valid, priority)
                     exact_offers.append((offer, growth, 0 if terminal else valid + 2))
         if exact:
+            receiver_growth = verify_growth(request, 1 if first_draft else cap)
             plan = exact_draft_funding_plan(
                 free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
-                target_growth=verify_growth(request, 1 if first_draft else cap),
-                budget=self.s.max_num_scheduled_tokens, capacity=self.s.max_num_running_reqs)
+                target_growth=receiver_growth, budget=self.s.max_num_scheduled_tokens,
+                capacity=self.s.max_num_running_reqs, packed_decode=packed_decode)
         else:
             plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                       progress=pin, target_growth=verify_growth(request,cap))
@@ -2895,9 +2896,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 free=free, physical=extra > free[1])))
         if getattr(request, '_cdb_ready_funding_offer', None) != marker:
             request._cdb_ready_funding_offer = marker
+            exact_quote = dict(target_growth=receiver_growth, packed_decode=packed_decode) if exact else {}
             logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
                 id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
-                offers=offers, plan=plan, pin=pin, physical=extra>free[1])))
+                offers=offers, plan=plan, pin=pin, physical=extra>free[1], **exact_quote)))
         if not plan:
             return False
         for did, keep in plan:
@@ -3509,7 +3511,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not fit:
                 verify_k = min(self.max_k, count + 1)
                 if getattr(self, "_exact_reclaim_deficit", False):
-                    fit = self._fund_blocked_resident_draft(request, 1, verify_k, same_window=same_window)
+                    fit = self._fund_blocked_resident_draft(
+                        request, 1, verify_k, same_window=same_window, packed_decode=backed_peer)
                 else:
                     fit = self._fund_blocked_resident_draft(request, 1, verify_k)
                     if not fit and same_window:
