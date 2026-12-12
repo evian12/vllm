@@ -1672,7 +1672,7 @@ class Scheduler(SchedulerInterface):
         if getattr(p2, "_target_verify_deferred_cache", False) is True:
             p2.settle_temporary_verify_page(scheduler_output.scheduled_spec_decode_tokens)
         if coordinated_ready and num_scheduled_tokens:
-            p2.note_target_pages_available(free_before)
+            p2.note_target_pages_available(free_before, scheduler_output.scheduled_spec_decode_tokens)
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:

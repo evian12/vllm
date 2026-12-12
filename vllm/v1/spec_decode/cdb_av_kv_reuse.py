@@ -2188,11 +2188,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return False
         return end - keep * self.block_size + self.max_k + 1 <= self.s.max_num_scheduled_tokens
 
-    def note_target_pages_available(self, free_before):
+    def note_target_pages_available(self, free_before, verify_ids=()):
         self._target_forward_settled_ns = time.monotonic_ns()
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns, "physical_release"
+        if getattr(self, '_exact_reclaim_deficit', False) and len(verify_ids) == 1:
+            self._handoff_stalled_ready_after_verify(next(iter(verify_ids)), free_after)
         sample = self.__dict__.pop("_target_batch_observation", None)
         if sample is not None:
             settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
@@ -2200,6 +2202,58 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 logger.info("[CDB_SETTLED_TARGET_MIX] %s", json.dumps(settled))
             if settled is not None and getattr(self, "_two_target_order_pricing", False):
                 self._settle_target_order_quotes(sample, settled["committed"])
+
+    def _handoff_stalled_ready_after_verify(self, verified, target_free):
+        """Re-evaluate the completion witness after a narrow, settled Verify."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        pin = getattr(self, '_kv_progress_request_id', None)
+        requests = self.s.requests
+        if (verified != pin or pin not in requests or requests[pin].is_finished()
+                or getattr(self, '_settled_ready_handoff_id', None) in requests
+                or len(self._target_page_wait) < 2):
+            return
+        age_floor = self._target_forward_settled_ns - self._online_ready_wait * 1e9
+        waiting = [rid for rid in self.ready if self._target_page_wait.get(rid, age_floor) < age_floor]
+        if len(waiting) < 2:
+            return
+        claims = {row.request_id: row for row in self._safe_kv_claims()}
+        draft_free = self.draft_pool.get_num_free_blocks()
+        incumbent = requests[pin]
+        incumbent_remaining = incumbent.max_tokens - incumbent.num_output_tokens
+        options = []
+        for rid in waiting:
+            req = requests.get(rid)
+            if req is None or rid not in claims or req.is_finished() or req.num_output_placeholders:
+                continue
+            record = self.ready[rid]
+            work = len(record['tokens']) + 1 + self.target_rebuild_inputs(rid, record)
+            end = req.num_computed_tokens + work
+            if work > self.s.max_num_scheduled_tokens or end >= self.s.max_model_len:
+                continue
+            claim = claims[rid]
+            pages = (end + self.block_size - 1) // self.block_size
+            if pages > claim.max_target:
+                continue
+            growth = max(0, pages - claim.target)
+            if progress_after_growth(target_free, draft_free, claims.values(), rid,
+                                      target=growth, margin=0, progress=pin) is not None:
+                return  # Settled pages can already restart this cohort with its original witness.
+            remaining = req.max_tokens - req.num_output_tokens
+            if 0 < remaining <= incumbent_remaining - self.block_size:
+                options.append((remaining, self._target_page_wait[rid], rid, growth))
+
+        for remaining, _, rid, growth in sorted(options):
+            if progress_after_growth(target_free, draft_free, claims.values(), rid,
+                                      target=growth, margin=0, progress=rid) is None:
+                continue
+            self._kv_progress_request_id = self._settled_ready_handoff_id = rid
+            at = self._target_forward_settled_ns
+            self._target_release_at = at, 'finisher_handoff'
+            logger.info('[CDB_TARGET_SETTLED_READY_HANDOFF] %s', json.dumps(dict(
+                id=rid, previous=pin, remaining=remaining, previous_remaining=incumbent_remaining,
+                waiting=len(waiting), target_growth=growth, free=[target_free, draft_free], at_ns=at)))
+            return
 
     def _settle_target_order_quotes(self, sample, committed):
         pending = self._target_orders_pending

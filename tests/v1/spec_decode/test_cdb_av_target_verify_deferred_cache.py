@@ -256,6 +256,43 @@ def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft
                       old_prefix, offered, q.commits['row']) == (32, None)
 
 
+@pytest.mark.parametrize('free,verify_ids,old_age,prior_handoff,expected', [
+    (9, ('pin',), True, None, 'row'),
+    (9, ('pin', 'other'), True, None, 'pin'),
+    (9, ('pin',), False, None, 'pin'),
+    (9, ('pin',), True, 'other', 'pin'),
+    (10, ('pin',), True, None, 'pin'),
+])
+def test_narrow_settled_verify_can_select_an_exact_shorter_ready_witness(
+        free, verify_ids, old_age, prior_handoff, expected):
+    import time
+
+    q, row, _, _, _ = make_queue()
+    q._exact_reclaim_deficit = True
+    q._online_ready_wait = .04
+    q._settled_ready_handoff_id = prior_handoff
+    q._target_release_at = None
+    q.s.max_model_len = 512
+    q.s.kv_cache_manager.block_pool = NS(get_num_free_blocks=lambda: free)
+    row.max_tokens, row.num_output_tokens = 100, 75
+    other = NS(**(vars(row) | {'request_id': 'other', 'num_output_tokens': 55}))
+    pin = NS(max_tokens=330, num_output_tokens=100, is_finished=lambda: False)
+    q.s.requests = {'pin': pin, 'row': row, 'other': other}
+    q.ready['other'] = {'tokens': list(range(7))}
+    old = time.monotonic_ns() - 10**9
+    new = time.monotonic_ns()
+    q._target_page_wait = {'row': old, 'other': old if old_age else new}
+    q._safe_kv_claims = lambda: [KVClaim('pin', 12, 1, 21, 1),
+                                 KVClaim('row', 3, 1, 7, 3), KVClaim('other', 3, 1, 8, 3)]
+    q.note_target_pages_available(free, verify_ids)
+    assert q._kv_progress_request_id == expected
+    if expected == 'row':
+        assert q._target_release_at == (q._target_forward_settled_ns, 'finisher_handoff')
+        assert q._settled_ready_handoff_id == 'row'
+    else:
+        assert q._target_release_at is None
+
+
 @pytest.mark.parametrize("cause", ["physical_release", "finisher_handoff"])
 def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch, cause):
     monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
