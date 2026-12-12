@@ -154,6 +154,71 @@ def test_live_donor_must_be_ready_in_current_worker_step(monkeypatch):
     sync.assert_not_called()
 
 
+@pytest.mark.parametrize("blocker", [None, "target_full", "pin_growth", "draft_debt"])
+def test_draft_page_ack_can_feed_an_owned_peer_and_a_provisional_verify(blocker):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.block_size, queue.max_k, queue.window, queue._p3_steps = 16, 8, 3, 3
+    queue._kv_reservation_policy = "domain_refill"
+    queue._model_domain_pool = DraftDomainBlockPool(5, False, 16)
+    queue.leases = {rid: queue.draft_pool.get_new_blocks(1)
+                    for rid in ("receiver", "pin", "draft_peer")}
+    queue._provisional_draft_target = queue._target_verify_deferred_cache = True
+    queue._exact_reclaim_deficit = True
+    queue._kv_progress_request_id = "pin"
+    queue._demand_draft_progress = (3, {"receiver": 3, "draft_peer": 3})
+    queue._verify_cache_debt = {"receiver": 1} if blocker == "draft_debt" else {}
+    queue.ready, queue._window_ready_trims, queue._target_page_wait = {}, {}, {}
+    queue._verify_temporary, queue.history_pages = {}, set()
+    context = {"context_tokens": 14, "fingerprint": "fp"}
+    queue.contexts = {"receiver": {"context": context}, "pin": {"context": context}}
+    queue._window_ready_counts = (3, 3, {"pin": 2})
+    requests = {}
+    for rid, length in (("receiver", 14), ("pin", 12), ("draft_peer", 10)):
+        computed = 14 if rid == "pin" and blocker == "pin_growth" else length - 1
+        requests[rid] = NS(request_id=rid, num_tokens=length, max_tokens=32, num_output_tokens=4,
+                           num_computed_tokens=computed, num_output_placeholders=0,
+                           is_finished=lambda: False)
+    free = 0 if blocker == "target_full" else 1
+    manager = NS(block_pool=NS(get_num_free_blocks=lambda: free),
+                 get_block_ids=lambda rid: [[100]], allocate_slots=Mock(return_value=["loan"]))
+    queue.s = NS(requests=requests, running=list(requests.values()), max_model_len=128,
+                 max_num_running_reqs=4, max_num_scheduled_tokens=40, kv_cache_manager=manager,
+                 scheduler_config=NS(long_prefill_token_threshold=0))
+    queue._safe_kv_claims = lambda: [
+        KVClaim(rid, 1, len(queue.leases[rid]), int(rid != "draft_peer") + 1,
+                int(rid != "draft_peer") + 1) for rid in requests]
+    queue.draft_allocation_fits_kv = Mock(return_value=False)
+    queue._fund_blocked_resident_draft = Mock(return_value=False)
+    queue.target_allocation_fits_kv = Mock(return_value=False)
+    queue.reclaim_unwritten_after_verify = Mock(return_value=False)
+    temporary = {}
+    initial_free = queue.draft_pool.get_num_free_blocks()
+    row, = queue._prepare_next_draft_pages(temporary)
+    if blocker:
+        assert row[-1] is None and not temporary
+        assert queue.draft_pool.get_num_free_blocks() == initial_free
+        return
+    assert temporary["verify_peer"] == "pin" and queue.draft_pool.get_num_free_blocks() == initial_free - 1
+    expected_tokens = [17, 18, 19, 20]
+    queue._settle_temporary_draft_page(temporary, dict(
+        window=3, steps_completed=4, ready_req_ids=["receiver", "pin"],
+        active_req_ids=["draft_peer"], progress={"receiver": 4},
+        temporary_draft_ack=dict(request="receiver", page=row[-1], kv_valid_upto=16,
+                                 fingerprint="fp", tokens=expected_tokens)))
+    assert queue.draft_pool.get_num_free_blocks() == initial_free
+    record = {"req_id": "receiver", **context, "tokens": expected_tokens}
+    queue._publish_window_ready_trims({"records": [record]})
+    queue.ready.update(receiver=record, pin={"tokens": [10, 11]})
+    assert queue.select_target_ready(list(requests), list(queue.ready), (), 40) == ("pin", "receiver")
+    # The quote does not make the borrowed page allocatable before the pin.
+    assert queue.reserve_target_ready(requests["receiver"], 5, {}, {}) is None
+    manager.allocate_slots.assert_not_called()
+    assert queue.reserve_target_ready(requests["pin"], 3, {}, {}) == ["loan"]
+    assert queue.reserve_target_ready(
+        requests["receiver"], 5, {"pin": 3}, {"pin": [10, 11]}) == ["loan"]
+    assert queue._verify_temporary == {"receiver": 1}
+
+
 @pytest.mark.parametrize("has_peer,target_fits,bad_ack", [
     (True, True, False), (True, True, True), (True, False, False), (False, True, False)])
 def test_temporary_page_is_returned_before_another_operation(has_peer, target_fits, bad_ack):

@@ -1041,6 +1041,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
+        round_offer = self.__dict__.pop("_provisional_round_offer", None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
             offered, priority, released_at = handoff
@@ -1049,6 +1050,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
                 self._target_release_ticket = priority, released_at
                 return offered
+        if round_offer is not None:
+            window, receiver, peer = round_offer
+            if (window == self.window and len(ready_ids) < capacity
+                    and {receiver, peer} <= set(ready_ids) & set(running_ids)):
+                request = self.s.requests[receiver]
+                query = len(self.ready[receiver]["tokens"]) + 1
+                if self._provisional_round_peer(
+                        receiver, request, query, {}, token_budget) == peer:
+                    ordered = (peer, receiver, *(rid for rid in ready_ids
+                                                 if rid not in (peer, receiver)))
+                    rank = {rid: index for index, rid in enumerate(ordered)}
+                    self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
+                    self._provisional_round_target = receiver, peer
+                    return ordered
         if getattr(self, "_joint_reclaim_batch", False) and ready_ids:
             # Finalize the durable rows before evaluating a temporary loan.
             # The live allocator still validates each row and acknowledges each
@@ -2120,6 +2135,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request, count, held, keep, manager.block_pool.get_num_free_blocks())
         if temporary and keep > held:
             temporary = self.target_allocation_fits_kv(request, rebuild, lookahead=0)
+        round_offer = getattr(self, "_provisional_round_target", None)
+        if (not temporary and round_offer is not None and rid == round_offer[0]
+                and round_offer[1] in scheduled_verify and needed > held
+                and not self.target_allocation_fits_kv(request, count, lookahead=0)):
+            temporary = self.admit_temporary_verify_page(request, count, scheduled_verify)
         if not (
             temporary
             or needed <= held
@@ -2765,6 +2785,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._draft_on_demand = is_enabled("CDB_AV_DRAFT_ON_DEMAND")
         self._same_window_ready_funding = is_enabled("CDB_AV_SAME_WINDOW_READY_FUNDING")
         self._temporary_draft_page = is_enabled("CDB_AV_TEMPORARY_DRAFT_PAGE")
+        self._provisional_draft_target = is_enabled("CDB_AV_PROVISIONAL_DRAFT_TARGET")
         self._window_ready_trims = {}
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
@@ -2863,6 +2884,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._temporary_draft_page and (not self._draft_on_demand
                                            or not (self._joint_reclaim_batch or self._exact_reclaim_deficit)):
             raise ValueError("Temporary Draft pages require on-demand Draft and joint reclaim")
+        if self._provisional_draft_target and (
+                not self._temporary_draft_page or not self._exact_reclaim_deficit
+                or not self._target_verify_deferred_cache or not self._coordinate_verify_recovery
+                or self._settled_verify_admission or self._joint_reclaim_batch):
+            raise ValueError("Paired provisional work requires an exact transient Verify")
         if self._packed_ready_recovery and (
                 not self._resident_draft_funding or not self.online_phase_enabled
                 or not self._uses_mixed_prefill or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3207,6 +3233,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        round_offer = self.__dict__.pop("_provisional_round_target", None)
+        if round_offer is not None:
+            receiver, peer = round_offer
+            verify = output.scheduled_spec_decode_tokens
+            if receiver in verify and peer in verify:
+                logger.info("[CDB_PROVISIONAL_DRAFT_TARGET] %s", json.dumps(dict(
+                    request=receiver, peer=peer, window=self.window,
+                    draft_steps=self._p3_steps, verify=list(verify),
+                    temporary=receiver in self._verify_temporary,
+                    k_actual=len(verify[receiver]), at_ns=time.monotonic_ns())))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:
@@ -3618,6 +3654,50 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 record["packed_ready_recovery"] = True
         trims.clear()
 
+    def _provisional_round_peer(self, rid, request, query, worker_ready, budget=None):
+        """Quote a borrowed Verify next to the current finisher on its own pages."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        s = self.s
+        pin = self._kv_progress_request_id
+        if (pin is None or pin == rid or request.is_finished() or request.num_output_placeholders
+                or self.target_rebuild_inputs(rid, self.ready.get(rid, {}))
+                or len(self.ready.keys() | worker_ready.keys() | {rid}) >= s.max_num_running_reqs):
+            return None
+        peer = s.requests.get(pin)
+        if (peer is None or peer.is_finished() or peer.num_output_placeholders
+                or self.target_rebuild_inputs(pin, self.ready.get(pin, {}))):
+            return None
+        if pin in self.ready:
+            peer_query = len(self.ready[pin]["tokens"]) + 1
+        elif pin in worker_ready:
+            peer_query = worker_ready[pin]["candidate_count"] + 1
+        else:
+            return None
+        budget = s.max_num_scheduled_tokens if budget is None else budget
+        peer_end = peer.num_computed_tokens + peer_query
+        if (query + peer_query > budget or peer_end > s.max_model_len - 1
+                or 0 < s.scheduler_config.long_prefill_token_threshold < max(query, peer_query)):
+            return None
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        if rid not in claims or pin not in claims:
+            return None
+        block = self.block_size
+        free = s.kv_cache_manager.block_pool.get_num_free_blocks()
+        current = claims[rid]
+        end = request.num_computed_tokens + query
+        owned = current.target * block
+        if (not current.target or end > s.max_model_len - 1 or not free
+                or peer_end > claims[pin].target * block
+                or request.num_computed_tokens > owned or not owned < end <= owned + block
+                or current.target >= current.max_target
+                or end - owned + self.max_k + 1 > s.max_num_scheduled_tokens):
+            return None
+        if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims.values(),
+                             margin=self._kv_progress_margin(), progress=pin) is None:
+            return None
+        return pin
+
     def _prepare_next_draft_pages(self, temporary=None):
         previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         if previous_window != self.window:
@@ -3674,15 +3754,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if (request.max_tokens - request.num_output_tokens <= count + 1
                         or request.num_computed_tokens + query > self.s.max_model_len - 1
                         or query > self.s.max_num_scheduled_tokens
-                        or self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs < 2
-                        or not self.target_allocation_fits_kv(request, query, lookahead=0)):
+                        or self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs < 2):
                     continue
+                peer = None
+                if not self.target_allocation_fits_kv(request, query, lookahead=0):
+                    if getattr(self, "_provisional_draft_target", False):
+                        peer = self._provisional_round_peer(
+                            rid, request, query, self._window_ready_offers())
+                    if peer is None:
+                        continue
                 block, = self.draft_pool.get_new_blocks(1)
                 self.leases[rid].append(block)
                 self.history_pages.add(block.block_id)
                 plan[index] = rid, position, old, block.block_id
                 temporary.update(request=rid, page=block.block_id, kv_valid_upto=position,
                                  count=count + 1)
+                if peer is not None:
+                    temporary["verify_peer"] = peer
                 break
         return plan
 
@@ -3709,6 +3797,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         blocks.pop()
         self._window_ready_trims[rid] = {
             **context, "tokens": tokens, "kv_valid_upto": valid, "packed_ready_recovery": True}
+        peer = expected.get("verify_peer")
+        if peer is not None:
+            if peer not in self.ready and peer not in status["ready_req_ids"]:
+                raise RuntimeError("Paired Draft acknowledgement lost its READY Verify peer")
+            self._provisional_round_offer = self.window, rid, peer
         logger.info("[CDB_TEMPORARY_DRAFT_PAGE_RETURN] %s", json.dumps(dict(
             request=rid, page=expected["page"], k_actual=len(tokens), window=self.window,
             step=self._p3_steps + 1, recovery_inputs=1)))
