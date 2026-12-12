@@ -646,6 +646,12 @@ class ReuseDraftSession(PersistentDraftSession):
 
     def prepare(self, plans, requests):
         self.validate_plan_caps(plans)
+        for plan in plans:
+            rid = plan.get("ready_pin_from_worker")
+            if rid is not None:
+                witness = self.members.get(rid)
+                if witness is None or not witness["ready"] or rid in self.active:
+                    raise RuntimeError("Draft slot witness no longer matches the Worker READY acknowledgement")
         # Keep the byte-level independent audit path unchanged. Production
         # requests without audit leases use the mixed Prefill+Decode path.
         if any(plan.get('audit_blocks') for plan in plans):
@@ -654,6 +660,8 @@ class ReuseDraftSession(PersistentDraftSession):
         for plan in plans:
             if plan.get('ready_pin_slot'):
                 self.members[plan['req_id']]['ready_pin_slot'] = plan['ready_pin_slot']
+                if plan.get("ready_pin_from_worker"):
+                    self.members[plan["req_id"]]["ready_pin_from_worker"] = plan["ready_pin_from_worker"]
             if plan.get('ready_funded') or 'kv_valid_upto' in (plan.get('commit') or {}):
                 self.members[plan['req_id']]['funding_trace'] = (
                     'receiver' if plan.get('ready_funded') else 'restored_donor')
@@ -799,9 +807,11 @@ class ReuseDraftSession(PersistentDraftSession):
             status['delivery_draft_width'] = len(decode_inputs) + len(pending)
         for _, start, end, _, rid, _ in pending:
             finishing_peer = self.members[rid].pop('ready_pin_slot', None)
+            acknowledged_pin = self.members[rid].pop("ready_pin_from_worker", None)
             if finishing_peer is not None:
                 logger.info('[CDB_DRAFT_READY_PIN_SLOT_FORWARD] %s', json.dumps(dict(
                     id=rid, finishing_peer=finishing_peer, window=self.window,
+                    acknowledged_pin=acknowledged_pin,
                     freed_in_this_forward=finishing_peer in status['newly_completed_req_ids'],
                     decode_rows=len(decode_inputs), prefill_rows=len(pending),
                     inputs=end-start, at_ns=time.monotonic_ns())))
@@ -2843,6 +2853,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
         self._ready_witness_one_forward = is_enabled("CDB_AV_READY_WITNESS_ONE_FORWARD")
+        self._ready_witness_current = is_enabled("CDB_AV_READY_WITNESS_CURRENT")
+        if self._ready_witness_current and (
+                not self._ready_witness_one_forward or not self._same_window_ready_funding):
+            raise ValueError("Current READY witness requires acknowledged same-window READY")
         if self._ready_witness_one_forward and (
                 not self._exact_reclaim_deficit or not self._draft_on_demand
                 or not self.online_phase_enabled):
@@ -3506,7 +3520,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return rid
         return None
 
-    def _can_finish_on_ready_witness_slot(self, request, pin, prefill_cost):
+    def _can_finish_on_ready_witness_slot(self, request, pin, prefill_cost, acknowledged=None):
         """The borrower returns a vacant Draft row on its first backed Forward."""
         if not 1 <= prefill_cost <= 2:
             return False
@@ -3515,9 +3529,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Verify both rows without charging a physical page to either pool.
         # The normal Target selector must still run after the Worker ACK.
         claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
-        ready = self.ready[pin]
+        ready = self.ready.get(pin, {})
         owner = s.requests[pin]
-        pin_work = 1 + len(ready["tokens"])
+        candidates = acknowledged["candidate_count"] if acknowledged is not None else len(ready["tokens"])
+        pin_work = 1 + candidates
         if (self.target_rebuild_inputs(pin, ready) or self._verify_cache_debt.get(rid)
                 or request.num_computed_tokens + 2 > claims[rid].target * self.block_size
                 or owner.num_computed_tokens + pin_work > claims[pin].target * self.block_size
@@ -3543,10 +3558,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ordered = self._order_draft_reclaim_receivers(ordered, refill_progress)
         active = getattr(self, '_draft_admission_active_ids', getattr(self, 'carry', {}))
         ready_pin_peer = self._next_ready_peer_for_pinned_slot(refill_progress, active) if ordered else None
+        current_ready = (self._window_ready_offers()
+                         if getattr(self, "_ready_witness_current", False) and ready_pin_peer is None else {})
+        acknowledged_pin = current_ready.get(refill_progress)
         available_witness_slot = (
-            getattr(self, '_ready_witness_one_forward', False)
-            and ready_pin_peer is None and refill_progress in self.ready
-            and len(self.ready) + 1 <= self.s.max_num_running_reqs
+            getattr(self, '_ready_witness_one_forward', False) and ready_pin_peer is None
+            and (refill_progress in self.ready or acknowledged_pin is not None)
+            and len(self.ready.keys() | current_ready.keys()) + 1 <= self.s.max_num_running_reqs
             and len(active) == self.s.max_num_running_reqs - 1
             and not getattr(self, '_draft_prefill_pending', False)
         )
@@ -3689,7 +3707,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if returns_own_slot:
                 if (extra or not on_demand or charge != prefill_cost
                         or not self._can_finish_on_ready_witness_slot(
-                            req, refill_progress, prefill_cost)):
+                            req, refill_progress, prefill_cost, acknowledged_pin)):
                     continue
                 cap, k_source = 1, 'ready_witness_draft_slot'
             short = ((not packed_recovery or extra > 0)
@@ -3763,6 +3781,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     plan['ready_pin_slot'] = ready_pin_peer
                 elif returns_own_slot:
                     plan['ready_pin_slot'] = rid
+                    if acknowledged_pin is not None:
+                        plan['ready_pin_from_worker'] = refill_progress
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise

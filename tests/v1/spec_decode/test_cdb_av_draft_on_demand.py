@@ -326,3 +326,22 @@ def test_last_draft_row_returns_after_one_owned_page_forward(case, expected):
     ]
     prefill = 3 if case == "long_recovery" else 2
     assert q._can_finish_on_ready_witness_slot(borrower, "pin", prefill) is expected
+
+
+@pytest.mark.parametrize("step, owner_exists, trimmed, accepted", [
+    (3, True, False, True), (2, True, False, False), (3, False, False, False),
+    (3, True, True, False),
+])
+def test_current_ready_offer_requires_the_latest_worker_ack_and_pages(
+    step, owner_exists, trimmed, accepted,
+):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q._p3_steps = 2, 3
+    q._window_ready_counts = 2, step, {"pin": 4}
+    q.contexts = {"pin": {"context": {"context_tokens": 17, "fingerprint": "confirmed"}}}
+    q.leases = {"pin": [object()]} if owner_exists else {}
+    q._window_ready_trims = {"pin": {}} if trimmed else {}
+    offers = q._window_ready_offers()
+    assert bool(offers) is accepted
+    if accepted:
+        assert offers["pin"] == {"context_tokens": 17, "fingerprint": "confirmed", "candidate_count": 4}
