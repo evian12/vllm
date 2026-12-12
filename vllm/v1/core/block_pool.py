@@ -166,6 +166,7 @@ class BlockPool:
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
         self.cdb_released_target_tags: dict[int, object] = {}
         self.cdb_preferred_target_block: KVCacheBlock | None = None
+        self.cdb_preferred_target_prompt_blocks: tuple[KVCacheBlock, ...] = ()
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
@@ -314,7 +315,17 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         preferred = self.cdb_preferred_target_block
-        if preferred is not None and num_blocks:
+        prompt = self.cdb_preferred_target_prompt_blocks
+        if prompt:
+            if (preferred is not None or len(prompt) > num_blocks
+                    or len({block.block_id for block in prompt}) != len(prompt)
+                    or any(block.ref_cnt or block.is_null for block in prompt)):
+                raise RuntimeError("Invalid exclusive Target prompt page selection")
+            self.cdb_preferred_target_prompt_blocks = ()
+            for block in prompt:
+                self.free_block_queue.remove(block)
+            ret = [*prompt, *self.free_block_queue.popleft_n(num_blocks - len(prompt))]
+        elif preferred is not None and num_blocks:
             self.cdb_preferred_target_block = None
             self.free_block_queue.remove(preferred)
             ret = [preferred, *self.free_block_queue.popleft_n(num_blocks - 1)]

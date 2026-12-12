@@ -13,7 +13,7 @@ def prompt(**overrides):
     fields = dict(request_id='request', prompt_token_ids=list(range(35)), prompt_embeds=None,
                   has_encoder_inputs=False, lora_request=None, skip_reading_prefix_cache=False,
                   cache_salt=None, sampling_params=NS(prompt_logprobs=None),
-                  num_computed_tokens=35, num_output_tokens=1, num_output_placeholders=0)
+                  num_prompt_tokens=35, num_computed_tokens=35, num_output_tokens=1, num_output_placeholders=0)
     return NS(**(fields | overrides))
 
 
@@ -26,7 +26,7 @@ class Manager:
         return NS(blocks=(self.owned.get(request_id, []),))
 
     def allocate_slots(self, request, num_new_tokens, *, num_new_computed_tokens):
-        assert (num_new_tokens, num_new_computed_tokens) == (19, 16)
+        assert num_new_tokens + num_new_computed_tokens == 35
         self.owned[request.request_id] = self.block_pool.get_new_blocks(3)
         return self.get_blocks(request.request_id)
 
@@ -47,9 +47,9 @@ def test_released_prompt_page_is_reused_only_while_untouched(overwrite):
     donor = prompt(request_id='done')
     page, = manager.block_pool.get_new_blocks(1)
     manager.owned[donor.request_id] = [page]
-    queue.rpc = Mock(return_value=dict(serial=1, request='done', page=page.block_id))
+    queue.rpc = Mock(return_value=dict(serial=1, request='done', pages=[page.block_id]))
     offer = queue.detach_finished_target_prompt_page(donor)
-    assert offer == (tuple(range(16)), page)
+    assert offer == (tuple(range(16)), (page,))
     manager.block_pool.free_blocks(manager.owned.pop(donor.request_id))
     queue.remember_released_target_prompt_page(offer)
     if overwrite:
@@ -81,12 +81,12 @@ def test_worker_detaches_only_the_finished_verified_prompt_mapping(monkeypatch):
                block_table=NS(np=torch.tensor([[7, 8, 9]]).numpy()), commit_block_table=Mock())
     batch = NS(req_id_to_index={'done': 0}, block_table=NS(block_tables=[table]), num_reqs=1)
     worker = NS(requests={'done': state}, input_batch=batch)
-    payload = dict(serial=1, request='done', page=7, tokens=tuple(range(16)))
+    payload = dict(serial=1, request='done', pages=[7], tokens=tuple(range(16)), page_size=16)
     wrong = payload | {'tokens': tuple(range(1, 17))}
     assert detach_finished_prompt_page(worker, wrong) == dict(declined=True, serial=1)
     assert state.block_ids[0] == [7, 8, 9]
     ack = detach_finished_prompt_page(worker, payload)
-    assert ack == dict(serial=1, request='done', page=7)
+    assert ack == dict(serial=1, request='done', pages=[7])
     assert state.block_ids[0] == table.block_table.np[0].tolist() == [0, 8, 9]
     assert detach_finished_prompt_page(worker, payload) == ack
     assert sync.call_count == 2
@@ -110,7 +110,7 @@ def test_real_allocator_counts_cached_page_as_an_exclusive_prefill_slot(tmp_path
     assert manager.allocate_slots(donor, 35) is not None
     page = manager.get_blocks('done').blocks[0][0]
     manager.free(donor)
-    queue.remember_released_target_prompt_page((queue._exclusive_prompt_page_key(receiver), page))
+    queue.remember_released_target_prompt_page((queue._exclusive_prompt_page_key(receiver), (page,)))
     if through_scheduler:
         queue.leases, queue.ready = {}, {}
         queue.begin_target_schedule = Mock()
@@ -127,3 +127,34 @@ def test_real_allocator_counts_cached_page_as_an_exclusive_prefill_slot(tmp_path
     assert manager.get_blocks('new').blocks[0][0] is page
     assert len(manager.get_blocks('new').blocks[0]) == 3
     assert page.ref_cnt == 1 and manager.block_pool.get_num_free_blocks() == 4
+
+
+@pytest.mark.parametrize('invalidate_tail, replace_tail, expected_pages', [
+    (False, False, 2), (True, False, 1), (False, True, 1),
+])
+def test_exclusive_prompt_reuses_only_the_contiguous_matching_prefix(
+    invalidate_tail, replace_tail, expected_pages,
+):
+    queue, manager = setup()
+    queue._multipage_target_prompt_reuse = True
+    donor = prompt(request_id='done')
+    blocks = manager.block_pool.get_new_blocks(3)
+    manager.owned['done'] = blocks
+    queue.rpc = Mock(return_value=dict(serial=1, request='done',
+                                       pages=[block.block_id for block in blocks[:2]]))
+    offer = queue.detach_finished_target_prompt_page(donor)
+    assert offer == (tuple(range(32)), tuple(blocks[:2]))
+    manager.block_pool.free_blocks(manager.owned.pop('done'))
+    queue.remember_released_target_prompt_page(offer)
+    if invalidate_tail:
+        pool = manager.block_pool
+        pool.cdb_preferred_target_block = blocks[1]
+        reassigned, = pool.get_new_blocks(1)
+        pool.free_blocks([reassigned])
+    receiver = prompt()
+    if replace_tail:
+        receiver.prompt_token_ids[20] = 90
+    new, skipped = queue.allocate_target_prefill_from_prompt_page(receiver, 35)
+    assert skipped == 16 * expected_pages
+    assert new.blocks[0][:expected_pages] == blocks[:expected_pages]
+    assert all(block.ref_cnt == 1 for block in new.blocks[0])

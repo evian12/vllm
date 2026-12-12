@@ -383,33 +383,34 @@ def trim_target_suffix_for_prefill(runner, payload):
 
 
 def detach_finished_prompt_page(runner, payload):
-    """Retire the finished request's mapping without modifying its prompt KV."""
+    """Retire the finished request's mappings without modifying its prompt KV."""
     import torch
 
-    ack = dict(serial=payload["serial"], request=payload["request"], page=payload["page"])
+    rid, pages = payload["request"], payload["pages"]
+    ack = dict(serial=payload["serial"], request=rid, pages=pages)
     if getattr(runner, "_cdb_last_prompt_detach", None) == (payload, ack):
         return ack
-    rid, block = payload["request"], payload["page"]
     state = runner.requests.get(rid)
-    tokens = payload["tokens"]
-    if (state is None or state.prompt_token_ids is None
+    tokens, page_size = payload["tokens"], payload["page_size"]
+    count = len(pages)
+    if (not count or type(page_size) is not int or page_size <= 0
+            or len(tokens) != count * page_size or state is None or state.prompt_token_ids is None
             or tuple(state.prompt_token_ids[:len(tokens)]) != tuple(tokens)
-            or len(state.block_ids) != 1 or not state.block_ids[0]
-            or state.block_ids[0][0] != block):
+            or len(state.block_ids) != 1 or list(state.block_ids[0][:count]) != pages):
         return {"declined": True, "serial": payload["serial"]}
     index = runner.input_batch.req_id_to_index.get(rid)
     if index is not None:
         table, = runner.input_batch.block_table.block_tables
         expected = state.block_ids[0]
         if (table.use_hybrid_blocks or table.num_blocks_per_row[index] != len(expected)
-                or table.block_table.np[index, 0] != block):
+                or table.block_table.np[index, :count].tolist() != pages):
             return {"declined": True, "serial": payload["serial"]}
     torch.cuda.synchronize()
     if index is not None:
-        table.block_table.np[index, 0] = 0
+        table.block_table.np[index, :count] = 0
         table.commit_block_table(runner.input_batch.num_reqs)
         torch.cuda.synchronize()
-    state.block_ids[0][0] = 0
+    state.block_ids[0][:count] = [0] * count
     runner._cdb_last_prompt_detach = (payload, ack)
     return ack
 

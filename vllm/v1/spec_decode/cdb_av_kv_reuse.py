@@ -2125,86 +2125,111 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         return tuple(tokens[:self.block_size])
 
+    def _intact_target_prompt_pages(self, request, entry, limit):
+        manager = self.s.kv_cache_manager
+        tags = manager.block_pool.cdb_released_target_tags
+        tokens, blocks, tag = entry
+        matching = 0
+        for index, block in enumerate(blocks[:limit]):
+            start, end = index * self.block_size, (index + 1) * self.block_size
+            if (block.ref_cnt or tags.get(block.block_id) is not tag
+                    or tuple(request.prompt_token_ids[start:end]) != tokens[start:end]):
+                break
+            matching += 1
+        return blocks[:matching]
+
     def detach_finished_target_prompt_page(self, request):
         key = self._exclusive_prompt_page_key(request)
         if (key is None or request.num_computed_tokens < self.block_size
                 or not request.num_output_tokens or request.num_output_placeholders):
             return None
         manager = self.s.kv_cache_manager
-        existing = self._exclusive_target_prompt_pages.get(key)
-        if existing is not None:
-            block, tag = existing
-            if block.ref_cnt == 0 and manager.block_pool.cdb_released_target_tags.get(block.block_id) is tag:
-                return None
         owned, = manager.get_blocks(request.request_id).blocks
-        if not owned or owned[0].ref_cnt != 1 or owned[0].is_null:
+        count = min(len(owned), (request.num_prompt_tokens - 1) // self.block_size,
+                    request.num_computed_tokens // self.block_size)
+        if not getattr(self, "_multipage_target_prompt_reuse", False):
+            count = min(count, 1)
+        blocks = tuple(owned[:count])
+        if not blocks or any(block.ref_cnt != 1 or block.is_null for block in blocks):
             return None
-        block = owned[0]
+        existing = self._exclusive_target_prompt_pages.get(key)
+        if existing is not None and len(self._intact_target_prompt_pages(request, existing, count)) == count:
+            return None
+        tokens = tuple(request.prompt_token_ids[:count * self.block_size])
         self._prompt_page_serial += 1
         payload = dict(serial=self._prompt_page_serial, request=request.request_id,
-                       page=block.block_id, tokens=key)
+                       pages=[block.block_id for block in blocks], tokens=tokens, page_size=self.block_size)
         try:
             ack = self.rpc("detach_finished_prompt_page", payload)
         except (TimeoutError, ConnectionError):
             ack = self.rpc("detach_finished_prompt_page", payload)
         if ack == {"declined": True, "serial": self._prompt_page_serial}:
             return None
-        if ack != {name: payload[name] for name in ("serial", "request", "page")}:
-            raise RuntimeError("Finished Target prompt page acknowledgement mismatch")
-        return key, block
+        if ack != {name: payload[name] for name in ("serial", "request", "pages")}:
+            raise RuntimeError("Finished Target prompt pages acknowledgement mismatch")
+        return tokens, blocks
+
+    def _discard_target_prompt_hint(self, key):
+        _, blocks, tag = self._exclusive_target_prompt_pages.pop(key)
+        tags = self.s.kv_cache_manager.block_pool.cdb_released_target_tags
+        for block in blocks:
+            if tags.get(block.block_id) is tag:
+                del tags[block.block_id]
 
     def remember_released_target_prompt_page(self, offer):
         if offer is None:
             return
-        key, block = offer
+        tokens, blocks = offer
+        key = tokens[:self.block_size]
         pool = self.s.kv_cache_manager.block_pool
-        if block.ref_cnt != 0:
-            raise RuntimeError("Target prompt page was not exclusively released")
-        pages = self._exclusive_target_prompt_pages
-        pages.pop(key, None)
-        if len(pages) >= pool.num_gpu_blocks:
-            del pages[next(iter(pages))]
+        if any(block.ref_cnt for block in blocks):
+            raise RuntimeError("Target prompt pages were not exclusively released")
+        catalog = self._exclusive_target_prompt_pages
+        if key in catalog:
+            self._discard_target_prompt_hint(key)
+        if len(catalog) >= pool.num_gpu_blocks:
+            self._discard_target_prompt_hint(next(iter(catalog)))
         tag = object()
-        pages[key] = block, tag
-        pool.cdb_released_target_tags[block.block_id] = tag
+        catalog[key] = tokens, blocks, tag
+        for block in blocks:
+            pool.cdb_released_target_tags[block.block_id] = tag
 
     def clear_exclusive_target_prompt_pages(self):
-        tags = self.s.kv_cache_manager.block_pool.cdb_released_target_tags
-        for block, tag in self._exclusive_target_prompt_pages.values():
-            if tags.get(block.block_id) is tag:
-                del tags[block.block_id]
-        self._exclusive_target_prompt_pages.clear()
+        for key in tuple(self._exclusive_target_prompt_pages):
+            self._discard_target_prompt_hint(key)
 
     def allocate_target_prefill_from_prompt_page(self, request, count):
         key = self._exclusive_prompt_page_key(request)
-        pages = self._exclusive_target_prompt_pages
-        offer = pages.get(key)
+        offer = self._exclusive_target_prompt_pages.get(key)
         if offer is None:
             return None, 0
-        page, tag = offer
+        reusable = self._intact_target_prompt_pages(request, offer, (count - 1) // self.block_size)
+        if not reusable:
+            if not self._intact_target_prompt_pages(request, offer, 1):
+                self._discard_target_prompt_hint(key)
+            return None, 0
         manager = self.s.kv_cache_manager
         pool = manager.block_pool
-        if page.ref_cnt or pool.cdb_released_target_tags.get(page.block_id) is not tag:
-            del pages[key]
-            return None, 0
-        if pool.cdb_preferred_target_block is not None:
+        if pool.cdb_preferred_target_block is not None or pool.cdb_preferred_target_prompt_blocks:
             raise RuntimeError("A Target reuse reservation was already pending")
-        pool.cdb_preferred_target_block = page
+        reused = self.block_size * len(reusable)
+        pool.cdb_preferred_target_prompt_blocks = reusable
         try:
             blocks = manager.allocate_slots(
-                request, count - self.block_size, num_new_computed_tokens=self.block_size)
+                request, count - reused, num_new_computed_tokens=reused)
         finally:
-            pool.cdb_preferred_target_block = None
+            pool.cdb_preferred_target_prompt_blocks = ()
         if blocks is None:
             return None, 0
         allocated, = manager.get_blocks(request.request_id).blocks
-        if not allocated or allocated[0] is not page or page.ref_cnt != 1:
-            raise RuntimeError("Reused Target prompt page lost exclusive ownership")
-        del pages[key]
+        if (tuple(allocated[:len(reusable)]) != reusable
+                or any(block.ref_cnt != 1 for block in reusable)):
+            raise RuntimeError("Reused Target prompt pages lost exclusive ownership")
+        self._discard_target_prompt_hint(key)
         logger.info("[CDB_TARGET_PROMPT_PAGE_REUSED] %s", json.dumps(dict(
-            id=request.request_id, page=page.block_id, skipped_inputs=self.block_size,
-            at_ns=time.monotonic_ns())))
-        return blocks, self.block_size
+            id=request.request_id, pages=[block.block_id for block in reusable],
+            skipped_inputs=reused, at_ns=time.monotonic_ns())))
+        return blocks, reused
 
     def _released_target_prefix(self, request, held, needed):
         tickets = getattr(self, "_released_verify_prefixes", None)
@@ -2914,6 +2939,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Exclusive Target prompt pages require online two-pool progress")
             self._exclusive_target_prompt_pages = {}
             self._prompt_page_serial = 0
+            self._multipage_target_prompt_reuse = is_enabled("CDB_AV_MULTIPAGE_TARGET_PROMPT_REUSE")
         self.target_owned_ready_late_fill = is_enabled("CDB_AV_OWNED_READY_LATE_FILL")
         if self.target_owned_ready_late_fill and (
                 not self._coordinate_verify_recovery or not self._exact_reclaim_deficit
