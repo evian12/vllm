@@ -46,10 +46,7 @@ class ContextFingerprintCache:
             return self.native(tokens,hasher)  # no shared cache mutation
         self.calls+=1
         if (len(tokens)>self.max_tokens or type(request).__hash__ is not object.__hash__
-                or type(request).__eq__ is not object.__eq__
-                or not (_NATIVE_TYPES.all_builtin_ints(tokens)
-                        if NATIVE_TYPES and type(tokens) in (list, tuple)
-                        else all(type(token) is int for token in tokens))):
+                or type(request).__eq__ is not object.__eq__):
             self.fallbacks+=1
             return self.native(tokens,hasher)
         try:
@@ -57,10 +54,20 @@ class ContextFingerprintCache:
         except TypeError:
             self.fallbacks+=1
             return self.native(tokens,hasher)
-        immutable=tuple(tokens)
         previous=self.entries.get(request)
-        if (previous is not None and previous.hasher() is hasher
-                and previous.tokens==immutable):
+        matching_hasher = previous is not None and previous.hasher() is hasher
+        native_hit = (matching_hasher and _NATIVE_EQUAL is not None
+                      and _NATIVE_EQUAL(tokens, previous.tokens))
+        if native_hit:
+            immutable = previous.tokens
+        else:
+            if not (_NATIVE_TYPES.all_builtin_ints(tokens)
+                    if NATIVE_TYPES and type(tokens) in (list, tuple)
+                    else all(type(token) is int for token in tokens)):
+                self.fallbacks+=1
+                return self.native(tokens,hasher)
+            immutable = tuple(tokens)
+        if native_hit or (matching_hasher and previous.tokens == immutable):
             # Immutable builtin-int equality to a validated old tuple proves
             # range/count/encoding identity, including same-length mutations.
             digest=previous.fingerprint;self.hits+=1
@@ -84,7 +91,7 @@ class ContextFingerprintCache:
                 source=__file__,calls=self.calls,hits=self.hits,misses=self.misses,
                 fallbacks=self.fallbacks,entries=len(self.entries),max_entries=self.max_entries,max_tokens=self.max_tokens,
                 full_typed_prefix_equality=True,request_weak_references=True,
-                owner_thread_only=True,native_exact_type_check=NATIVE_TYPES,
+                owner_thread_only=True,native_exact_type_check=NATIVE_TYPES, native_fused_equality=_NATIVE_EQUAL is not None,
                 native_type_calls=_NATIVE_TYPES.calls() if NATIVE_TYPES else 0,
                 native_module=_NATIVE_TYPES.__file__ if NATIVE_TYPES else None)))
         # Do not share a mutable dict with a caller or stored Carry snapshot.
@@ -97,6 +104,7 @@ _NATIVE_TYPES=None
 if NATIVE_TYPES:
     if not ENABLED:raise ValueError('Native type predicate requires context fingerprint cache')
     from vllm.v1.spec_decode import _cdb_av_prefix_types as _NATIVE_TYPES
+_NATIVE_EQUAL=getattr(_NATIVE_TYPES,'same_builtin_ints',None)
 VALIDATE=flag('CDB_AV_CONTEXT_FINGERPRINT_VALIDATE')
 LONG_CONTEXT=flag('CDB_EXPERIMENT_LONG_CONTEXT_FP_CACHE')
 if LONG_CONTEXT and not (ENABLED and NATIVE_TYPES):
