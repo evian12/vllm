@@ -17,6 +17,24 @@ def test_existing_page_uses_last_position_without_materializing_last_candidate(p
     assert q._draft_cap_on_retained_pages(prefix,held,8)==limit
 
 
+@pytest.mark.parametrize('published,ack_step,pages,cap,expected', [
+    (True, 0, 2, 8, 'finish'), (False, 7, 2, 8, 'finish'),
+    (False, 6, 2, 8, None), (True, 0, 1, 8, None), (True, 0, 2, 6, None),
+])
+def test_ready_witness_lends_slot_only_for_a_backed_hard_stop(published, ack_step, pages, cap, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size, q.window, q._p3_steps = 16, 2, 7
+    q._exact_reclaim_deficit = q._same_window_ready_funding = True
+    q._window_ready_trims = {}
+    q._window_ready_counts = 2, ack_step, {'pin': 4}
+    q.ready = {'pin': {}} if published else {}
+    q.contexts = {'finish': {'cap': cap}, 'pin': {'context': {'context_tokens': 18}}}
+    q._demand_draft_progress = 2, {'finish': 7}
+    q.leases = {'finish': [object()] * pages, 'pin': [object()]}
+    q.s = NS(max_num_running_reqs=4, requests={'finish': NS(num_tokens=10)})
+    assert q._next_ready_peer_for_pinned_slot('pin', {'first', 'second', 'finish'}) == expected
+
+
 @pytest.mark.parametrize("can_allocate,can_reclaim,new,expect_donor", [
     (True,False,19,False),(False,True,19,True),(False,False,None,True)])
 def test_boundary_grows_only_at_next_real_input_or_stops(can_allocate,can_reclaim,new,expect_donor):

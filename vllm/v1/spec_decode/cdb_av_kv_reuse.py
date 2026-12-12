@@ -651,6 +651,8 @@ class ReuseDraftSession(PersistentDraftSession):
             return self._prepare_legacy(plans, requests)
         result = self._prepare_mixed(plans, requests)
         for plan in plans:
+            if plan.get('ready_pin_slot'):
+                self.members[plan['req_id']]['ready_pin_slot'] = plan['ready_pin_slot']
             if plan.get('ready_funded') or 'kv_valid_upto' in (plan.get('commit') or {}):
                 self.members[plan['req_id']]['funding_trace'] = (
                     'receiver' if plan.get('ready_funded') else 'restored_donor')
@@ -793,6 +795,13 @@ class ReuseDraftSession(PersistentDraftSession):
         # Parent executes one packed forward and updates token/progress state.
         status = super().step()
         for _, start, end, _, rid, _ in pending:
+            finishing_peer = self.members[rid].pop('ready_pin_slot', None)
+            if finishing_peer is not None:
+                logger.info('[CDB_DRAFT_READY_PIN_SLOT_FORWARD] %s', json.dumps(dict(
+                    id=rid, finishing_peer=finishing_peer, window=self.window,
+                    freed_in_this_forward=finishing_peer in status['newly_completed_req_ids'],
+                    decode_rows=len(decode_inputs), prefill_rows=len(pending),
+                    inputs=end-start, at_ns=time.monotonic_ns())))
             role = self.members[rid].pop('funding_trace', None)
             if role:
                 logger.info('[CDB_DRAFT_FUNDING_FORWARD] %s', json.dumps(dict(
@@ -3418,6 +3427,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             ordered[slot] = requests[index]
         return ordered
 
+    def _next_ready_peer_for_pinned_slot(self, pin, active):
+        """Lend the READY witness's vacant Draft row through an exact hard stop."""
+        if (not getattr(self, '_exact_reclaim_deficit', False) or pin is None or pin in active
+                or len(active) != self.s.max_num_running_reqs - 1):
+            return None
+        if pin not in self.ready and (not getattr(self, '_same_window_ready_funding', False)
+                                      or pin not in self._window_ready_offers()):
+            return None
+        for rid, count, position, blocks in self._draft_decode_page_positions():
+            cap = self.contexts.get(rid, {}).get('cap')
+            if rid in active and cap == count + 1 and position < len(blocks) * self.block_size:
+                return rid
+        return None
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
@@ -3430,6 +3453,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ordered = self._deadline_draft_order(requests, refill_progress)
         swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
         ordered = self._order_draft_reclaim_receivers(ordered, refill_progress)
+        active = getattr(self, '_draft_admission_active_ids', getattr(self, 'carry', {}))
+        ready_pin_peer = self._next_ready_peer_for_pinned_slot(refill_progress, active) if ordered else None
         for req in ordered:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -3438,13 +3463,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (rid in self.leases or rid in self.ready or rid in self.inflight or req.status!=RequestStatus.RUNNING
                     or req.is_finished() or not req.num_output_tokens or req.spec_token_ids
                     or not self.has_confirmed_draft_context(req)):continue
+            lends_ready_slot = (ready_pin_peer is not None
+                                and len(active) + len(plans) == self.s.max_num_running_reqs - 1)
             if self.progress_kv_enabled:
                 from vllm.v1.spec_decode.cdb_av_kv_progress import can_refill_with_progress
-                active = getattr(self, '_draft_admission_active_ids', self.carry)
                 if not can_refill_with_progress(
                         self.s.max_num_running_reqs, active,
                         [plan['req_id'] for plan in plans], rid,
-                        progress=refill_progress):
+                        progress=None if lends_ready_slot else refill_progress):
                     continue
             reason = self.unsupported_reason(req)
             if reason is not None:
@@ -3521,7 +3547,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             if (os.getenv('CDB_AV_CHUNKED_DRAFT_PREFILL') == '1'
                     and token_limit and prefill_cost > token_limit):
-                if plans or (commit and commit.get('packed_ready_recovery')):
+                if lends_ready_slot or plans or (commit and commit.get('packed_ready_recovery')):
                     continue
                 charge = token_limit
             if charge > budget:
@@ -3627,6 +3653,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     plan['exact_draft_input_slots'] = True
                 if on_demand:
                     plan['draft_on_demand'] = True
+                if lends_ready_slot:
+                    plan['ready_pin_slot'] = ready_pin_peer
             except BaseException:
                 self._rollback_allocations([audit_blocks,new_blocks])
                 raise
@@ -3641,7 +3669,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.leases[rid]=blocks
             self.admit_draft_wait(rid)
             self.history_pages.update(b.block_id for b in blocks)
-            self.contexts[rid]={'context':ctx,'computed':req.num_computed_tokens}
+            self.contexts[rid]={'context': ctx, 'computed': req.num_computed_tokens, 'cap': cap}
             if audit_blocks:
                 self.audit_leases[rid]=audit_blocks
                 self._audit_staged = True
