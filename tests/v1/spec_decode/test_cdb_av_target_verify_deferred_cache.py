@@ -506,3 +506,28 @@ def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_row
     assert q._verify_cache_debt == expected_debt
     assert q.rpc.call_count == (0 if other_ends else 2)
     assert len(owned['first']) == len(owned['second']) == (3 if other_ends else 2)
+
+
+@pytest.mark.parametrize('enabled, debt, query, admits', [
+    (False, 2, 11, False), (True, 9, 11, False), (True, 2, 17, False),
+    (True, 2, 11, True),
+])
+def test_folded_repeat_loan_reuses_the_same_page_at_most_once(enabled, debt, query, admits):
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = True
+    q._folded_repeat_verify_loans = {} if enabled else None
+    row.num_computed_tokens = 48
+    row.num_tokens = row.num_computed_tokens + 1 + debt
+    q._verify_cache_debt['row'] = debt
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    peer = {'other': [10]}
+    assert q.admit_temporary_verify_page(row, query, peer) is admits
+    if not admits:
+        assert pool.get_num_free_blocks() == 1 and not q.rpc.called
+        return
+    owned.extend(pool.get_new_blocks(1))
+    assert q._folded_repeat_verify_loans == {'row': 3}
+    row.num_computed_tokens, row.num_tokens = 51, 52
+    q.settle_temporary_verify_page(('other', 'row'))
+    assert q._verify_cache_debt['row'] == 3 and pool.get_num_free_blocks() == 1
+    assert not q.admit_temporary_verify_page(row, 12, peer)

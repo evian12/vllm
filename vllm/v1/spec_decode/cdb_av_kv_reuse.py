@@ -2193,9 +2193,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Use a physically free Target page without promising durable growth."""
         rid = request.request_id
         borrowed = self._verify_temporary
+        debt = self._verify_cache_debt.get(rid, 0)
+        repeat = getattr(self, '_folded_repeat_verify_loans', None)
         if (not self._target_verify_deferred_cache or not scheduled_verify
-                or rid not in self.ready or rid in borrowed
-                or request.num_output_placeholders or rid in self._verify_cache_debt):
+                or rid not in self.ready or rid in borrowed or request.num_output_placeholders
+                or (debt and (repeat is None or debt > self.max_k))):
             return False
         if borrowed and (not getattr(self, "_multiple_ready_verify_loans", False)
                          or not scheduled_verify.keys() - borrowed.keys()
@@ -2224,6 +2226,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         current = next(c for c in claims if c.request_id == rid)
         free = manager.block_pool.get_num_free_blocks()
         pin = self._live_progress_id(claims)
+        if debt and (repeat.get(rid) == current.target
+                     or request.num_computed_tokens != current.target * block
+                     or request.num_tokens - 1 - request.num_computed_tokens != debt
+                     or self.target_rebuild_inputs(rid, self.ready[rid]) != debt):
+            return False
         needed = (request.num_computed_tokens + count + block - 1) // block
         max_rebuild = request.num_computed_tokens + count - current.target * block
         if (rid == pin or free < 1 or needed != current.target + 1
@@ -2249,6 +2256,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
         self._verify_temporary[rid] = current.target
+        if debt:
+            repeat[rid] = current.target
         if incumbent is not None:
             self._defer_prefill_for(incumbent, "temporary_verify")
         return True
@@ -2788,6 +2797,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_release_at = None
         self._verify_temporary = {}
         self._verify_cache_debt = {}
+        self._folded_repeat_verify_loans = None
+        if is_enabled('CDB_AV_FOLDED_REPEAT_VERIFY_LOAN'):
+            if not self._exact_reclaim_deficit or not self._target_verify_deferred_cache:
+                raise ValueError('Repeated folded Verify requires exact deferred Target caching')
+            self._folded_repeat_verify_loans = {}
         if self._target_verify_deferred_cache and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or not self._uses_mixed_prefill):
@@ -3097,6 +3111,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for rid in tuple(debt):
             if rid not in self.s.requests:
                 del debt[rid]
+        repeat = getattr(self, '_folded_repeat_verify_loans', None)
+        if repeat:
+            for rid in repeat.keys() - debt.keys():
+                del repeat[rid]
         waiting = getattr(self, "_target_page_wait", {})
         for rid in tuple(waiting):
             if rid not in self.ready:
@@ -3156,6 +3174,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        repeat = getattr(self, '_folded_repeat_verify_loans', None)
+        if repeat:
+            for rid in self._verify_temporary.keys() & self._verify_cache_debt.keys() & repeat.keys():
+                logger.info('[CDB_TARGET_VERIFY_REPEAT_LOAN] %s', json.dumps(dict(
+                    id=rid, rebuild=self._verify_cache_debt[rid],
+                    candidates=len(output.scheduled_spec_decode_tokens[rid]),
+                    retained_pages=repeat[rid], at_ns=time.monotonic_ns())))
         if len(getattr(self, "_verify_temporary", ())) > 1:
             logger.info("[CDB_TARGET_VERIFY_BATCH_LOANS] %s", json.dumps(dict(
                 borrowers=list(self._verify_temporary), verify=list(output.scheduled_spec_decode_tokens),
