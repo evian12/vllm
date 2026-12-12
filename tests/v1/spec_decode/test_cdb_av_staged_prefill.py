@@ -219,6 +219,30 @@ def test_one_real_page_can_widen_a_backed_draft_forward_with_separate_target_ver
                                         **(args | {"budget": 5}), **active)
 
 
+def test_ready_donation_can_use_a_backed_owned_verify_after_full_attempts_fail():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    claims = [KVClaim('pin', 1, 1, 1, 1), KVClaim('next', 2, 1, 2, 2),
+              KVClaim('donor', 2, 3, 3, 3), KVClaim('blocked', 2, 1, 3, 1),
+              KVClaim('alternate', 2, 2, 2, 2)]
+    offer = (ReadySuffix('donor', 3, 1, 33), 1, 35)
+    blocked_alternative = (ReadySuffix('blocked', 1, 1, 2), 1, 4)
+    full_alternative = (ReadySuffix('alternate', 2, 1, 25), 0, 27)
+    args = dict(block=16, progress='pin', target_growth=0, budget=40, capacity=4,
+                packed_prefill=True)
+    assert not exact_draft_funding_plan((0, 0), claims, 'next', 1, [offer], **args)
+    assert exact_draft_funding_plan((0, 0), claims, 'next', 1, [offer], **args,
+                                    owned_verify_donors={'donor'}) == (('donor', 2),)
+    assert exact_draft_funding_plan((0, 0), claims, 'next', 1,
+                                    [offer, blocked_alternative, full_alternative], **args,
+                                    owned_verify_donors={'donor'}) == (('alternate', 1),)
+    assert not exact_draft_funding_plan((0, 0), claims, 'next', 1, [offer],
+                                        **(args | {'target_growth': 1}), owned_verify_donors={'donor'})
+    blocked = [KVClaim('pin', 1, 1, 2, 1), *claims[1:]]
+    assert not exact_draft_funding_plan((0, 0), blocked, 'next', 1, [offer], **args,
+                                        owned_verify_donors={'donor'})
+
+
 def test_exact_target_claim_does_not_add_prefill_lookahead_to_verify_suffix():
     from types import SimpleNamespace as NS
     from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue

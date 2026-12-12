@@ -33,12 +33,20 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
         return {}
     choices = {offer.request_id: offer for offer in offers}
 
-    def fill(excluded):
-        def page_cost(offer, already):
-            boundary = (offer.held - already - 1) * block
-            replay = min(block, max(0, offer.valid_inputs - boundary))
-            return replay + offer.urgency
+    def page_cost(offer, already):
+        boundary = (offer.held - already - 1) * block
+        replay = min(block, max(0, offer.valid_inputs - boundary))
+        return replay + offer.urgency
 
+    if deficit == 1:
+        ranked = sorted(choices.values(), key=lambda offer: (page_cost(offer, 0), offer.request_id))
+        for offer in ranked:
+            taken = {offer.request_id: 1}
+            if feasible(taken):
+                return taken
+        return {}
+
+    def fill(excluded):
         heap = [(page_cost(offer, 0), rid) for rid, offer in choices.items() if rid != excluded]
         heapify(heap)
         taken = {}
@@ -69,7 +77,8 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
 
 def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
                              block, progress, target_growth, budget, capacity,
-                             packed_decode=False, packed_prefill=False, failures=None):
+                             packed_decode=False, packed_prefill=False,
+                             owned_verify_donors=(), failures=None):
     """Pay the actual shortfall while retaining each row's next Verify path."""
     from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
@@ -94,8 +103,9 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
     by_id = {offer.request_id: (offer, growth, restore)
              for offer, growth, restore in offers if offer.request_id not in (progress, receiver)}
 
-    def usable(taken, *, separate_verify=False):
-        stage = 'separate_verify' if separate_verify else 'joint_verify'
+    def usable(taken, *, separate_verify=False, owned_prefix=False):
+        stage = ('owned_prefix_verify' if owned_prefix else
+                 'separate_verify' if separate_verify else 'joint_verify')
         if len(taken) > capacity:
             return reject(stage, receiver, 'donor_row_budget')
         revised = dict(owners)
@@ -106,7 +116,9 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
             offer, growth, restore = by_id[rid]
             claim = owners[rid]
             if claim.target + growth > claim.max_target:
-                return reject(stage, rid, 'donor_target_claim')
+                if not (owned_prefix and rid in owned_verify_donors):
+                    return reject(stage, rid, 'donor_target_claim')
+                growth = 0
             keep = offer.held - count
             if restore:
                 inputs += max(0, restore - keep * block) - 1
@@ -136,7 +148,9 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
 
         if separate_verify:
             # Check the ACK-backed transfer plus each Verify independently.
-            return all(prove({rid: growth}, rid) for rid, growth in growths.items())
+            return all(prove({rid: growth}, rid)
+                       or (owned_prefix and rid in owned_verify_donors and prove({rid: 0}, rid))
+                       for rid, growth in growths.items())
         return prove(growths, receiver)
 
     suffixes = [offer for offer, _, _ in by_id.values()]
@@ -146,6 +160,11 @@ def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
         # Verify does not have to put the donor and recipient in the same batch.
         taken = choose_ready_suffixes(suffixes, deficit, block,
                                      lambda plan: usable(plan, separate_verify=True))
+        if not taken and owned_verify_donors:
+            # Try the shorter Verify only once every full-query option failed.
+            taken = choose_ready_suffixes(
+                suffixes, deficit, block,
+                lambda plan: usable(plan, separate_verify=True, owned_prefix=True))
     return tuple((rid, by_id[rid][0].held - count) for rid, count in taken.items())
 
 

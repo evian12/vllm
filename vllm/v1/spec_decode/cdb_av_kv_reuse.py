@@ -2134,6 +2134,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
 
+    def _owned_target_verify_cap(self, request, candidates, held):
+        prefix_count = min(candidates - 1, held * self.block_size - request.num_tokens)
+        return prefix_count if prefix_count >= max(2, (candidates + 1) // 2) else 0
+
     def reserve_owned_target_prefix(self, request, scheduled_verify):
         """Add a useful Verify prefix to an existing batch after full growth failed."""
         if (not getattr(self, '_exact_reclaim_deficit', False) or not scheduled_verify
@@ -2144,8 +2148,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         candidates = record['tokens']
         manager = self.s.kv_cache_manager
         held = len(manager.get_block_ids(rid)[0])
-        prefix_count = min(len(candidates) - 1, held * self.block_size - request.num_tokens)
-        if prefix_count < max(2, (len(candidates) + 1) // 2):
+        prefix_count = self._owned_target_verify_cap(request, len(candidates), held)
+        if not prefix_count:
             return None
         work = request.num_tokens + prefix_count - request.num_computed_tokens
         blocks = manager.allocate_slots(request, work, num_lookahead_tokens=0)
@@ -2913,6 +2917,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         offers, exact_offers = [], []
         now = time.monotonic() if exact else 0.
         window_ready = self._window_ready_offers() if same_window else {}
+        witness_work = 0
+        witness_record = window_ready.get(pin) or self.ready.get(pin)
+        if exact and (packed_decode or packed_prefill) and witness_record:
+            witness = self.s.requests[pin]
+            count = (witness_record['candidate_count'] if pin in window_ready
+                     else len(witness_record['tokens']))
+            if count and verify_growth(witness, count, witness_record) == 0:
+                witness_work = count + 1 + self.target_rebuild_inputs(pin, witness_record)
+        owned_verify_donors = set()
         for did, row in (self.ready | window_ready).items():
             req = self.s.requests.get(did)
             fresh = did in window_ready
@@ -2937,6 +2950,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     priority = 0. if terminal else self._ready_reclaim_urgency(did, now)
                     offer = ReadySuffix(did, len(pages), expendable, 0 if terminal else valid, priority)
                     exact_offers.append((offer, growth, 0 if terminal else valid + 2))
+                    if witness_work and growth:
+                        usable = self._owned_target_verify_cap(req, candidates, owners[did].target)
+                        work = req.num_tokens + usable - req.num_computed_tokens
+                        if usable and witness_work + work <= self.s.max_num_scheduled_tokens:
+                            owned_verify_donors.add(did)
         if exact:
             receiver_growth = verify_growth(request, 1 if first_draft else cap)
             proof_failures = set() if exact_offers and (packed_decode or packed_prefill) else None
@@ -2944,7 +2962,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
                 target_growth=receiver_growth, budget=self.s.max_num_scheduled_tokens,
                 capacity=self.s.max_num_running_reqs, packed_decode=packed_decode,
-                packed_prefill=packed_prefill, failures=proof_failures)
+                packed_prefill=packed_prefill, owned_verify_donors=owned_verify_donors,
+                failures=proof_failures)
         else:
             plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                       progress=pin, target_growth=verify_growth(request,cap))
@@ -2959,6 +2978,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request._cdb_ready_funding_offer = marker
             exact_quote = (dict(target_growth=receiver_growth, packed_decode=packed_decode,
                                 packed_prefill=packed_prefill) if exact else {})
+            if owned_verify_donors:
+                exact_quote['owned_verify_donors'] = sorted(owned_verify_donors)
             if exact and proof_failures and not plan:
                 exact_quote['proof_failures'] = sorted(proof_failures)
             logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
