@@ -587,3 +587,47 @@ def test_repeat_verify_prices_actual_debt_or_a_guaranteed_peer_repayment(
     else:
         assert q.admit_temporary_verify_page(row, 11, selected) is expected
     assert len(owned) == 3 and pool.get_num_free_blocks() == 1 and not q.rpc.called
+
+
+@pytest.mark.parametrize('barrier', [None, 'single_row', 'too_recent', 'no_free', 'once', 'no_gain'])
+def test_one_page_debt_verify_preserves_the_worker_candidates_and_actual_kv(barrier):
+    import time
+
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = q._one_page_debt_verify = q._priced_folded_repeat_verify = True
+    q._folded_repeat_verify_loans = {'row': 3} if barrier == 'once' else {}
+    q._verify_cache_debt['row'] = 9
+    q._target_page_wait = {'row': time.monotonic_ns() - (0 if barrier == 'too_recent' else 10**9)}
+    q._draft_deadline = DraftDeadline('shadow', .050, objective='joint')
+    q._draft_deadline.target_cycle_s = .050
+    q._draft_deadline.service['row'] = (1, 7, 1 if barrier == 'no_gain' else 8)
+    q.s.kv_cache_manager.get_block_ids = lambda _rid: ([b.block_id for b in owned],)
+    row.num_computed_tokens, row.num_tokens = 48, 58
+    row.num_output_tokens, row.max_tokens = 30, 90
+    candidates = q.ready['row']['tokens']
+    pool.get_new_blocks(pool.get_num_free_blocks() - int(barrier != 'no_free'))
+
+    def allocate(request, count, *, num_lookahead_tokens):
+        assert request is row and count == 16 and num_lookahead_tokens == 0
+        owned.extend(pool.get_new_blocks(1))
+        return owned
+
+    q.s.kv_cache_manager.allocate_slots = allocate
+    peers = {} if barrier == 'single_row' else {'pin': [30, 31]}
+    result = q.reserve_target_debt_prefix(row, peers)
+    if barrier:
+        assert result is None and len(owned) == 3 and not q._verify_temporary
+        assert q.ready['row']['tokens'] is candidates and not q.rpc.called
+        return
+    assert result == (owned, 16) and len(owned) == 4
+    assert q.ready['row']['draft_tokens'] is candidates
+    assert q.ready['row']['tokens'] == candidates[:6]
+    assert q._verify_temporary == q._folded_repeat_verify_loans == {'row': 3}
+    assert not q._target_page_wait and not q.rpc.called
+    row.num_computed_tokens, row.num_tokens = 60, 61
+    q.settle_temporary_verify_page()
+    assert q._verify_cache_debt == {'row': 12}
+    assert len(owned) == 3 and pool.get_num_free_blocks() == 1
+    assert q.rpc.call_args.args[1]['request'] == 'row'

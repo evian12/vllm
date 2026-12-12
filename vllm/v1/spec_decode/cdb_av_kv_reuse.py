@@ -35,7 +35,8 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
         return 0, 'commit_prefix', 'generated_missing_or_empty'
 
     accepted = len(generated) - 1
-    if not 0 <= accepted <= len(drafts):
+    verified_count = certificate.get('verified_count', len(drafts))
+    if type(verified_count) is not int or not 0 <= accepted <= verified_count <= len(drafts):
         return 0, 'commit_prefix', 'accepted_count_out_of_range'
     if generated[:accepted] != drafts[:accepted]:
         return 0, 'commit_prefix', 'accepted_tokens_differ_from_drafts'
@@ -2144,6 +2145,51 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
 
+    def reserve_target_debt_prefix(self, request, scheduled_verify):
+        """Fold a blocked two-page query into one page of a running Verify batch."""
+        if (not getattr(self, '_one_page_debt_verify', False) or not scheduled_verify
+                or request.num_output_placeholders):
+            return None
+        rid = request.request_id
+        debt = self._verify_cache_debt.get(rid, 0)
+        if not debt:
+            return None
+        waited_since = self._target_page_wait.get(rid)
+        history = self._draft_deadline
+        cycle = history.target_cycle_s if history else None
+        if (waited_since is None or cycle is None
+                or (time.monotonic_ns() - waited_since) / 1e9 < 2 * cycle):
+            return None
+
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        record = self.ready[rid]
+        candidates = record['tokens']
+        manager = self.s.kv_cache_manager
+        held = len(manager.get_block_ids(rid)[0])
+        prefix = (held + 1) * self.block_size - request.num_tokens
+        remaining = request.max_tokens - request.num_output_tokens
+        if (not max(2, (len(candidates) + 1) // 2) <= prefix < len(candidates)
+                or remaining <= 0):
+            return None
+        expected = projected_tokens(history.service.get(rid), prefix, remaining)
+        if expected is None or expected < 2:
+            return None
+        work = request.num_tokens - request.num_computed_tokens + prefix
+        if not self.admit_temporary_verify_page(
+                request, work, scheduled_verify, debt_prefix=prefix):
+            return None
+        blocks = manager.allocate_slots(request, work, num_lookahead_tokens=0)
+        if blocks is None:
+            raise RuntimeError('Debt prefix Verify lost its one physical page')
+        record['draft_tokens'] = candidates
+        record['tokens'] = candidates[:prefix]
+        self._target_page_wait.pop(rid)
+        logger.info('[CDB_TARGET_ONE_PAGE_DEBT_VERIFY] %s', json.dumps(dict(
+            id=rid, rebuild=debt, offered=len(candidates), verified=prefix, work=work,
+            peers=len(scheduled_verify), expected=expected, at_ns=time.monotonic_ns())))
+        return blocks, work
+
     def _verified_rebuild_floor(self, request, held, rebuild):
         rebuilt = (request.num_computed_tokens + rebuild + self.block_size - 1) // self.block_size
         return max(held, rebuilt) if rebuild else held
@@ -2189,15 +2235,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         debt = getattr(self, "_verify_cache_debt", {}).get(req.request_id)
         return bool(debt and req.num_computed_tokens == req.num_tokens - 1 - debt)
 
-    def admit_temporary_verify_page(self, request, count, scheduled_verify):
+    def admit_temporary_verify_page(self, request, count, scheduled_verify, *, debt_prefix=None):
         """Use a physically free Target page without promising durable growth."""
         rid = request.request_id
         borrowed = self._verify_temporary
         debt = self._verify_cache_debt.get(rid, 0)
         repeat = getattr(self, '_folded_repeat_verify_loans', None)
+        debt_limit = self.max_k if debt_prefix is None else self.block_size - debt_prefix - 1
         if (not self._target_verify_deferred_cache or not scheduled_verify
                 or rid not in self.ready or rid in borrowed or request.num_output_placeholders
-                or (debt and (repeat is None or debt > self.max_k))):
+                or (debt and (repeat is None or debt > debt_limit))):
             return False
         if borrowed and (not getattr(self, "_multiple_ready_verify_loans", False)
                          or not scheduled_verify.keys() - borrowed.keys()
@@ -2256,7 +2303,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if progress_sequence(free, draft_free, claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
-        if debt and getattr(self, '_priced_folded_repeat_verify', False):
+        if debt and debt_prefix is None and getattr(self, '_priced_folded_repeat_verify', False):
             advantage = self._price_folded_repeat_verify(
                 request, debt, claims, free, draft_free, scheduled_verify, borrowed)
             logger.info('[CDB_TARGET_REPEAT_LOAN_PRICE] %s', json.dumps(dict(
@@ -2794,6 +2841,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._retry_ready_with_verify_peer = is_enabled("CDB_AV_RETRY_READY_WITH_VERIFY_PEER")
         self._multiple_ready_verify_loans = is_enabled("CDB_AV_MULTIPLE_READY_VERIFY_LOANS")
         self._multi_loan_settled_finisher = is_enabled("CDB_AV_MULTI_LOAN_SETTLED_FINISHER")
+        self._one_page_debt_verify = is_enabled("CDB_AV_ONE_PAGE_DEBT_VERIFY")
         if self._multi_loan_settled_finisher and not (
                 self._multiple_ready_verify_loans and self._exact_reclaim_deficit):
             raise ValueError("Batch Verify finisher handoff requires multiple exact Verify loans")
@@ -2867,6 +2915,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not self._exact_reclaim_deficit or not self._target_verify_deferred_cache:
                 raise ValueError('Repeated folded Verify requires exact deferred Target caching')
             self._folded_repeat_verify_loans = {}
+        if self._one_page_debt_verify and not (
+                self._multi_loan_settled_finisher and self._draft_deadline is not None
+                and self._folded_repeat_verify_loans is not None):
+            raise ValueError("One-page debt Verify requires measured service and folded exact settlement")
         self._priced_folded_repeat_verify = is_enabled('CDB_AV_PRICED_FOLDED_REPEAT_VERIFY')
         if self._priced_folded_repeat_verify and self._folded_repeat_verify_loans is None:
             raise ValueError('Pricing folded repeats requires folded Verify loans')
@@ -3368,6 +3420,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         )
         if 'kv_valid_upto' in record:
             self.commits[req.request_id]['kv_valid_upto'] = record['kv_valid_upto']
+        if 'draft_tokens' in record:
+            self.commits[req.request_id].update(
+                drafts=record['draft_tokens'], verified_count=len(drafts))
         if record.get('packed_ready_recovery'):
             self.commits[req.request_id]['packed_ready_recovery'] = True
 

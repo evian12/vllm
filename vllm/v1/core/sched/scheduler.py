@@ -489,9 +489,8 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            # A CDB Ready request is verified atomically. If the current
-            # Target token budget can cover only a prefix of its candidates,
-            # leave the complete request in Ready for a later Target step.
+            # A partial token budget alone leaves the complete request in
+            # Ready. The reservation path may fit a smaller physical query.
             if p2 is not None and not p2.can_schedule_verify(
                 request, num_new_tokens
             ):
@@ -506,10 +505,13 @@ class Scheduler(SchedulerInterface):
                         request, num_new_tokens, num_scheduled_tokens,
                         scheduled_spec_decode_tokens)
                 if new_blocks is None:
-                    if ready_without_peer is not None and not scheduled_spec_decode_tokens:
-                        ready_without_peer.append(request)
-                    req_index += 1
-                    continue
+                    prefix = p2.reserve_target_debt_prefix(request, scheduled_spec_decode_tokens)
+                    if prefix is None:
+                        if ready_without_peer is not None and not scheduled_spec_decode_tokens:
+                            ready_without_peer.append(request)
+                        req_index += 1
+                        continue
+                    new_blocks, num_new_tokens = prefix
             elif (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True
