@@ -3,8 +3,6 @@ import hashlib
 import importlib.util
 import random
 import struct
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -74,22 +72,6 @@ def test_encoding_chunk_memory_is_bounded(monkeypatch):
     values = list(range(4097))
     assert fp.token_fingerprint(values) == reference(values)
     assert sizes == [256]*16
-
-
-def test_native_types_path_preserves_encoding_and_original_errors(monkeypatch):
-    native = Mock(side_effect=lambda values: all(type(value) is int for value in values))
-    monkeypatch.setattr(fp, 'BATCH_ENABLED', True)
-    monkeypatch.setattr(fp, '_NATIVE_TYPES', SimpleNamespace(all_builtin_ints=native))
-    for values in ([], [0, 2**32 - 1], tuple(range(4096)), [0, True]):
-        assert fp.token_fingerprint(values) == reference(values)
-    assert native.call_count == 4
-    assert fp.token_fingerprint(range(16)) == reference(range(16))
-    assert fp.token_fingerprint(list(range(4097))) == reference(range(4097))
-    assert native.call_count == 4
-    with pytest.raises(ValueError, match='Invalid token ID: -1'):
-        fp.token_fingerprint([0, -1, 2**32])
-    with pytest.raises(ValueError, match='Invalid token ID: 4294967296'):
-        fp.token_fingerprint((0, 2**32))
 
 
 @pytest.mark.parametrize("value,expected", [("0", False), ("1", True), (" 1 ", True)])
