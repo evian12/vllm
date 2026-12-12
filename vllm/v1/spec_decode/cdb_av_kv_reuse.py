@@ -2188,11 +2188,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         rid = request.request_id
         if (not self._target_verify_deferred_cache or self._verify_temporary
                 or not scheduled_verify or rid not in self.ready
-                or request.num_output_placeholders):
-            return False
-        debt = self._verify_cache_debt.get(rid, 0)
-        if debt and (not getattr(self, "_exact_reclaim_deficit", False)
-                     or time.monotonic() - self.ready[rid]["ready_at"] < self._online_ready_wait):
+                or request.num_output_placeholders or rid in self._verify_cache_debt):
             return False
         incumbent = None
         if getattr(self, "_joint_reclaim_batch", False):
