@@ -645,3 +645,36 @@ def test_light_prefill_spends_at_most_one_existing_draft_step_inside_ttft(
     head = NS(request_id='head', num_prompt_tokens=64)
     assert q._wait_one_draft_before_light_prefill(head, age, status) is deferred
     assert not q._wait_one_draft_before_light_prefill(head, age, status)
+
+
+@pytest.mark.parametrize("cost, peers, funded, expected", [
+    (.044, 0, True, True), (.015, 0, True, False), (.058, 0, True, False),
+    (.044, 1, True, False), (.044, 0, False, False),
+])
+def test_post_target_prefill_advances_only_if_one_cycle_would_miss_ttft(
+    monkeypatch, cost, peers, funded, expected,
+):
+    from vllm.v1.request import RequestStatus
+
+    class Waiting(list):
+        def peek_request(self):
+            return self[0]
+
+    monkeypatch.setattr('time.time', lambda: 20.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._post_target_prefill_age_s = .018
+    q._paced_light_prefill_ttft = .061
+    q._draft_deadline = NS(draft_step_s=.006, target_s=.017)
+    q._paced_light_prefill_cost = NS(estimate=Mock(return_value=cost))
+    q.ready = {str(i): {'tokens': [7, 8]} for i in range(peers)}
+    head = NS(request_id='head', arrival_time=19.988, status=RequestStatus.WAITING,
+              num_output_tokens=0, num_computed_tokens=0, has_encoder_inputs=False,
+              lora_request=None, num_prompt_tokens=26)
+    q.s = NS(waiting=Waiting([head]), running=[NS(num_output_tokens=5)],
+             max_num_running_reqs=4, max_num_scheduled_tokens=64)
+    q.target_refill_demand_allows = Mock(return_value=True)
+    q.target_allocation_fits_kv = Mock(return_value=funded)
+    assert q.prefill_before_next_draft('head') is expected
+    if expected:
+        assert q._post_target_prefill_candidate[0] == 'head'
+        assert q._post_target_prefill_candidate[2] is True

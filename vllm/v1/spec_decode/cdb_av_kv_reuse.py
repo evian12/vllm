@@ -3169,9 +3169,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().before_target(output)
         post_target = self.__dict__.pop('_post_target_prefill_candidate', None)
         if post_target and post_target[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
-            rid, age = post_target
+            rid, age, deadline_advanced = post_target
             logger.info('[CDB_POST_TARGET_PREFILL_EXECUTED] %s', json.dumps(dict(
                 id=rid, age_s=age, verify_rows=len(output.scheduled_spec_decode_tokens),
+                deadline_advanced=deadline_advanced,
                 at_ns=time.monotonic_ns())))
         light_prefill = self.__dict__.pop('_light_prefill_candidate', None)
         if light_prefill and light_prefill[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
@@ -3726,11 +3727,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         available = s.max_num_scheduled_tokens - sum(
             len(row['tokens']) + 1 + self.target_rebuild_inputs(key, row)
             for key, row in self.ready.items())
-        if (age < age_limit or not 0 < prompt <= available or not self.target_refill_demand_allows()
+        deadline_advanced = False
+        if age < age_limit:
+            strict = getattr(self, "_paced_light_prefill_ttft", None)
+            if strict is None or self.ready:
+                return False
+            deadline = self._draft_deadline
+            prefill = self._paced_light_prefill_cost.estimate(1, 0, prompt)
+            if (prefill is None or deadline.draft_step_s is None or deadline.target_s is None
+                    or not age + prefill <= strict < age + prefill + deadline.draft_step_s + deadline.target_s):
+                return False
+            deadline_advanced = True
+        if (not 0 < prompt <= available or not self.target_refill_demand_allows()
                 or not self.target_allocation_fits_kv(
                     head, prompt, computed=0, lookahead=0, require_complete_reservation=True)):
             return False
-        self._post_target_prefill_candidate = rid, age
+        self._post_target_prefill_candidate = rid, age, deadline_advanced
         return True
 
     def _wait_one_draft_before_light_prefill(self, head, age, status):
