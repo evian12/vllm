@@ -1223,9 +1223,17 @@ class PersistentDraftQueue:
         )
 
         def bounded(cap, source):
-            if not is_enabled('CDB_AV_OUTPUT_BUDGET_CAP'):
+            if (getattr(self, "_exact_reclaim_deficit", False)
+                    and is_enabled("CDB_AV_STRICT_TERMINAL_DRAFT_CAP")
+                    and source == "configured" and req.sampling_params.temperature == 0):
+                # Each visible token still gets its original Verify position.
+                # Bonus logits beyond the length limit cannot reach the client.
+                remaining = req.max_tokens - req.num_output_tokens
+                limited = min(cap, max(1, remaining))
+            elif is_enabled("CDB_AV_OUTPUT_BUDGET_CAP"):
+                limited = bound_output_budget_cap(cap, req.max_tokens, req.num_output_tokens)
+            else:
                 return cap, source
-            limited = bound_output_budget_cap(cap, req.max_tokens, req.num_output_tokens)
             if limited != cap:
                 emit('p2_output_budget_cap', req_id=req.request_id,
                      context_tokens=req.num_tokens, max_tokens=req.max_tokens,

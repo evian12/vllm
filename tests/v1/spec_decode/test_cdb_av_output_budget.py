@@ -64,3 +64,31 @@ def test_zero_cap_never_allocates_or_reaches_worker_plan(monkeypatch,cls):
     assert q.leases=={} and q.ready=={} and q.inflight=={}
     assert q.cached_leases is cached and len(cached['tail'])==1
     assert q.frozen==set()
+
+
+@pytest.mark.parametrize("remaining,expected", [(9, 8), (8, 8), (4, 4), (2, 2), (1, 1)])
+def test_strict_terminal_cap_leaves_every_visible_token_as_verify_candidate(
+    monkeypatch, remaining, expected,
+):
+    monkeypatch.setenv("CDB_AV_STRICT_TERMINAL_DRAFT_CAP", "1")
+    monkeypatch.delenv("CDB_AV_OUTPUT_BUDGET_CAP", raising=False)
+    scheduler = queue(ReuseDraftQueue)
+    scheduler._exact_reclaim_deficit = True
+    request = SimpleNamespace(
+        request_id="tail", max_tokens=16, num_output_tokens=16 - remaining,
+        num_tokens=100, sampling_params=SimpleNamespace(extra_args=None, temperature=0),
+    )
+    assert scheduler.resolve_k_cap(request, None) == (expected, "configured")
+
+
+@pytest.mark.parametrize("enabled,exact,temperature", [(False, True, 0), (True, False, 0), (True, True, 0.8)])
+def test_strict_terminal_cap_is_only_for_enabled_exact_greedy(monkeypatch, enabled, exact, temperature):
+    monkeypatch.setenv("CDB_AV_STRICT_TERMINAL_DRAFT_CAP", str(int(enabled)))
+    monkeypatch.delenv("CDB_AV_OUTPUT_BUDGET_CAP", raising=False)
+    scheduler = queue(ReuseDraftQueue)
+    scheduler._exact_reclaim_deficit = exact
+    request = SimpleNamespace(
+        max_tokens=16, num_output_tokens=15,
+        sampling_params=SimpleNamespace(extra_args=None, temperature=temperature),
+    )
+    assert scheduler.resolve_k_cap(request, None) == (8, "configured")
