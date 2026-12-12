@@ -393,6 +393,14 @@ class EngineCore:
                     from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
                     cls = ReuseDraftQueue
                 self._cdb_persistent = cls(self)
+                self._cdb_target_boundary_ingress = (
+                    os.getenv('CDB_AV_TARGET_BOUNDARY_INGRESS') == '1'
+                    and type(self) is EngineCoreProc
+                    and self._cdb_persistent.online_phase_enabled
+                    and not self.async_scheduling
+                    and self.scheduler.connector is None
+                    and self.scheduler.ec_connector is None
+                )
             self._cdb_persistent.reconcile()
             if self._cdb_persistent.online_draft_phase():
                 self._process_aborts_queue()
@@ -1291,6 +1299,16 @@ class EngineCoreProc(EngineCore):
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
 
+    def _accept_one_add_after_target(self):
+        # The EngineCore loop is the only consumer. The socket thread appends
+        # to the same FIFO, so an observed ADD stays at the head until read.
+        with self.input_queue.mutex:
+            if not self.input_queue.queue or self.input_queue.queue[0][0] != EngineCoreRequestType.ADD:
+                return
+        request_type, request = self.input_queue.get_nowait()
+        self._handle_client_request(request_type, request)
+        logger.info('[CDB_TARGET_BOUNDARY_INGRESS] accepted %s', request[0].request_id)
+
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
 
@@ -1298,6 +1316,8 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
+        if model_executed and getattr(self, '_cdb_target_boundary_ingress', False):
+            self._accept_one_add_after_target()
         # An empty Target schedule can still advance the Draft queue.
         draft = None
         if (

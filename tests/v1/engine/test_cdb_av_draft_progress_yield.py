@@ -66,3 +66,29 @@ def test_unfinished_requests_retain_idle_backoff(monkeypatch, profile):
     monkeypatch.setenv("CDB_AV_DRAFT_PROGRESS_YIELD", "1")
     assert engine._process_engine_step() is False
     sleep.assert_called_once_with(0.001)
+
+
+@pytest.mark.parametrize('head, model_executed, expected', [
+    ('ADD', True, True), ('ADD', False, False),
+    ('ABORT', True, False), ('UTILITY', True, False),
+])
+def test_settled_target_accepts_at_most_one_leading_add_before_draft(
+        monkeypatch, head, model_executed, expected):
+    engine = object.__new__(core.EngineCoreProc)
+    engine._cdb_target_boundary_ingress = True
+    engine.async_scheduling = False
+    engine.scheduler = SimpleNamespace(has_unfinished_requests=lambda: False)
+    engine.input_queue = core.queue.Queue()
+    calls = []
+    first, second = (SimpleNamespace(request_id='first'), 0), (SimpleNamespace(request_id='second'), 0)
+    engine.input_queue.put_nowait((core.EngineCoreRequestType[head], first))
+    engine.input_queue.put_nowait((core.EngineCoreRequestType.ADD, second))
+    engine.step_fn = lambda: ({0: 'committed'} if model_executed else {}, model_executed)
+    engine.output_queue = SimpleNamespace(put_nowait=lambda value: calls.append(value[1]))
+    engine._handle_client_request = lambda _, payload: calls.append(payload[0].request_id)
+    engine.post_step = lambda _: calls.append('draft')
+    monkeypatch.setenv('CDB_AV_DRAFT_PROGRESS_YIELD', '0')
+    assert engine._process_engine_step() is model_executed
+    assert calls == ((['committed'] if model_executed else []) + (['first'] if expected else []) + ['draft'])
+    assert engine.input_queue.qsize() == (1 if expected else 2)
+    assert engine.input_queue.get_nowait()[1] == (second if expected else first)
