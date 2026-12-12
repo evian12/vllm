@@ -35,7 +35,8 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
         return 0, 'commit_prefix', 'generated_missing_or_empty'
 
     accepted = len(generated) - 1
-    if not 0 <= accepted <= len(drafts):
+    verified_count = certificate.get('verified_count', len(drafts))
+    if type(verified_count) is not int or not 0 <= accepted <= verified_count <= len(drafts):
         return 0, 'commit_prefix', 'accepted_count_out_of_range'
     if generated[:accepted] != drafts[:accepted]:
         return 0, 'commit_prefix', 'accepted_tokens_differ_from_drafts'
@@ -2138,6 +2139,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
 
+    def reserve_owned_target_prefix(self, request, scheduled_verify):
+        """Add a useful Verify prefix to an existing batch after full growth failed."""
+        if (not getattr(self, '_exact_reclaim_deficit', False) or not scheduled_verify
+                or request.num_output_placeholders):
+            return None
+        rid = request.request_id
+        record = self.ready[rid]
+        candidates = record['tokens']
+        manager = self.s.kv_cache_manager
+        held = len(manager.get_block_ids(rid)[0])
+        prefix_count = min(len(candidates) - 1, held * self.block_size - request.num_tokens)
+        if prefix_count < max(2, (len(candidates) + 1) // 2):
+            return None
+        work = request.num_tokens + prefix_count - request.num_computed_tokens
+        blocks = manager.allocate_slots(request, work, num_lookahead_tokens=0)
+        if blocks is None:
+            raise RuntimeError('Owned Target Verify prefix lost its pages')
+        # The discarded candidates remain in the Draft Worker cache. Keep the
+        # physical cache lineage for reuse after the shorter Verify commits.
+        record['draft_tokens'] = candidates
+        record['tokens'] = candidates[:prefix_count]
+        self._target_page_wait.pop(rid, None)
+        logger.info('[CDB_TARGET_OWNED_VERIFY_PREFIX] %s', json.dumps(dict(
+            id=rid, offered=len(candidates), verified=prefix_count, work=work,
+            held=held, peers=len(scheduled_verify), at_ns=time.monotonic_ns())))
+        return blocks, work
+
     def _verified_rebuild_floor(self, request, held, rebuild):
         rebuilt = (request.num_computed_tokens + rebuild + self.block_size - 1) // self.block_size
         return max(held, rebuilt) if rebuild else held
@@ -3255,6 +3283,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         )
         if 'kv_valid_upto' in record:
             self.commits[req.request_id]['kv_valid_upto'] = record['kv_valid_upto']
+        if 'draft_tokens' in record:
+            self.commits[req.request_id].update(
+                drafts=record['draft_tokens'], verified_count=len(drafts))
         if record.get('packed_ready_recovery'):
             self.commits[req.request_id]['packed_ready_recovery'] = True
 

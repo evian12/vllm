@@ -152,6 +152,94 @@ def test_ready_row_commits_only_after_it_gets_all_pages():
     assert "row" not in q._target_page_wait
 
 
+@pytest.mark.parametrize('room,peers,expected', [
+    (4, {}, 0), (3, {'pin': [8]}, 0), (4, {'pin': [8]}, 4), (6, {'pin': [8]}, 6),
+])
+def test_owned_target_prefix_only_adds_a_useful_row_to_existing_verify(room, peers, expected):
+    q, row, owned, _, _ = make_queue()
+    q._exact_reclaim_deficit = True
+    q._target_page_wait = {'row': 100}
+    row.num_tokens = len(owned) * 16 - room
+    row.num_computed_tokens = row.num_tokens - 4  # Fold three deferred inputs too.
+    manager = q.s.kv_cache_manager
+    free = manager.block_pool.get_num_free_blocks()
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+    reserved = object()
+    manager.allocate_slots = Mock(return_value=reserved)
+    original = q.ready['row']['tokens']
+    result = q.reserve_owned_target_prefix(row, peers)
+    assert manager.block_pool.get_num_free_blocks() == free
+    if not expected:
+        assert result is None
+        assert q.ready['row']['tokens'] == original and 'row' in q._target_page_wait
+        manager.allocate_slots.assert_not_called()
+        return
+    assert result == (reserved, expected + 4)
+    manager.allocate_slots.assert_called_once_with(row, expected + 4, num_lookahead_tokens=0)
+    assert q.ready['row']['tokens'] == original[:expected]
+    assert q.ready['row']['draft_tokens'] is original and 'row' not in q._target_page_wait
+
+
+def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft_lineage(tmp_path):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import reuse_span
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
+                                 max_num_batched_tokens=64, max_model_len=128,
+                                 num_blocks=5, skip_tokenizer_init=True)
+    pin, row = [create_requests(num_requests=1, num_tokens=16, max_tokens=maximum,
+                                req_ids=[rid])[0]
+                for rid, maximum in [('pin', 8), ('row', 32)]]
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    scheduler._cdb_p2 = q
+    q.s, q.window, q.target_epoch, q.block_size, q.max_k = scheduler, 1, 0, 16, 8
+    q._exact_reclaim_deficit = q._coordinate_verify_recovery = q.online_phase_enabled = True
+    q._target_verify_deferred_cache, q._verify_temporary = True, {}
+    q._kv_reservation_policy = 'domain_refill'
+    q._model_domain_pool = DraftDomainBlockPool(8, False, 16)
+    q._kv_progress_request_id = 'pin'
+    q._verify_cache_debt, q._target_page_wait, q._target_committed_slots = {}, {}, {}
+    q.ready, q.cached_leases, q.commits = {}, {}, {}
+    q.carry, q.contexts, q.leases, q.inflight, q.draft_wait = {}, {}, {}, {}, {}
+    manager = scheduler.kv_cache_manager
+    for req, outputs, offered in [(pin, 4, [40, 41]), (row, 12, list(range(70, 77)))]:
+        assert manager.allocate_slots(req, 32) is not None
+        req.append_output_token_ids([20] * outputs)
+        req.num_computed_tokens = req.num_tokens - 1
+        req.status = RequestStatus.RUNNING
+        req.spec_token_ids = offered.copy()
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+        q.ready[req.request_id] = dict(tokens=offered, context_tokens=req.num_tokens,
+                                      fingerprint=token_fingerprint(prefix), window=1, ready_at=1)
+        pages = (req.num_tokens + len(offered) - 2) // q.block_size + 1
+        q.cached_leases[req.request_id] = q.draft_pool.get_new_blocks(pages)
+    assert manager.block_pool.get_num_free_blocks() == 0
+    assert not q.target_allocation_fits_kv(row, 8, lookahead=0)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {'pin': 3, 'row': 5}
+    assert output.scheduled_spec_decode_tokens['row'] == [70, 71, 72, 73]
+    assert not output.preempted_req_ids and set(q._target_selected_ready) == {'pin', 'row'}
+    assert manager.block_pool.get_num_free_blocks() == 0
+    q.before_target(output)
+    inflight = q.inflight['row']
+    assert inflight['tokens'] == [70, 71, 72, 73]
+    offered, old_prefix = inflight['draft_tokens'], inflight['old_prefix']
+    generated = inflight['tokens'] + [81]
+    row.append_output_token_ids(generated)
+    q.committed(row, inflight['tokens'], generated)
+    assert q.commits['row']['verified_count'] == 4
+    assert reuse_span(old_prefix + offered[:-1], old_prefix + generated,
+                      old_prefix, offered, q.commits['row']) == (32, None)
+
+
 @pytest.mark.parametrize("cause", ["physical_release", "finisher_handoff"])
 def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch, cause):
     monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)

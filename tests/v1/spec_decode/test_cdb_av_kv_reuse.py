@@ -89,6 +89,17 @@ def test_reuse_full_acceptance_is_bounded_by_materialized_inputs():
     ) == (len(old_prefix) + len(drafts) - 1, None)
 
 
+@pytest.mark.parametrize('accepted', [0, 2, 3])
+def test_shorter_target_verify_keeps_only_certified_worker_draft_inputs(accepted):
+    old_prefix = [1, 2, 3]
+    drafts = [10, 11, 12, 13, 14, 15]
+    generated = drafts[:accepted] + [99]
+    cert = make_certificate(old_prefix, drafts, generated) | {'verified_count': 2}
+    assert reuse_span(old_prefix + drafts[:-1], old_prefix + generated,
+                      old_prefix, drafts, cert) == (
+        (3 + accepted, None) if accepted <= 2 else (0, 'commit_prefix'))
+
+
 def test_divergence_inside_certified_commit_falls_back():
     old_prefix = [1, 2, 3]
     drafts = [10, 11, 12]
