@@ -77,6 +77,8 @@ def graph_case(monkeypatch):
     graph.capacity, graph.max_query, graph.max_model_len = 4, 9, 1024
     graph.dynamic, graph.seq_floor = True, 0
     graph.limit, graph.min_hits = 1, 1
+    graph.wide_min_hits = None
+    graph.exact_solo = False
     graph.cache, graph.hits, graph.counts = {}, Counter(), Counter()
     graph.reuse_bounds, graph.replay_host = False, False
     graph.storage = None
@@ -117,6 +119,21 @@ def test_memory_precheck_boundary_prevents_capture(graph_case, monkeypatch, free
     assert (output is not None) is captured
     assert graph.r.model.forward.call_count == int(captured)
     assert graph.counts['capture' if captured else 'fallback_memory'] == 1
+
+
+def test_wide_capture_waits_for_observed_reuse_without_reserving_slots(graph_case, monkeypatch):
+    graph, args, _, _ = graph_case
+    graph.wide_min_hits = 3
+    memory = Mock(return_value=(1024**3, 2*1024**3))
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', memory)
+    assert graph.forward(*args) is None
+    assert graph.forward(*args) is None
+    assert graph.counts['fallback_wide_warmup'] == 2
+    assert not graph.cache
+    memory.assert_not_called()
+    assert graph.forward(*args) is not None
+    memory.assert_called_once()
+    assert len(graph.cache) == 1
 
 
 @pytest.mark.parametrize('kind', ['budget', 'warmup'])

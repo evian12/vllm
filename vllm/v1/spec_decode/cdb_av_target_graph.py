@@ -237,7 +237,10 @@ class TargetFullGraph:
         validate_sequence_floor(self.seq_floor, self.max_model_len)
         self.limit = int(os.getenv('CDB_AV_TARGET_GRAPH_MAX_KEYS', '16'))
         self.min_hits = int(os.getenv('CDB_AV_TARGET_GRAPH_MIN_HITS', '8'))
-        if not 1 <= self.limit <= 32 or self.min_hits < 1:
+        wide_min_hits = os.getenv('CDB_AV_TARGET_GRAPH_WIDE_MIN_HITS')
+        self.wide_min_hits = None if wide_min_hits is None else int(wide_min_hits)
+        if (not 1 <= self.limit <= 32 or self.min_hits < 1
+                or self.wide_min_hits is not None and self.wide_min_hits < self.min_hits):
             raise ValueError('Invalid Target Graph cache budget/frequency')
         self.cache, self.hits, self.counts = {}, Counter(), Counter()
         self.reuse_bounds = bound_reuse_opt_in()
@@ -345,9 +348,15 @@ class TargetFullGraph:
                 self.counts['bound_reuse'] += 1
         if entry is None:
             self.hits[key] += 1
-            if len(self.cache) >= self.limit or self.hits[key] < self.min_hits:
-                self._record('fallback_budget' if len(self.cache) >= self.limit
-                             else 'fallback_warmup', key)
+            minimum = (self.wide_min_hits or self.min_hits) if nr > 1 else self.min_hits
+            if len(self.cache) >= self.limit:
+                if nr == 1 and self.wide_min_hits is not None:
+                    self.counts['solo_fallback_budget'] += 1
+                self._record('fallback_budget', key)
+                return None
+            if self.hits[key] < minimum:
+                action = 'fallback_wide_warmup' if self.hits[key] >= self.min_hits else 'fallback_warmup'
+                self._record(action, key)
                 return None
             if torch.cuda.mem_get_info(input_ids.device)[0] < 512 * 1024**2:
                 self._record('fallback_memory', key)
@@ -385,6 +394,8 @@ class TargetFullGraph:
         else:
             action = 'replay'
         entry['graph'].replay()
+        if nr == 1 and self.wide_min_hits is not None:
+            self.counts['solo_' + action] += 1
         req_ids = list(r.input_batch.req_ids[:nr])
         self._record(action, key, req_ids=req_ids, token_rows=n, request_rows=nr,
                      query_lengths=[b-a for a,b in zip(starts, starts[1:])], padding=0,
