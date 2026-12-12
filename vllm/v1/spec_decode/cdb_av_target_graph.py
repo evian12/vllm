@@ -340,10 +340,10 @@ class TargetFullGraph:
                 key = compatible
                 entry = self.cache[key]
                 self.counts['bound_reuse'] += 1
+        if entry is None and key[3] < self.capture_min_sequence:
+            self._record('fallback_short_context', key)
+            return None
         if entry is None:
-            if key[3] < self.capture_min_sequence:
-                self._record('fallback_short_context', key)
-                return None
             self.hits[key] += 1
             if len(self.cache) >= self.limit or self.hits[key] < self.min_hits:
                 self._record('fallback_budget' if len(self.cache) >= self.limit
