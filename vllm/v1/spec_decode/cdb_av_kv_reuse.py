@@ -2678,6 +2678,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._light_prefill_wait = online_wait_seconds('CDB_AV_LIGHT_PREFILL_WAIT_MS', 8)
             if not self.progress_kv_enabled or not self.online_phase_enabled:
                 raise ValueError('Light Prefill requires online split KV progress')
+        self._light_prefill_verify_only = is_enabled('CDB_AV_LIGHT_PREFILL_VERIFY_ONLY')
+        if self._light_prefill_verify_only and self._light_prefill_wait is None:
+            raise ValueError('A mixed Light Prefill requires a wait threshold')
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
@@ -3687,6 +3690,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not self.target_allocation_fits_kv(
                 head, prompt, computed=0, lookahead=0, require_complete_reservation=True):
             return False
+        if getattr(self, '_light_prefill_verify_only', False):
+            fresh = {rid: status['progress'][rid] for rid in status['ready_req_ids']}
+            if not (self.ready or fresh) or not self._durable_verify_batch(
+                    (*self.ready, *fresh), s.max_num_scheduled_tokens - prompt, worker_ready=fresh):
+                return False
         self._light_prefill_candidate = head.request_id, age, len(s.running)
         return True
 

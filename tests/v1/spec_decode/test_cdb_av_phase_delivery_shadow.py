@@ -517,12 +517,14 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     assert queue._can_continue_after_empty_target.called == (expected is None)
 
 
-@pytest.mark.parametrize('running, backlog, ownership, expected', [
-    (1, 1, True, 'light_prefill'), (2, 1, True, 'light_prefill'),
-    (3, 1, True, None), (1, 2, True, None), (2, 1, False, None),
+@pytest.mark.parametrize('running, backlog, ownership, verify, expected', [
+    (1, 1, True, None, 'light_prefill'), (2, 1, True, None, 'light_prefill'),
+    (3, 1, True, None, None), (1, 2, True, None, None), (2, 1, False, None, None),
+    (2, 1, True, 'funded', 'light_prefill'), (2, 1, True, 'missing', None),
+    (2, 1, True, 'unfunded', None),
 ])
 def test_light_prefill_preserves_high_load_and_real_kv_checks(
-        monkeypatch, running, backlog, ownership, expected):
+        monkeypatch, running, backlog, ownership, verify, expected):
     from vllm.v1.request import RequestStatus
     from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
 
@@ -541,8 +543,17 @@ def test_light_prefill_preserves_high_load_and_real_kv_checks(
     queue.s = NS(running=[NS(num_output_tokens=1)] * running, waiting=waiting,
                  max_num_running_reqs=4, max_num_scheduled_tokens=64)
     queue.target_allocation_fits_kv = Mock(return_value=ownership)
-    status = {'active_req_ids': ['backed'], 'prefill_pending': False}
+    queue.ready = {}
+    queue._light_prefill_verify_only = verify is not None
+    queue._durable_verify_batch = Mock(return_value=['peer'] if verify == 'funded' else [])
+    may_verify = verify in ('funded', 'unfunded')
+    status = {'active_req_ids': ['backed'], 'prefill_pending': False,
+              'ready_req_ids': ['peer'] if may_verify else [], 'progress': {'peer': 2}}
     assert queue.online_target_reason(status, []) == expected
+    if may_verify:
+        queue._durable_verify_batch.assert_called_once_with(('peer',), 30, worker_ready={'peer': 2})
+    else:
+        queue._durable_verify_batch.assert_not_called()
     if expected:
         assert queue._light_prefill_candidate[0] == 'new'
         queue.target_allocation_fits_kv.assert_called_once_with(
