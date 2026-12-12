@@ -2,8 +2,14 @@
 """Read-only alternatives at a rejected fresh Target Prefill."""
 
 from dataclasses import dataclass, replace
+import json
+import logging
+import os
 
 from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,14 +37,14 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
 
     if deficit <= 0 or sum(offer.expendable for offer in offers) < deficit:
         return {}
-    choices = {offer.request_id: offer for offer in offers}
+    choices = {offer.request_id: offer for offer in offers if offer.expendable > 0}
+
+    def page_cost(offer, already):
+        boundary = (offer.held - already - 1) * block
+        replay = min(block, max(0, offer.valid_inputs - boundary))
+        return replay + offer.urgency
 
     def fill(excluded):
-        def page_cost(offer, already):
-            boundary = (offer.held - already - 1) * block
-            replay = min(block, max(0, offer.valid_inputs - boundary))
-            return replay + offer.urgency
-
         heap = [(page_cost(offer, 0), rid) for rid, offer in choices.items() if rid != excluded]
         heapify(heap)
         taken = {}
@@ -64,6 +70,50 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
     for _, taken in sorted(alternatives, key=lambda trial: (trial[0], sorted(trial[1]))):
         if feasible(taken):
             return taken
+    if len(choices) < 2 or os.getenv("CDB_AV_SEARCH_READY_SUFFIXES") != "1":
+        return {}
+
+    # Excluding one donor misses trades that need smaller suffixes from two
+    # of the same donors. Stay on the actual deficit and rank one-page moves.
+    from itertools import accumulate
+
+    donors = sorted(choices)
+    ranks = [
+        tuple(accumulate((page_cost(choices[rid], offset)
+                          for offset in range(min(choices[rid].expendable, deficit))),
+                         initial=0.))
+        for rid in donors
+    ]
+    start = tuple(first[1].get(rid, 0) for rid in donors)
+    tested = {start, *(tuple(taken.get(rid, 0) for rid in donors)
+                       for _, taken in alternatives)}
+    visited = {start}
+    frontier = [(first[0], start)]
+    for _ in range(24):
+        if not frontier:
+            break
+        _, allocation = heappop(frontier)
+        if allocation not in tested:
+            taken = {rid: pages for rid, pages in zip(donors, allocation) if pages}
+            if feasible(taken):
+                logger.info("[CDB_REBALANCED_READY_SUFFIXES] %s",
+                            json.dumps(dict(deficit=deficit, donors=taken)))
+                return taken
+        for source, held in enumerate(allocation):
+            if not held:
+                continue
+            for destination, count in enumerate(allocation):
+                if source == destination or count + 1 >= len(ranks[destination]):
+                    continue
+                updated = list(allocation)
+                updated[source] -= 1
+                updated[destination] += 1
+                vector = tuple(updated)
+                if vector in visited:
+                    continue
+                visited.add(vector)
+                cost = sum(ranks[index][pages] for index, pages in enumerate(vector))
+                heappush(frontier, (cost, vector))
     return {}
 
 

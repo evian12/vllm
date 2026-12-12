@@ -230,3 +230,29 @@ def test_exact_target_claim_does_not_add_prefill_lookahead_to_verify_suffix():
     actual = queue._safe_kv_claims()
     assert actual[0] == KVClaim("pin", 163, 163, 163, 163)
     assert exact_draft_funding_plan((2, 0), actual, "next", 1, offers, **args) == (("donor", 8),)
+
+
+def test_spread_four_real_draft_pages_over_ready_suffixes_without_extra_forward(monkeypatch):
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    claims = [
+        KVClaim("owner", 1, 12, 1, 12),
+        KVClaim("first", 1, 5, 1, 5),
+        KVClaim("second", 1, 5, 1, 5),
+        KVClaim("receiver", 1, 1, 1, 5),
+    ]
+    offers = [
+        (ReadySuffix("first", 5, 4, 65), 0, 67),
+        (ReadySuffix("second", 5, 4, 65, urgency=25), 0, 67),
+    ]
+    args = dict(block=16, progress="owner", target_growth=0, capacity=4)
+    monkeypatch.delenv("CDB_AV_SEARCH_READY_SUFFIXES", raising=False)
+    assert exact_draft_funding_plan((1, 0), claims, "receiver", 4, offers,
+                                    budget=40, **args) == ()
+    monkeypatch.setenv("CDB_AV_SEARCH_READY_SUFFIXES", "1")
+    answer = exact_draft_funding_plan((1, 0), claims, "receiver", 4, offers,
+                                      budget=40, **args)
+    assert dict(answer) == {"first": 2, "second": 4}
+    assert exact_draft_funding_plan((1, 0), claims, "receiver", 4, offers,
+                                    budget=39, **args) == ()
