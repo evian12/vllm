@@ -1282,6 +1282,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         by_id = {claim.request_id: claim for claim in claims}
         free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
         short_queries = []
+        committed_only = []
+        budget = getattr(self, "_owned_verify_defer_draft_s", None)
+        deadline = getattr(self, "_draft_deadline", None) if budget is not None else None
+        now = time.monotonic() if deadline is not None else 0.
+        margin = 2 * scheduler.max_num_running_reqs
         for req, count in denied:
             rid = req.request_id
             record = self.ready.get(rid)
@@ -1307,8 +1312,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if getattr(self, "target_tail_joint", False):
                     short_queries.append((req, count, max(0, next_pages - claim.draft)))
                 continue
-            if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
-                                     margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
+            draft_growth = max(0, next_pages - claim.draft)
+            if progress_after_growth(*free, claims, rid, draft=draft_growth,
+                                     margin=margin, progress=pin) is None:
+                age = deadline.delivery_age(rid, now) if deadline is not None and rid != pin else None
+                if draft_growth and age is not None and age >= budget:
+                    committed_only.append((age, rid, req, count, draft_growth))
                 continue
             blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
             if blocks is None:
@@ -1318,6 +1327,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_selected_ready.add(rid)
             logger.info("[CDB_READY_QUERY_FILL] %s", rid)
             return req, count, blocks
+        # The current Verify needs no new pages. Preserve the live witness and
+        # let the first Draft attempt use the real Verify result and balances.
+        if committed_only and progress_after_growth(
+                *free, claims, pin, margin=margin, progress=pin) is not None:
+            for age, rid, req, count, draft_growth in sorted(
+                    committed_only, key=lambda item: (-item[0], item[1])):
+                blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
+                if blocks is None:
+                    continue
+                if manager.block_pool.get_num_free_blocks() != free[0]:
+                    raise RuntimeError("Owned READY Verify changed the Target page balance")
+                self._target_selected_ready.add(rid)
+                logger.info("[CDB_OWNED_VERIFY_DRAFT_AFTER_SETTLE] %s", json.dumps(dict(
+                    id=rid, retained_witness=pin, query=count, age_s=age,
+                    worst_case_draft_pages=draft_growth, at_ns=time.monotonic_ns())))
+                return req, count, blocks
         # Only consider a transfer after every eligible whole query on existing
         # pages has had a scheduling opportunity under the same successor proof.
         for req, count, draft_growth in short_queries:
@@ -1621,6 +1646,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
         self.target_tail_joint = is_enabled("CDB_AV_TARGET_TAIL_JOINT")
+        self._owned_verify_defer_draft_s = None
+        if os.getenv("CDB_AV_OWNED_VERIFY_DEFER_DRAFT_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            self._owned_verify_defer_draft_s = online_wait_seconds(
+                "CDB_AV_OWNED_VERIFY_DEFER_DRAFT_MS", 25)
         self._target_trim_serial = 0
         if self.target_tail_joint and not self.ready_query_fill:
             raise ValueError("Target tail donation requires READY query fill")
