@@ -1315,9 +1315,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             draft_growth = max(0, next_pages - claim.draft)
             if progress_after_growth(*free, claims, rid, draft=draft_growth,
                                      margin=margin, progress=pin) is None:
-                age = deadline.delivery_age(rid, now) if deadline is not None and rid != pin else None
-                if draft_growth and age is not None and age >= budget:
-                    committed_only.append((age, rid, req, count, draft_growth))
+                last = deadline.last_commit.get(rid) if deadline is not None and rid != pin else None
+                if draft_growth and last is not None:
+                    age = now - last[0]
+                    if age >= budget:
+                        committed_only.append((age, rid, req, count, draft_growth))
                 continue
             blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
             if blocks is None:

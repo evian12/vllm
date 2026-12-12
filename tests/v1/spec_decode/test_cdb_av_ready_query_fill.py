@@ -1,6 +1,8 @@
+from time import monotonic
 from types import SimpleNamespace as NS
 import pytest
 from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 
@@ -35,11 +37,14 @@ def test_preserve_query_and_successor(held,dfree,budget,maximum,success):
     (13, .030, True),
     (13, .020, False),
     (12, .030, False),
+    (13, None, False),
 ])
 def test_owned_urgent_verify_waits_for_real_draft_growth(draft_free, age, expected):
     q = ReuseDraftQueue.__new__(ReuseDraftQueue)
     q._owned_verify_defer_draft_s = .025
-    q._draft_deadline = NS(delivery_age=lambda rid, now: age)
+    q._draft_deadline = DraftDeadline("shadow", .025)
+    if age is not None:
+        q._draft_deadline.observe_commit("peer", monotonic() - age, 1, 2)
     request = NS(request_id="peer", status=RequestStatus.RUNNING, is_finished=lambda: False,
                  num_output_placeholders=0, has_encoder_inputs=False, lora_request=None,
                  spec_token_ids=[7], num_computed_tokens=30, num_tokens=31)
