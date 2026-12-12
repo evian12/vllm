@@ -1028,8 +1028,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
             margin=self._kv_progress_margin())
 
+    def _delivery_prefill_buffer_full(self, fully_reserved=None):
+        """Spend a Target row on Prefill only while the service buffer needs it."""
+        spare = getattr(self, '_delivery_prefill_spare_rows', None)
+        if spare is None or len(self.s.running) < self.s.max_num_running_reqs + spare:
+            return False
+        return self._complete_domain_reservations_fit() if fully_reserved is None else fully_reserved
+
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
+        fully_reserved = self._complete_domain_reservations_fit()
+        if self._delivery_prefill_buffer_full(fully_reserved):
+            return False
         ready_in_worker = set(getattr(self, '_worker_step_ready_ids', ()))
         active = set(self.leases) - ready_in_worker
         owned = set(self.leases) | set(self.ready) | set(self.inflight)
@@ -1037,7 +1047,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return has_refill_demand(
             self.s.max_num_running_reqs, active, staged,
             progress=getattr(self, '_kv_progress_request_id', None),
-            fully_reserved=self._complete_domain_reservations_fit())
+            fully_reserved=fully_reserved)
 
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
@@ -1757,6 +1767,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Find backing for the next actual Prefill allocation."""
         post_forward = getattr(self, "_post_forward_reclaim", False)
         if (not getattr(self, "_combined_prefill_reclaim", False)
+                or self._delivery_prefill_buffer_full()
                 or (not post_forward and not scheduled_verify)
                 or request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens
@@ -2796,6 +2807,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
+        spare = os.getenv('CDB_AV_DELIVERY_PREFILL_SPARE_ROWS')
+        self._delivery_prefill_spare_rows = None if spare is None else int(spare)
+        if self._delivery_prefill_spare_rows is not None and (
+                not self._exact_reclaim_deficit or not self.online_phase_enabled
+                or not 0 <= self._delivery_prefill_spare_rows < self.s.max_num_running_reqs):
+            raise ValueError('Delivery Prefill buffer requires online exact reclaim and a spare row count below capacity')
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")

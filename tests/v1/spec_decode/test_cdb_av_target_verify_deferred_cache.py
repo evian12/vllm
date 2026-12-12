@@ -553,3 +553,28 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize('spare, resident, fully_reserved, admits', [
+    (None, 5, True, True), (0, 4, True, False), (0, 4, False, True),
+    (1, 4, True, True), (1, 5, True, False), (1, 5, False, True),
+])
+def test_delivery_prefill_buffer_uses_residents_only_when_kv_is_independently_reserved(
+        spare, resident, fully_reserved, admits):
+    from vllm.v1.request import RequestStatus
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._delivery_prefill_spare_rows = spare
+    running = [NS(request_id=str(i)) for i in range(resident)]
+    q.s = NS(max_num_running_reqs=4, running=running)
+    q.leases = {running[0].request_id: []}
+    q.ready = {r.request_id: {} for r in running[1:]}
+    q.inflight = {}
+    q._complete_domain_reservations_fit = Mock(return_value=fully_reserved)
+    q._combined_prefill_reclaim = q._post_forward_reclaim = True
+    q._fund_prefill_after_target_commit = Mock(return_value=True)
+    request = NS(status=RequestStatus.WAITING, num_computed_tokens=0, num_output_tokens=0,
+                 has_encoder_inputs=False, lora_request=None, num_prompt_tokens=12)
+    assert q.target_refill_demand_allows() is admits
+    assert q.fund_target_prefill(request, 12, {}) is admits
+    assert q._fund_prefill_after_target_commit.called is admits
