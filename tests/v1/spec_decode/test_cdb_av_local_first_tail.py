@@ -29,12 +29,12 @@ def test_query_on_existing_pages_precedes_any_transfer(with_local):
     denied = [(remote,2)]
     if with_local:
         denied.append((local,2))
-    result = q.try_ready_query_fill(denied,2)
+    result = q.fill_ready_queries(denied,2)
     if with_local:
-        assert result == (local,2,"local")
+        assert result == [(local,2,"local")]
         manager.allocate_slots.assert_called_once_with(local,2,num_lookahead_tokens=0)
         q._fund_normal_ready_query.assert_not_called()
     else:
-        assert result == (remote,2,"funded")
+        assert result == [(remote,2,"funded")]
         q._fund_normal_ready_query.assert_called_once()
         manager.allocate_slots.assert_not_called()

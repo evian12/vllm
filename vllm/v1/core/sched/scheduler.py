@@ -941,9 +941,10 @@ class Scheduler(SchedulerInterface):
                 and not self.need_mamba_block_aligned_split and self.lora_config is None
                 and 0 < len(num_scheduled_tokens) < self.max_num_running_reqs
                 and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
-            extra = p2.try_ready_query_fill(denied_ready_queries, token_budget)
-            if extra is not None:
-                request, count, blocks = extra
+            row_room = (self.max_num_running_reqs - len(num_scheduled_tokens)
+                        if getattr(p2, "ready_query_wide_fill", False) else 1)
+            for request, count, blocks in p2.fill_ready_queries(
+                    denied_ready_queries, token_budget, row_room):
                 rid = request.request_id
                 scheduled_running_reqs.append(request)
                 req_to_new_blocks[rid] = blocks

@@ -1269,8 +1269,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     ack_us=(ack_ns-started)/1000)))
         return blocks
 
-    def try_ready_query_fill(self, denied, token_room):
-        """Append one whole READY query on its existing pages after both scheduling passes."""
+    def fill_ready_queries(self, denied, token_room, row_room=1):
+        """Fill spare Verify rows and prove their first Draft growth together."""
+        from dataclasses import replace
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
 
         scheduler = self.s
@@ -1278,10 +1279,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = self._safe_kv_claims()
         pin = self._live_progress_id(claims)
         if pin is None:
-            return None
+            return []
         by_id = {claim.request_id: claim for claim in claims}
         free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
         short_queries = []
+        existing = []
+        draft_free = free[1]
+        margin = 2 * scheduler.max_num_running_reqs
         for req, count in denied:
             rid = req.request_id
             record = self.ready.get(rid)
@@ -1307,8 +1311,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if getattr(self, "target_tail_joint", False):
                     short_queries.append((req, count, max(0, next_pages - claim.draft)))
                 continue
-            if progress_after_growth(*free, claims, rid, draft=max(0, next_pages - claim.draft),
-                                     margin=2 * scheduler.max_num_running_reqs, progress=pin) is None:
+            draft_growth = max(0, next_pages - claim.draft)
+            if progress_after_growth(
+                    free[0], draft_free, by_id.values(), rid, draft=draft_growth,
+                    margin=margin, progress=pin) is None:
                 continue
             blocks = manager.allocate_slots(req, count, num_lookahead_tokens=0)
             if blocks is None:
@@ -1317,7 +1323,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise RuntimeError("READY query fill allocated unexpected Target pages")
             self._target_selected_ready.add(rid)
             logger.info("[CDB_READY_QUERY_FILL] %s", rid)
-            return req, count, blocks
+            existing.append((req, count, blocks))
+            draft_free -= draft_growth
+            if len(existing) >= row_room:
+                break
+            token_room -= count
+            by_id[rid] = replace(claim, draft=claim.draft + draft_growth)
+        if existing:
+            if len(existing) > 1:
+                logger.info("[CDB_READY_QUERY_WIDE_FILL] %s", json.dumps(dict(
+                    rows=[req.request_id for req, _, _ in existing],
+                    target_free=free[0], draft_growth=free[1] - draft_free,
+                    at_ns=time.monotonic_ns())))
+            return existing
         # Only consider a transfer after every eligible whole query on existing
         # pages has had a scheduling opportunity under the same successor proof.
         for req, count, draft_growth in short_queries:
@@ -1325,8 +1343,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if blocks is not None:
                 self._target_selected_ready.add(req.request_id)
                 logger.info("[CDB_READY_QUERY_FILL] %s", req.request_id)
-                return req, count, blocks
-        return None
+                return [(req, count, blocks)]
+        return []
 
     def _first_prefill_can_stage(self, request, count, claims, free, target):
         """Preserve the current finisher and preflight the full first Draft lease."""
@@ -1621,6 +1639,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._staged_prefill_shadow = is_enabled("CDB_AV_STAGED_PREFILL_SHADOW")
         self.ready_query_fill = is_enabled("CDB_AV_READY_QUERY_FILL")
         self.target_tail_joint = is_enabled("CDB_AV_TARGET_TAIL_JOINT")
+        self.ready_query_wide_fill = os.getenv("CDB_AV_READY_QUERY_WIDE_FILL") == "1"
         self._target_trim_serial = 0
         if self.target_tail_joint and not self.ready_query_fill:
             raise ValueError("Target tail donation requires READY query fill")
