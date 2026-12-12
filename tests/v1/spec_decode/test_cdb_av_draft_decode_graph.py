@@ -341,3 +341,28 @@ def test_full_runtime_log_quota_skips_key_serialization(monkeypatch):
             request_rows=1, token_rows=1, graph_key=key)
     assert proposer._cdb_draft_graph_runtime_seen == saved
     assert len(records) == 32
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+def test_draft_graph_block_table_clears_only_stale_suffix(rows):
+    class Table:
+        def __init__(self, data):
+            self.data = data
+            self.cleared = []
+
+        def __getitem__(self, key):
+            view = self.data[key]
+            return SimpleNamespace(copy_=view.copy_,
+                                   zero_=lambda: (self.cleared.append(key[1]), view.zero_()))
+
+    data = torch.zeros(rows, 8, dtype=torch.int32)
+    table = Table(data)
+    entry = {"cad": SimpleNamespace(block_table_tensor=table), "table_width": 0}
+    for index, width in enumerate((3, 4, 4, 2, 8, 1, 1)):
+        current = torch.full((rows, width), index + 1, dtype=data.dtype)
+        RefillSession._copy_draft_graph_block_table(entry, current)
+        expected = torch.zeros_like(data)
+        expected[:, :width] = current
+        torch.testing.assert_close(data, expected)
+        assert entry["table_width"] == width
+    assert table.cleared == [slice(2, 4), slice(1, 8)]

@@ -358,6 +358,17 @@ class RefillSession:
         return (last_indices is not None and phase in
                 ('decode', 'mixed_prefill_decode', 'mixed_prefill'))
 
+    @staticmethod
+    def _copy_draft_graph_block_table(entry, current):
+        """Preserve zero padding without filling the captured table each step."""
+        table = entry["cad"].block_table_tensor
+        previous = entry["table_width"]
+        width = current.shape[1]
+        table[:, :width].copy_(current)
+        if width < previous:
+            table[:, width:previous].zero_()
+        entry["table_width"] = width
+
     def _decode_graph_forward(self, cad, n, key, phase='decode',
                               last_indices=None, profile=None, cache=None):
         """Replay a Draft-only graph with persistent, request-independent buffers.
@@ -408,7 +419,8 @@ class RefillSession:
             per_layer = {name: metadata for name in p.attn_layer_names}
             entry = dict(cad=static_cad, per_layer=per_layer,
                          capture_qlens=qlens,
-                         last_indices=static_last_indices, full_graph=full_graph)
+                         last_indices=static_last_indices, full_graph=full_graph,
+                         table_width=0)
         else:
             static_cad = entry['cad']
 
@@ -423,9 +435,7 @@ class RefillSession:
             if full_graph:
                 entry['last_indices'].copy_(last_indices)
 
-        width = cad.block_table_tensor.shape[1]
-        static_cad.block_table_tensor.zero_()
-        static_cad.block_table_tensor[:, :width].copy_(cad.block_table_tensor)
+        self._copy_draft_graph_block_table(entry, cad.block_table_tensor)
         static_cad.seq_lens.copy_(cad.seq_lens)
         static_cad.slot_mapping.copy_(cad.slot_mapping)
         if profile is not None:
