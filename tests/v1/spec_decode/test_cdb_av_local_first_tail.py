@@ -38,3 +38,39 @@ def test_query_on_existing_pages_precedes_any_transfer(with_local):
         assert result == (remote,2,"funded")
         q._fund_normal_ready_query.assert_called_once()
         manager.allocate_slots.assert_not_called()
+
+
+
+@pytest.mark.parametrize(
+    "preserve,target_free,alternate_is_ready,expected",
+    [(False, 9, False, "short"), (True, 9, False, "old"),
+     (True, 10, False, "short"), (True, 9, True, "short")],
+)
+def test_finisher_handoff_preserves_due_verify_if_short_carry_cannot_coexist(
+    preserve, target_free, alternate_is_ready, expected,
+):
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._preserve_ready_finisher = preserve
+    queue._natural_finisher_choice = "on"
+    queue.online_phase_enabled = True
+    queue.block_size, queue.window = 16, 1
+    ids = ("old", "short", "peer")
+    requests = {
+        rid: NS(request_id=rid, status=RequestStatus.RUNNING, is_finished=lambda: False,
+                max_tokens=36, num_output_tokens=30 if rid == "old" else 34,
+                num_computed_tokens=30, num_output_placeholders=0)
+        for rid in ids
+    }
+    queue.s = NS(waiting=[object()], running=list(requests.values()), requests=requests,
+                 max_model_len=256, max_num_running_reqs=4, max_num_scheduled_tokens=256,
+                 num_lookahead_tokens=0)
+    queue.ready = {"peer": {"tokens": [11]}, "old": {"tokens": [12, 13]}}
+    queue.carry = {"short": {"progress": 1}}
+    if alternate_is_ready:
+        queue.ready["short"] = {"tokens": [14, 15]}
+        queue.carry.clear()
+    claims = [KVClaim("old", 2, 2, 3, 3), KVClaim("short", 2, 2, 3, 3),
+              KVClaim("peer", 2, 2, 5, 5)]
+    order = queue._prefer_natural_finisher((target_free, 12), claims, ids, 8)
+    assert order[0] == expected
+    assert set(order) == set(ids)

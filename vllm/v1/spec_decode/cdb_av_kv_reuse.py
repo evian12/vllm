@@ -1039,6 +1039,40 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                   pages(end+self.max_k)))
         return claims
 
+    def _ready_finisher_displaced(self, incumbent, alternate, free, claims, margin):
+        """Check whether this handoff would defer an executable, published Verify."""
+        old = incumbent.request_id
+        if (not getattr(self, "online_phase_enabled", False)
+                or old not in self.ready or alternate in self.ready
+                or incumbent.status != RequestStatus.RUNNING or incumbent.is_finished()
+                or incumbent.num_output_placeholders):
+            return False
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            progress_after_growth, select_progress_ready,
+        )
+
+        costs = {rid: len(record["tokens"]) + 1 for rid, record in self.ready.items()}
+        capacity, budget = self.s.max_num_running_reqs, self.s.max_num_scheduled_tokens
+        if costs[old] > budget:
+            return False
+
+        held = next(claim.target for claim in claims if claim.request_id == old)
+        end = min(self.s.max_model_len, incumbent.num_computed_tokens + costs[old]
+                  + self.s.num_lookahead_tokens)
+        growth = max(0, (end + self.block_size - 1) // self.block_size - held)
+        if progress_after_growth(
+                *free, claims, old, target=growth, margin=margin, progress=old) is None:
+            return False
+
+        eligible = tuple(rid for rid in self.ready if rid in self.s.requests
+                         and self.s.requests[rid].status == RequestStatus.RUNNING
+                         and not self.s.requests[rid].is_finished())
+        offered = select_progress_ready(
+            eligible, eligible, (), capacity, costs=costs, token_budget=budget, progress=alternate)
+        return old not in offered or progress_after_growth(
+            *free, claims, old, target=growth, margin=margin, progress=alternate) is None
+
     def _prefer_natural_finisher(self, free, claims, order, margin):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
             complete_reservations_fit, progress_sequence,
@@ -1069,6 +1103,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for remaining, negative_target, rid in sorted(choices):
             alternative = progress_sequence(*free, claims, margin=margin, progress=rid)
             if alternative is not None:
+                if (getattr(self, "_preserve_ready_finisher", False)
+                        and self._ready_finisher_displaced(old, rid, free, claims, margin)):
+                    logger.info("[CDB_FINISHER_READY_HELD] %s", json.dumps(dict(
+                        incumbent=original, blocked_carry=rid, window=self.window,
+                        free=free, at_ns=time.monotonic_ns())))
+                    continue
                 active = self._natural_finisher_choice == 'on'
                 logger.info('[CDB_NATURAL_KV_FINISHER] %s', json.dumps(dict(
                     committed=active, previous_choice=original, choice=rid,
@@ -1608,6 +1648,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
             raise ValueError("Draft deadlines require online domain_refill with HF confidence")
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
+        self._preserve_ready_finisher = is_enabled("CDB_AV_PRESERVE_READY_FINISHER")
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')
         self._reclaim_ready_rows = is_enabled('CDB_AV_RECLAIM_READY_ROWS', default=False)
