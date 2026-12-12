@@ -39,6 +39,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_target_coalesce',
     'target_ready_select',
     'p2_empty_target_witness',
+    'p2_prefill_without_work',
     'p2_repeat_empty_target_skipped',
     'p2_ready_progress_handoff',
     'p2_defer_prefill_budget',
