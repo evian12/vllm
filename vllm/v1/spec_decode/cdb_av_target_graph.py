@@ -231,6 +231,8 @@ class TargetFullGraph:
         self.dynamic = os.getenv('CDB_AV_TARGET_GRAPH_DYNAMIC', '0') == '1'
         self.seq_floor = int(os.getenv('CDB_AV_TARGET_GRAPH_SEQ_FLOOR', '0'))
         validate_sequence_floor(self.seq_floor, self.max_model_len)
+        self.capture_min_sequence = int(os.getenv('CDB_AV_TARGET_GRAPH_CAPTURE_MIN_SEQUENCE', '0'))
+        validate_sequence_floor(self.capture_min_sequence, self.max_model_len)
         self.limit = int(os.getenv('CDB_AV_TARGET_GRAPH_MAX_KEYS', '16'))
         self.min_hits = int(os.getenv('CDB_AV_TARGET_GRAPH_MIN_HITS', '8'))
         if not 1 <= self.limit <= 32 or self.min_hits < 1:
@@ -339,6 +341,9 @@ class TargetFullGraph:
                 entry = self.cache[key]
                 self.counts['bound_reuse'] += 1
         if entry is None:
+            if key[3] < self.capture_min_sequence:
+                self._record('fallback_short_context', key)
+                return None
             self.hits[key] += 1
             if len(self.cache) >= self.limit or self.hits[key] < self.min_hits:
                 self._record('fallback_budget' if len(self.cache) >= self.limit

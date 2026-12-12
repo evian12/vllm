@@ -76,6 +76,7 @@ def graph_case(monkeypatch):
     graph.layers = {'layer': layer}
     graph.capacity, graph.max_query, graph.max_model_len = 4, 9, 1024
     graph.dynamic, graph.seq_floor = True, 0
+    graph.capture_min_sequence = 0
     graph.limit, graph.min_hits = 1, 1
     graph.cache, graph.hits, graph.counts = {}, Counter(), Counter()
     graph.reuse_bounds, graph.replay_host = False, False
@@ -119,13 +120,15 @@ def test_memory_precheck_boundary_prevents_capture(graph_case, monkeypatch, free
     assert graph.counts['capture' if captured else 'fallback_memory'] == 1
 
 
-@pytest.mark.parametrize('kind', ['budget', 'warmup'])
+@pytest.mark.parametrize('kind', ['budget', 'warmup', 'short_context'])
 def test_policy_fallback_happens_before_memory_and_capture(graph_case, monkeypatch, kind):
     graph, args, _, _ = graph_case
     if kind == 'budget':
         graph.cache[('another-key',)] = object()
-    else:
+    elif kind == 'warmup':
         graph.min_hits = 8
+    else:
+        graph.capture_min_sequence = 1024
     monkeypatch.setattr(torch.cuda, 'mem_get_info', fail('unexpected memory call'))
     graph.r.model.forward = Mock(side_effect=AssertionError('unexpected model call'))
     assert graph.forward(*args) is None
