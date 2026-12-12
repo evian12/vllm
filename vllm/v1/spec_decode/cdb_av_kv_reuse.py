@@ -2452,16 +2452,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         def can_keep():
             claims = self._safe_kv_claims()
-            return progress_sequence(
-                manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks(),
-                claims, margin=0, progress=self._live_progress_id(claims)) is not None
+            free = manager.block_pool.get_num_free_blocks(), self.draft_pool.get_num_free_blocks()
+            pin = self._live_progress_id(claims)
+            if progress_sequence(*free, claims, margin=0, progress=pin) is not None:
+                return True
+            if (not getattr(self, '_multi_loan_settled_finisher', False)
+                    or len(provisional) < 2 or pin not in verify_ids):
+                return False
+            receivers = sorted(
+                (request for rid, (request, owned, _) in live.items()
+                 if len(owned) > provisional[rid]),
+                key=lambda request: request.max_tokens - request.num_output_tokens)
+            for request in receivers:
+                if self._prefer_settled_verify_finisher(request, verify_ids, free, claims, pin):
+                    logger.info('[CDB_TARGET_VERIFY_BATCH_FINISHER] %s', json.dumps(dict(
+                        previous=pin, next=request.request_id, free=free,
+                        retained_pages={rid: len(owned) - provisional[rid]
+                                        for rid, (_, owned, _) in live.items()},
+                        at_ns=time.monotonic_ns())))
+                    return True
+            return False
 
         returned = {}
         if live:
-            pin = self._live_progress_id(self._safe_kv_claims())
             # Every candidate page here was allocated for this Verify. Return
             # the cheapest suffix page, protecting the existing finisher first.
             while not can_keep():
+                pin = self._kv_progress_request_id
                 offers = [
                     (rid == pin, request.num_computed_tokens - (len(owned) - 1) * self.block_size, rid)
                     for rid, (request, owned, _) in live.items() if len(owned) > provisional[rid]
@@ -2776,6 +2793,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._retry_ready_with_verify_peer = is_enabled("CDB_AV_RETRY_READY_WITH_VERIFY_PEER")
         self._multiple_ready_verify_loans = is_enabled("CDB_AV_MULTIPLE_READY_VERIFY_LOANS")
+        self._multi_loan_settled_finisher = is_enabled("CDB_AV_MULTI_LOAN_SETTLED_FINISHER")
+        if self._multi_loan_settled_finisher and not (
+                self._multiple_ready_verify_loans and self._exact_reclaim_deficit):
+            raise ValueError("Batch Verify finisher handoff requires multiple exact Verify loans")
         if self._multiple_ready_verify_loans and (
                 not self._exact_reclaim_deficit or not self._target_verify_deferred_cache):
             raise ValueError("Multiple READY Verify loans require exact reclamation and deferred cache")

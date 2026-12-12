@@ -462,8 +462,12 @@ def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retr
         assert not q._verify_temporary and not q.rpc.called
 
 
-@pytest.mark.parametrize('other_ends, first_accepts', [(False, False), (False, True), (True, True)])
-def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_rows(other_ends, first_accepts):
+@pytest.mark.parametrize('other_ends, first_accepts, handoff', [
+    (False, False, None), (False, True, None), (True, True, None),
+    (False, True, 'both'), (False, True, 'after_return'), (False, True, 'absent_pin'),
+])
+def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_rows(
+        other_ends, first_accepts, handoff):
     pool = BlockPool(11, False, 16)
     ids = ('pin', 'peer', 'first', 'second')
     owned = {rid: pool.get_new_blocks(2) for rid in ids}
@@ -473,16 +477,26 @@ def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_row
     q._target_verify_deferred_cache = q._exact_reclaim_deficit = q._multiple_ready_verify_loans = True
     q._kv_progress_request_id, q.block_size, q.max_k = 'pin', 16, 8
     q._verify_temporary, q._verify_cache_debt, q._target_committed_slots = {}, {}, {}
+    q._multi_loan_settled_finisher = handoff is not None
+    q._target_page_wait = {'waiting': 1} if handoff else {}
+    for rid, remaining in zip(ids, (80, 80, 30, 50)):
+        requests[rid].max_tokens, requests[rid].num_output_tokens = 100, 100 - remaining
     q._model_domain_pool = NS(get_num_free_blocks=lambda: 10)
     q.ready = {rid: {'tokens': list(range(7))} for rid in ('first', 'second')}
     q.s = NS(requests=requests, max_num_running_reqs=4, max_num_scheduled_tokens=128,
              kv_cache_manager=NS(block_pool=pool, coordinator=NS(
                  get_blocks=lambda rid: (owned[rid],))))
-    q._safe_kv_claims = lambda: [KVClaim(rid, len(owned[rid]), 1, 4 if rid != 'peer' else 2, 1)
+    limits = {'pin': 4, 'peer': 2, 'first': 3 if handoff in ('both', 'absent_pin') else 4,
+              'second': 4}
+    q._safe_kv_claims = lambda: [KVClaim(rid, len(owned[rid]), 1, limits[rid], 1)
                                  for rid in requests]
+    if handoff:
+        q.ready['waiting'] = {'tokens': [1]}
     q.rpc = Mock(side_effect=lambda _, p: dict(serial=p['serial'], request=p['request'],
                                               released=p['pages'][p['keep']:]))
     selected = {'peer': [5]}
+    if handoff in ('both', 'after_return'):
+        selected['pin'] = [6]
     first = requests['first']
     second = requests['second']
     assert q.admit_temporary_verify_page(first, 8, selected)
@@ -496,16 +510,29 @@ def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_row
     first.num_computed_tokens = 33 if first_accepts else 32
     first.num_tokens = first.num_computed_tokens + 1
     second.num_computed_tokens, second.num_tokens = 34, 35
+    if handoff == 'after_return':
+        first.num_computed_tokens, first.num_tokens = 34, 35
+        second.num_computed_tokens, second.num_tokens = 33, 34
     q._target_committed_slots.update(first=7 if not first_accepts else 6, second=5)
     if other_ends:
         pool.free_blocks(owned['peer'])
         requests.pop('peer')
     q.settle_temporary_verify_page(selected)
-    assert pool.get_num_free_blocks() == 2 and q._verify_temporary == {}
-    expected_debt = {} if other_ends else ({'first': 1} if first_accepts else {}) | {'second': 2}
-    assert q._verify_cache_debt == expected_debt
-    assert q.rpc.call_count == (0 if other_ends else 2)
-    assert len(owned['first']) == len(owned['second']) == (3 if other_ends else 2)
+    assert q._verify_temporary == {}
+    if handoff in ('both', 'after_return'):
+        expected_debt = {} if handoff == 'both' else {'second': 1}
+        assert q._kv_progress_request_id == 'first'
+        assert q._verify_cache_debt == expected_debt
+        assert pool.get_num_free_blocks() == q.rpc.call_count == len(expected_debt)
+        assert len(owned['first']) == 3
+        assert len(owned['second']) == 3 - len(expected_debt)
+    else:
+        assert pool.get_num_free_blocks() == 2
+        expected_debt = {} if other_ends else ({'first': 1} if first_accepts else {}) | {'second': 2}
+        assert q._kv_progress_request_id == 'pin'
+        assert q._verify_cache_debt == expected_debt
+        assert q.rpc.call_count == (0 if other_ends else 2)
+        assert len(owned['first']) == len(owned['second']) == (3 if other_ends else 2)
 
 
 @pytest.mark.parametrize('enabled, debt, query, admits', [
