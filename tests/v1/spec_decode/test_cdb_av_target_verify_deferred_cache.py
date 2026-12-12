@@ -180,7 +180,9 @@ def test_owned_target_prefix_only_adds_a_useful_row_to_existing_verify(room, pee
     assert q.ready['row']['draft_tokens'] is original and 'row' not in q._target_page_wait
 
 
-def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft_lineage(tmp_path):
+@pytest.mark.parametrize('backfill', [False, True])
+def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft_lineage(
+        tmp_path, backfill):
     from transformers import OPTConfig
 
     from tests.v1.core.utils import create_requests, create_scheduler
@@ -192,7 +194,7 @@ def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft
     OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
     scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
                                  max_num_batched_tokens=64, max_model_len=128,
-                                 num_blocks=5, skip_tokenizer_init=True)
+                                 num_blocks=11 if backfill else 5, skip_tokenizer_init=True)
     pin, row = [create_requests(num_requests=1, num_tokens=16, max_tokens=maximum,
                                 req_ids=[rid])[0]
                 for rid, maximum in [('pin', 8), ('row', 32)]]
@@ -202,13 +204,18 @@ def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft
     q._exact_reclaim_deficit = q._coordinate_verify_recovery = q.online_phase_enabled = True
     q._target_verify_deferred_cache, q._verify_temporary = True, {}
     q._kv_reservation_policy = 'domain_refill'
-    q._model_domain_pool = DraftDomainBlockPool(8, False, 16)
+    q._model_domain_pool = DraftDomainBlockPool(16 if backfill else 8, False, 16)
     q._kv_progress_request_id = 'pin'
     q._verify_cache_debt, q._target_page_wait, q._target_committed_slots = {}, {}, {}
     q.ready, q.cached_leases, q.commits = {}, {}, {}
     q.carry, q.contexts, q.leases, q.inflight, q.draft_wait = {}, {}, {}, {}, {}
     manager = scheduler.kv_cache_manager
-    for req, outputs, offered in [(pin, 4, [40, 41]), (row, 12, list(range(70, 77)))]:
+    work = [(pin, 4, [40, 41]), (row, 16 if backfill else 12, list(range(70, 77)))]
+    if backfill:
+        extra_rows = create_requests(num_requests=3, num_tokens=16, max_tokens=8,
+                                     req_ids=['first', 'second', 'fallback'])
+        work.extend((req, 4, [55, 56]) for req in extra_rows)
+    for req, outputs, offered in work:
         assert manager.allocate_slots(req, 32) is not None
         req.append_output_token_ids([20] * outputs)
         req.num_computed_tokens = req.num_tokens - 1
@@ -224,6 +231,15 @@ def test_real_scheduler_adds_owned_prefix_to_existing_verify_and_preserves_draft
     assert manager.block_pool.get_num_free_blocks() == 0
     assert not q.target_allocation_fits_kv(row, 8, lookahead=0)
     output = scheduler.schedule()
+    if backfill:
+        expected = {'pin': 3, 'first': 3, 'second': 3, 'fallback': 3}
+        assert output.num_scheduled_tokens == expected
+        assert set(output.scheduled_spec_decode_tokens) == set(expected)
+        assert 'row' in q.ready and q._target_ready_backfill == ('fallback',)
+        assert not output.preempted_req_ids and manager.block_pool.get_num_free_blocks() == 0
+        q.before_target(output)
+        assert set(q.inflight) == set(expected)
+        return
     assert output.num_scheduled_tokens == {'pin': 3, 'row': 5}
     assert output.scheduled_spec_decode_tokens['row'] == [70, 71, 72, 73]
     assert not output.preempted_req_ids and set(q._target_selected_ready) == {'pin', 'row'}

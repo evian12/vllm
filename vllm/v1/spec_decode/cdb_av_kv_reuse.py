@@ -1093,6 +1093,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
+        if (getattr(self, '_exact_reclaim_deficit', False)
+                and getattr(self, '_coordinate_verify_recovery', False)
+                and len(selected) == capacity and len(ready_ids) > capacity):
+            primary = set(selected)
+            extras = tuple(rid for rid in ready_ids if rid not in primary and rid in running_ids)
+            if extras:
+                # The allocator stops at the original physical width. Preserve
+                # primary order and offer extras only after those rows try to fit.
+                self.s.running.sort(key=lambda request: request.request_id not in primary)
+                self._target_ready_backfill = extras
+                return (*selected, *extras)
         return selected
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
@@ -2528,6 +2539,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin=self._kv_progress_margin()) is not None
 
     def begin_target_schedule(self, token_budget=None):
+        self.__dict__.pop('_target_ready_backfill', None)
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests
@@ -3179,6 +3191,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        backfill = self.__dict__.pop('_target_ready_backfill', ())
+        if backfill:
+            extra = [rid for rid in backfill if rid in output.scheduled_spec_decode_tokens]
+            if extra:
+                logger.info('[CDB_TARGET_READY_BACKFILL] %s', json.dumps(dict(
+                    added=extra, width=len(output.scheduled_spec_decode_tokens),
+                    at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
