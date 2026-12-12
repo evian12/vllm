@@ -622,8 +622,10 @@ def test_under_pressure_cap_only_with_live_streaming_finisher(
     assert queue._last_pressure_cap_head == (head.request_id if blocked else None)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_staged_target_prompt_spends_only_a_spare_verify_row(tmp_path, enabled):
+@pytest.mark.parametrize(("enabled", "horizon", "delivered", "stages"),
+                         [(False, 0, 0, False), (True, 0, 0, True),
+                          (True, 8, 1, False), (True, 8, 2, True)])
+def test_staged_target_prompt_spends_only_a_spare_verify_row(tmp_path, enabled, horizon, delivered, stages):
     from transformers import OPTConfig
     from tests.v1.core.utils import create_requests, create_scheduler
     from vllm.v1.request import RequestStatus
@@ -650,6 +652,8 @@ def test_staged_target_prompt_spends_only_a_spare_verify_row(tmp_path, enabled):
     q._kv_reservation_policy, q._kv_progress_request_id = "domain_refill", "verify"
     q._coordinate_verify_recovery = q._exact_reclaim_deficit = True
     q._stage_target_prefill_tail, q._staged_target_prefill = enabled, None
+    q._staged_prefill_finish_horizon = horizon
+    q._draft_deadline = NS(last_delivery={"verify": (1., delivered)})
     q._delivery_prefill_spare_rows = 0
     q.online_phase_enabled = True
     q.ready = {"verify": {"tokens": [43]}}
@@ -662,7 +666,7 @@ def test_staged_target_prompt_spends_only_a_spare_verify_row(tmp_path, enabled):
     first = scheduler.schedule()
     assert first.scheduled_spec_decode_tokens == {"verify": [43]}
     assert not first.preempted_req_ids
-    if not enabled:
+    if not stages:
         assert first.num_scheduled_tokens == {"verify": 2}
         assert not q._staged_target_prefill
         return

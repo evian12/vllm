@@ -1061,6 +1061,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or request.has_encoder_inputs or request.lora_request is not None
                 or request.num_prompt_tokens != count or count <= 1):
             return False
+        horizon = getattr(self, "_staged_prefill_finish_horizon", 0)
+        if horizon:
+            # Price residence from previously delivered work on these actual
+            # Verify rows, before reserving the prefix or observing this batch.
+            last_delivery = self._draft_deadline.last_delivery
+            if not any(
+                0 < self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens
+                <= horizon * last_delivery.get(rid, (0, 0))[1]
+                for rid in verified
+            ):
+                return False
         # A planned early chunk may not reclaim pages from an executing Verify.
         # The live proof checks the final prompt boundary, including pages that
         # the one-token tail might later need.
@@ -2929,6 +2940,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._stage_target_prefill_tail = is_enabled("CDB_AV_STAGE_TARGET_PREFILL_TAIL")
+        self._staged_prefill_finish_horizon = int(os.getenv("CDB_AV_STAGED_PREFILL_FINISH_HORIZON", "0"))
+        if self._staged_prefill_finish_horizon < 0 or (
+                self._staged_prefill_finish_horizon and (not self._stage_target_prefill_tail
+                or self._draft_deadline is None)):
+            raise ValueError("Priced staged Prefill needs prior Target deliveries and the staged path")
         if self._stage_target_prefill_tail and not (
                 self.progress_kv_enabled and self._coordinate_verify_recovery):
             raise ValueError("Staged Target Prefill needs coordinated two-pool Verify")
