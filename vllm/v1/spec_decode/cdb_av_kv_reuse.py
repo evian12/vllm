@@ -3676,6 +3676,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 record["packed_ready_recovery"] = True
         trims.clear()
 
+    def can_inline_backed_draft_step(self):
+        if (not getattr(self, "_draft_on_demand", False) or not self.online_draft_phase()
+                or self.s.waiting or len(self.s.running) != 1 or len(self.leases) != 1
+                or self.ready or self.inflight or self.draft_wait or self.audit_leases
+                or getattr(self, "_draft_prefill_pending", False)
+                or getattr(self, "_window_ready_trims", None)):
+            return False
+        window, progress = getattr(self, "_demand_draft_progress", (None, {}))
+        request, = self.s.running
+        rid = request.request_id
+        count = progress.get(rid, 0)
+        return (window == self.window and 0 < count < self.max_k and rid in self.leases
+                and request.num_tokens - 1 + count < len(self.leases[rid]) * self.block_size)
+
     def _prepare_next_draft_pages(self, temporary=None):
         previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         if previous_window != self.window:

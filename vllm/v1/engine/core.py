@@ -405,6 +405,11 @@ class EngineCore:
                     self._cdb_target_boundary_ingress
                     and os.getenv('CDB_AV_QUEUED_PREFILL_DEADLINE') == '1'
                 )
+                self._cdb_inline_backed_draft = (
+                    self._cdb_target_boundary_ingress
+                    and os.getenv('CDB_AV_INLINE_BACKED_DRAFT') == '1'
+                    and hasattr(self._cdb_persistent, "can_inline_backed_draft_step")
+                )
             self._cdb_persistent.reconcile()
             if self._cdb_persistent.online_draft_phase():
                 self._process_aborts_queue()
@@ -1352,6 +1357,18 @@ class EngineCoreProc(EngineCore):
                 draft is not None
                 and (draft.window, draft._p3_steps) != draft_before
             )
+            if (draft_progressed and getattr(self, "_cdb_inline_backed_draft", False)
+                    and self.input_queue.empty() and self.aborts_queue.empty()
+                    and draft.can_inline_backed_draft_step()):
+                # Do the same reconciliation and ACK as the next empty Target
+                # tick. An ingress message always goes through the regular loop.
+                draft.reconcile()
+                if (self.input_queue.empty() and self.aborts_queue.empty()
+                        and draft.can_inline_backed_draft_step()):
+                    from vllm.v1.spec_decode.cdb_av_refill import emit
+
+                    emit("p2_inline_backed_draft_tick", window=draft.window, after_step=draft._p3_steps)
+                    draft.advance(False)
             # Keep releasing the GIL. The 1 ms backoff is for idle polling.
             time.sleep(0 if draft_progressed else 0.001)
 

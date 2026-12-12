@@ -130,3 +130,53 @@ def test_settled_target_checks_already_waiting_head_for_a_deadline(enabled, wait
     else:
         probe.assert_not_called()
         engine.post_step.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("message, backed, expected", [
+    ("empty", True, True), ("empty", False, False),
+    ("ingress", True, False), ("abort", True, False),
+    ("arrives_during_reconcile", True, False),
+])
+def test_inline_draft_tick_rechecks_ingress_and_reconciles(monkeypatch, message, backed, expected):
+    engine = object.__new__(core.EngineCoreProc)
+    engine._cdb_inline_backed_draft = True
+    engine.async_scheduling = False
+    engine.scheduler = SimpleNamespace(connector=None, ec_connector=None, has_unfinished_requests=lambda: True)
+    engine.input_queue, engine.aborts_queue = core.queue.Queue(), core.queue.Queue()
+    if message == "ingress":
+        engine.input_queue.put_nowait(object())
+    if message == "abort":
+        engine.aborts_queue.put_nowait(object())
+    engine.step_fn = lambda: ({}, False)
+    draft = engine._cdb_persistent = SimpleNamespace(window=1, _p3_steps=1, advance=Mock())
+    draft.can_inline_backed_draft_step = lambda: backed
+
+    def reconcile():
+        if message == "arrives_during_reconcile":
+            engine.input_queue.put_nowait(object())
+
+    draft.reconcile = Mock(side_effect=reconcile)
+    engine.post_step = lambda _: setattr(draft, "_p3_steps", 2)
+    sleep = Mock()
+    monkeypatch.setattr(core, "time", SimpleNamespace(sleep=sleep))
+    monkeypatch.setenv("CDB_AV_DRAFT_PROGRESS_YIELD", "1")
+    assert engine._process_engine_step() is False
+    assert draft.advance.call_count == int(expected)
+    if expected:
+        draft.advance.assert_called_once_with(False)
+        draft.reconcile.assert_called_once()
+    sleep.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("position, stale, leased", [(14, False, True), (15, False, False), (14, True, False)])
+def test_inline_solo_requires_a_backed_next_input(position, stale, leased):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._draft_on_demand, q.online_phase_enabled, q._p3_window_open = True, True, True
+    q.window, q.max_k, q.block_size = 2, 8, 16
+    q.s = SimpleNamespace(running=[SimpleNamespace(request_id="r", num_tokens=position)], waiting=[])
+    q.leases = {"r": [object()]}
+    q.ready, q.inflight, q.draft_wait, q.audit_leases = {}, {}, {}, {}
+    q._demand_draft_progress = (1 if stale else 2, {"r": 2})
+    assert q.can_inline_backed_draft_step() is leased

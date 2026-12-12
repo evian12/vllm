@@ -48,6 +48,7 @@ _REFILL_SUMMARY_EVENTS = {
     'p2_draft_deadline_worker_admitted',
     'p2_window_begin',
     'p2_fused_open_prepare',
+    'p2_inline_backed_draft_tick',
     'p2_target_commit',
     'p2_verified',
     'k_replay_decision',
