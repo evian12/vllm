@@ -515,3 +515,54 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     queue._can_continue_after_empty_target = Mock(return_value=True)
     assert queue.online_target_reason({}, []) == expected
     assert queue._can_continue_after_empty_target.called == (expected is None)
+
+
+@pytest.mark.parametrize('fault', [None, 'draft_page', 'target_page', 'first_release',
+                                  'deadline', 'not_at_cap', 'pending_prefill', 'too_slow'])
+def test_narrow_verify_waits_once_for_one_funded_hard_stop(monkeypatch, fault):
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    monkeypatch.setattr('time.monotonic', lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._funded_draft_before_narrow_verify = True
+    q._online_ready_wait = q._online_prefill_wait = .05
+    q._online_last_target = 9.99
+    q._online_ready_since, q.draft_wait = {}, {}
+    q.block_size, q.max_k, q.window, q._p3_steps = 16, 8, 3, 2
+    q.ready = {'old': {'tokens': [1, 2], 'ready_at': 9.94 if fault == 'deadline' else 9.98}}
+    q.leases = {'carry': [object()]}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 0)
+    rows = ('old', 'fresh', 'blocked1', 'blocked2', 'carry')
+    pages = dict.fromkeys(rows, 1)
+    if fault != 'target_page':
+        pages['carry'] = 2
+    requests = {rid: NS(num_tokens=9, num_computed_tokens=8, num_output_tokens=4,
+                        max_tokens=20, is_finished=lambda: False) for rid in rows}
+    requests['blocked1'].num_computed_tokens = requests['blocked2'].num_computed_tokens = 16
+    if fault == 'first_release':
+        requests['fresh'].max_tokens = 6
+    q.s = NS(requests=requests, waiting=[], max_num_scheduled_tokens=32, max_num_running_reqs=4,
+             max_model_len=64, kv_cache_manager=NS(
+                 get_block_ids=lambda rid: ([object()] * pages[rid],),
+                 block_pool=NS(get_num_free_blocks=lambda: 0)))
+    q._safe_kv_claims = lambda: [KVClaim(rid, page, 1, 2, 2) for rid, page in pages.items()]
+    q._draft_deadline = DraftDeadline('active', .05, objective='joint')
+    q._draft_deadline.draft_step_s = .003
+    q._draft_deadline.target_seconds_by_rows = {2: .016, 3: .040 if fault == 'too_slow' else .018}
+    q._draft_deadline.service = dict.fromkeys(rows, (2, 8, 10))
+    status = dict(ready_req_ids=['fresh', 'blocked1', 'blocked2'], active_req_ids=['carry'],
+                  progress=dict.fromkeys(('fresh', 'blocked1', 'blocked2'), 2)
+                  | {'carry': 6 if fault == 'not_at_cap' else 7},
+                  delivery_active={'carry': (8, 16 if fault == 'draft_page' else 15)},
+                  prefill_pending=fault == 'pending_prefill', remaining_steps=None)
+
+    reason = q.online_target_reason(status, [])
+    if fault:
+        assert reason == 'ready_batch'
+        assert '_funded_draft_boundary_batch' not in vars(q)
+        return
+    assert reason is None
+    assert q._funded_draft_boundary_batch == (3, 2, ('old', 'fresh'), ('carry',))
+    q._p3_steps += 1
+    assert q.online_target_reason(status, []) == 'ready_batch'
+    assert q._funded_draft_boundary_batch[1] == 2

@@ -82,7 +82,9 @@ class ReuseDraftSession(PersistentDraftSession):
             self.policy == 'hf_confidence'
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
-        self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._draft_boundary_delivery = (
+            os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+            or os.getenv("CDB_AV_FUNDED_DRAFT_BEFORE_NARROW_VERIFY") == "1")
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
@@ -2805,6 +2807,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
+        self._funded_draft_before_narrow_verify = is_enabled("CDB_AV_FUNDED_DRAFT_BEFORE_NARROW_VERIFY")
+        if self._funded_draft_before_narrow_verify and (
+                not self.online_phase_enabled or not self._exact_reclaim_deficit
+                or not self._joint_reclaim_batch or self._draft_deadline is None):
+            raise ValueError("Funded Draft before narrow Verify requires online exact reclaim and history")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
         self._balanced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_BALANCED")
@@ -3263,6 +3270,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
+        batch = self.__dict__.pop("_funded_draft_boundary_batch", None)
+        if batch is not None:
+            window, step, original, additions = batch
+            actual = set(output.scheduled_spec_decode_tokens)
+            logger.info("[CDB_FUNDED_DRAFT_BOUNDARY_TARGET] %s", json.dumps(dict(
+                window=window, previous_step=step, step=self._p3_steps, original=original,
+                additions=additions, actual=sorted(actual),
+                expanded=set(original) <= actual and bool(actual.intersection(additions)),
+                at_ns=time.monotonic_ns())))
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
         if boundary is not None:
             window, priced_step, step, reason = boundary
@@ -3298,7 +3314,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             rows = (len(output.scheduled_spec_decode_tokens)
                     if (getattr(self, "_joint_phase_delivery_shadow", False)
-                        or getattr(self, "_priced_prefill_draft", False))
+                        or getattr(self, "_priced_prefill_draft", False)
+                        or getattr(self, "_funded_draft_before_narrow_verify", False))
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
@@ -3850,10 +3867,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
-        if (getattr(self, "_joint_draft_boundary_shadow", False)
-                and not status.get("prefill_pending") and status.get("delivery_active")
+        batch = getattr(self, "_funded_draft_boundary_batch", None)
+        if batch is not None and batch[0] == self.window:
+            return reason or "funded_draft_ready"
+        if (not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
-            self._observe_draft_boundary_delivery(status, reason)
+            if (getattr(self, "_funded_draft_before_narrow_verify", False)
+                    and reason in ("ready_batch", "ready_wait") and not admitted
+                    and not status.get("page_limited_ready")
+                    and self._observe_draft_boundary_delivery(status, reason, execute=True)):
+                return None
+            if getattr(self, "_joint_draft_boundary_shadow", False):
+                self._observe_draft_boundary_delivery(status, reason)
         return reason
 
     def _empty_target_state(self, worker_ready):
@@ -4148,7 +4173,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 projected_tok_s=choice.tokens_per_s if choice else None,
                 at_ns=time.monotonic_ns())))
 
-    def _observe_draft_boundary_delivery(self, status, reason):
+    def _observe_draft_boundary_delivery(self, status, reason, *, execute=False):
         """Price the next phase using the just-acknowledged Draft step."""
         from vllm.v1.spec_decode.cdb_av_draft_deadline import (
             DraftDelivery, prefer_draft, projected_tokens,
@@ -4179,6 +4204,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 k = len(record["tokens"])
                 ready_at = record["ready_at"]
             remaining = request.max_tokens - request.num_output_tokens
+            if execute and remaining <= k + 1:
+                return False  # Preserve an immediately possible release of both pools.
             expected = projected_tokens(history.service.get(rid), k, remaining)
             if expected is None:
                 return
@@ -4187,15 +4214,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             slack = min(slack, ready_at + self._online_ready_wait - now)
         if slack <= draft_s or budget <= 0:
             return
-        deliveries = []
+        deliveries, known_ready = [], {}
         for rid, (cap, position) in status["delivery_active"].items():
             if rid not in self.leases or rid in planned:
                 continue
             request = s.requests[rid]
-            observed = history.last_commit.get(rid)
-            if observed is None or progress[rid] >= cap:
-                continue
-            steps = max(1, min(observed[1], cap) - progress[rid])
+            if execute:
+                if cap != progress[rid] + 1:
+                    continue
+                steps = 1
+            else:
+                observed = history.last_commit.get(rid)
+                if observed is None or progress[rid] >= cap:
+                    continue
+                steps = max(1, min(observed[1], cap) - progress[rid])
             if status["remaining_steps"] is not None and steps > status["remaining_steps"]:
                 continue
             k = progress[rid] + steps
@@ -4207,6 +4239,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             expected = projected_tokens(history.service.get(rid), k,
                                         request.max_tokens - request.num_output_tokens)
             if expected is not None:
+                known_ready[rid] = k
                 deliveries.append(DraftDelivery(
                     rid, steps * draft_s, expected, end - request.num_computed_tokens))
         if not deliveries:
@@ -4216,6 +4249,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
                               deliveries=deliveries, current_rows=len(planned),
                               target_seconds_by_rows=history.target_seconds_by_rows,
                               spare_verify_tokens=budget)
+        if execute:
+            if choice is None:
+                return False
+            added = choice.verify_requests
+            preview = fresh | {rid: known_ready[rid] for rid in added}
+            wanted = (*planned, *added)
+            if set(self._durable_verify_batch(
+                    wanted, s.max_num_scheduled_tokens, worker_ready=preview)) != set(wanted):
+                return False
+            self._funded_draft_boundary_batch = self.window, self._p3_steps, tuple(planned), added
+            logger.info("[CDB_FUNDED_DRAFT_BOUNDARY] %s", json.dumps(dict(
+                window=self.window, step=self._p3_steps, original=planned, additions=added,
+                phase_reason=reason, draft_wait_seconds=choice.draft_wait_s,
+                before_tok_s=immediate / target_s, after_tok_s=choice.tokens_per_s,
+                at_ns=time.monotonic_ns())))
+            return True
         self._draft_delivery_priced = self.window, self._p3_steps
         logger.info("[CDB_DRAFT_BOUNDARY_DELIVERY_SHADOW] %s", json.dumps(dict(
             window=self.window, step=self._p3_steps, target=planned,
