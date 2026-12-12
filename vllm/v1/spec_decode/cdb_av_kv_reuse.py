@@ -2727,6 +2727,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Urgent READY Verify requires coordinated Target and an observed TPOT budget")
         self._urgent_owned_verify_outputs = {}
         self._urgent_settled_verify_page = is_enabled("CDB_AV_URGENT_SETTLED_VERIFY_PAGE")
+        self._urgent_use_ready_peers = is_enabled("CDB_AV_URGENT_USE_READY_PEERS")
+        if self._urgent_use_ready_peers and self._urgent_owned_verify_tpot is None:
+            raise ValueError("Urgent READY peers require the strict TPOT budget")
         if self._urgent_settled_verify_page and (
                 self._urgent_owned_verify_tpot is None or not self._target_verify_deferred_cache):
             raise ValueError("Urgent settled Verify requires the strict READY budget and deferred cache")
@@ -3833,11 +3836,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Serve overdue READY rows while the preceding witness returns to Draft."""
         budget = getattr(self, "_urgent_owned_verify_tpot", None)
         pin = getattr(self, "_kv_progress_request_id", None)
+        use_peers = getattr(self, "_urgent_use_ready_peers", False)
         if (budget is None or len(self.ready) < 2 or pin in self.ready
                 or getattr(self, "_urgent_owned_last_window", None) == self.window
-                or pin not in getattr(self, "_urgent_owned_last_verified", ())):
+                or (not use_peers and pin not in getattr(self, "_urgent_owned_last_verified", ()))):
             return False
         s = self.s
+        # A later completed commit may change the witness. Only preserve a
+        # currently live witness; do not require it to have owned the prior batch.
         if pin not in s.requests or s.requests[pin].is_finished():
             return False
         # Need a real already committed/protected witness plus two paid
@@ -3858,7 +3864,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if rebuild and not allow_loan:
                 continue
             age = (now - observed[0]) / count
-            if age < budget:
+            overdue = age >= budget
+            if not overdue and not use_peers:
                 continue
             work = len(row["tokens"]) + 1 + rebuild
             end = request.num_computed_tokens + work
@@ -3867,21 +3874,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             if end <= held * self.block_size:
                 offers.append((age, rid, work))
-            elif allow_loan and not rebuild and held * self.block_size < end <= (held + 1) * self.block_size:
+            elif allow_loan and overdue and not rebuild and end <= (held + 1) * self.block_size:
                 loans.append((age, rid, work))
         selected = []
-        for _, rid, work in sorted(offers, reverse=True):
+        overdue_selected = False
+        for age, rid, work in sorted(offers, reverse=True):
             if work <= available:
                 selected.append(rid)
                 available -= work
+                overdue_selected |= age >= budget
             if len(selected) == s.max_num_running_reqs:
                 break
         if selected and len(selected) < s.max_num_running_reqs:
             for _, rid, work in sorted(loans, reverse=True):
                 if work <= available and self._temporary_verify_page_floor(s.requests[rid], work) is not None:
                     selected.append(rid)
+                    overdue_selected = True
                     break
-        if len(selected) < 2:
+        if len(selected) < 2 or not overdue_selected:
             return False
         self._urgent_owned_verify_offer = pin, tuple(selected)
         return True

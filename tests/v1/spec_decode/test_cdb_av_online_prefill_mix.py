@@ -218,3 +218,30 @@ def test_a_release_without_a_waiting_recipient_allows_an_owned_ready_batch(monke
     assert q.online_continue_target()
     q._offer_urgent_owned_verify.assert_called_once_with()
     assert q._target_release_at == 200
+
+
+@pytest.mark.parametrize("urgent, mode, expected", [(True, True, True), (False, True, False), (True, False, False)])
+def test_urgent_phase_fills_with_an_already_owned_peer_after_witness_change(
+    monkeypatch, urgent, mode, expected,
+):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 2.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.block_size = 8, 16
+    q._urgent_owned_verify_tpot = .020
+    q._urgent_use_ready_peers = mode
+    q._kv_progress_request_id = "pin"
+    q._urgent_owned_last_verified = ("previous",)
+    q._urgent_owned_verify_outputs = {"a": 2, "b": 2}
+    q._draft_deadline = NS(last_commit={"a": (1.90 if urgent else 1.99, 5), "b": (1.99, 5)})
+    q._verify_cache_debt = {}
+    q.ready = {rid: {"tokens": [3, 4]} for rid in ("a", "b")}
+    requests = {rid: NS(request_id=rid, num_output_placeholders=0,
+                        num_computed_tokens=13, is_finished=lambda: False)
+                for rid in ("pin", "a", "b")}
+    q.s = NS(requests=requests, max_model_len=128, max_num_scheduled_tokens=64, max_num_running_reqs=4,
+             kv_cache_manager=NS(get_block_ids=lambda _: ([1],)))
+    assert q._offer_urgent_owned_verify() is expected
+    if expected:
+        assert q._urgent_owned_verify_offer == ("pin", ("a", "b"))
