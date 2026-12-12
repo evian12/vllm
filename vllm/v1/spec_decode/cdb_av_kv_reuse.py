@@ -2810,7 +2810,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._funded_draft_before_narrow_verify = is_enabled("CDB_AV_FUNDED_DRAFT_BEFORE_NARROW_VERIFY")
         if self._funded_draft_before_narrow_verify and (
                 not self.online_phase_enabled or not self._exact_reclaim_deficit
-                or not self._joint_reclaim_batch or self._draft_deadline is None):
+                or self._draft_deadline is None):
             raise ValueError("Funded Draft before narrow Verify requires online exact reclaim and history")
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
