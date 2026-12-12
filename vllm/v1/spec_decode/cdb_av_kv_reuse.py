@@ -75,6 +75,7 @@ def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
 class ReuseDraftSession(PersistentDraftSession):
     def __init__(self, proposer):
         super().__init__(proposer)
+        self.early_partial_ready = os.getenv("CDB_AV_EARLY_PARTIAL_READY") == "1"
         self.cached = {}
         self.counters = Counter()
         self.history = []
@@ -873,7 +874,7 @@ class ReuseDraftSession(PersistentDraftSession):
             status["page_limited_ready"] = stopped if temporary is None else [*stopped, temporary]
         if draft_page_plan is not None:
             status["draft_pages_ack"] = draft_page_plan["rows"]
-        if getattr(self, "_draft_boundary_delivery", False):
+        if getattr(self, "_draft_boundary_delivery", False) or getattr(self, "early_partial_ready", False):
             status["delivery_active"] = {
                 rid: (self.members[rid]["cap"], self.members[rid]["next_position"])
                 for rid in status["active_req_ids"]
@@ -882,10 +883,23 @@ class ReuseDraftSession(PersistentDraftSession):
             status["forwarded_prefill"] = [rid for _, _, _, _, rid, _ in pending]
         return status
 
-    def boundary(self, *, online_window=None, online_step=None):
+    def boundary(self, *, online_window=None, online_step=None, partial_ready=None):
+        if partial_ready is not None:
+            rid, count = partial_ready["request"], partial_ready["count"]
+            member = self.members.get(rid)
+            if (not getattr(self, "early_partial_ready", False)
+                    or not self.initialized or self.done or self.horizon is not None
+                    or self.window != online_window or self.steps_completed != online_step
+                    or member is None or rid not in self.active or member["ready"]
+                    or member["progress"] != count or len(member["tokens"]) != count
+                    or not 2 <= count < member["cap"]
+                    or member["kv_inputs"] != member["prefix"] + member["tokens"][:-1]
+                    or self.pending_prefill):
+                raise RuntimeError("Invalid partial READY Draft boundary")
+        partial_id = partial_ready["request"] if partial_ready is not None else None
         done = {
             rid: m for rid, m in self.members.items()
-            if m['ready']
+            if m['ready'] or rid == partial_id
         }
 
         # Validate all ready entries before parent removes them.
@@ -898,10 +912,12 @@ class ReuseDraftSession(PersistentDraftSession):
 
         result = (super().boundary() if online_step is None
                   else super().boundary(online_window=online_window,
-                                        online_step=online_step))
+                                        online_step=online_step, partial_ready=partial_ready))
 
         # Transfer cache ownership only after successful parent boundary.
         self.cached.update(done)
+        if partial_ready is not None:
+            result["partial_ready_ack"] = partial_ready
         return result
 
     def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep, *,
@@ -2825,6 +2841,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not 0 <= self._delivery_prefill_spare_rows < self.s.max_num_running_reqs):
             raise ValueError('Delivery Prefill buffer requires online exact reclaim and a spare row count below capacity')
         self._adapt_delivery_prefill_rows = is_enabled('CDB_AV_ADAPT_DELIVERY_PREFILL_ROWS')
+        self._early_partial_ready = is_enabled("CDB_AV_EARLY_PARTIAL_READY")
+        if self._early_partial_ready and not (self.progress_kv_enabled and self.online_phase_enabled):
+            raise ValueError("Partial READY requires online two-pool progress")
         if self._adapt_delivery_prefill_rows and self._delivery_prefill_spare_rows is None:
             raise ValueError('Adaptive Prefill buffer requires a base spare row count')
         self._delivery_draft_width = None
@@ -3272,6 +3291,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        partial = self.__dict__.pop("_acked_partial_ready", None)
+        if partial is not None and partial["request"] in output.scheduled_spec_decode_tokens:
+            logger.info("[CDB_PARTIAL_READY_VERIFY] %s", json.dumps(dict(
+                id=partial["request"], candidates=partial["count"],
+                verify_rows=len(output.scheduled_spec_decode_tokens), at_ns=time.monotonic_ns())))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:
@@ -3845,6 +3869,35 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request=rid, page=expected["page"], k_actual=len(tokens), window=self.window,
             step=self._p3_steps + 1, recovery_inputs=1)))
 
+    def _partial_ready_for_spare_verify(self, status):
+        """Offer a short Active prefix to one spare row of an already-due Verify."""
+        scheduler = self.s
+        capacity = scheduler.max_num_running_reqs
+        worker_ready = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
+        peers = tuple(dict.fromkeys((*self.ready, *worker_ready)))
+        if (not 1 < len(peers) < capacity or status.get("prefill_pending")
+                or (scheduler.waiting and self.target_refill_demand_allows())):
+            return None
+        budget = scheduler.max_num_scheduled_tokens
+        if set(self._durable_verify_batch(peers, budget, worker_ready=worker_ready)) != set(peers):
+            return None
+        active = status.get("delivery_active") or {}
+        for rid in status["active_req_ids"]:
+            count = status["progress"][rid]
+            cap = active.get(rid, (0, 0))[0]
+            request = scheduler.requests.get(rid)
+            if (request is None or request.is_finished() or rid not in self.leases
+                    or request.num_computed_tokens != request.num_tokens - 1
+                    or not 2 <= count <= 3 or count >= cap
+                    or request.num_tokens + count > self.block_size * len(
+                        scheduler.kv_cache_manager.get_block_ids(rid)[0])):
+                continue
+            planned = self._durable_verify_batch(
+                (*peers, rid), budget, worker_ready=worker_ready | {rid: count})
+            if set(planned) == {*peers, rid}:
+                return dict(request=rid, count=count)
+        return None
+
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
@@ -3882,6 +3935,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
+        if (reason in ("ready_wait", "draft_page_limit") and not admitted
+                and getattr(self, "_early_partial_ready", False)):
+            self._pending_partial_ready = self._partial_ready_for_spare_verify(status)
         if (getattr(self, "_joint_draft_boundary_shadow", False)
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
@@ -4307,7 +4363,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     payload.pop("draft_extension")
         priced = getattr(self, "_priced_prefill_draft", False)
         started = time.monotonic() if measure_step or (priced and operation == "prepare") else 0
+        partial = self.__dict__.pop("_pending_partial_ready", None) if operation == "boundary" else None
+        if partial is not None and partial["request"] in self.leases:
+            payload = dict(payload or {}, partial_ready=partial)
+        else:
+            partial = None
         result=super().rpc(operation,payload)
+        if partial is not None:
+            if (result.get("partial_ready_ack") != partial
+                    or not any(row["req_id"] == partial["request"] and len(row["tokens"]) == partial["count"]
+                               for row in result["records"])):
+                raise RuntimeError("Incomplete partial READY Draft boundary acknowledgement")
+            self._acked_partial_ready = partial
         if operation == 'step' and getattr(self, '_adapt_delivery_prefill_rows', False):
             width = result.get('delivery_draft_width')
             if width is not None:

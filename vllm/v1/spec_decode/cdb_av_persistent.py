@@ -213,7 +213,7 @@ class PersistentDraftSession(RefillSession):
             result.append(kv.index_select(1, ids).contiguous().view(torch.uint8).clone())
         return result
 
-    def boundary(self, *, online_window=None, online_step=None):
+    def boundary(self, *, online_window=None, online_step=None, partial_ready=None):
         if not self.initialized or self.done:
             raise RuntimeError("P2 Worker boundary requires an active Draft window")
         if self.horizon is None:
@@ -230,6 +230,16 @@ class PersistentDraftSession(RefillSession):
         torch.cuda.synchronize(self.p.device)
 
         now = time.monotonic()
+        if partial_ready is not None:
+            rid = partial_ready["request"]
+            member = self.members[rid]
+            member["ready"] = True
+            member["ready_at"] = now
+            self.active.remove(rid)
+            emit("ready", window=self.window, step=self.steps_completed, req_id=rid,
+                 ready_at=now, tokens=member["tokens"], fingerprint=member["fingerprint"],
+                 reason="target_spare_row", k_source=member.get("k_source", "configured"),
+                 k_cap=member["cap"], k_actual=partial_ready["count"])
         records = []
         ready_ids = set()
 
@@ -408,8 +418,10 @@ def worker_rpc(runner, operation, payload):
         return session.step()
     if operation == 'p2_boundary':
         if 'online_step' in payload:
-            return session.boundary(online_window=payload['online_window'],
-                                    online_step=payload['online_step'])
+            options = dict(online_window=payload['online_window'], online_step=payload['online_step'])
+            if 'partial_ready' in payload:
+                options['partial_ready'] = payload['partial_ready']
+            return session.boundary(**options)
         return session.boundary()
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
