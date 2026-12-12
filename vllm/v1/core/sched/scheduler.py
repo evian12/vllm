@@ -495,6 +495,7 @@ class Scheduler(SchedulerInterface):
             running_lookahead = self.num_lookahead_tokens
             new_blocks = None
             if offered_ready:
+                computed_before = request.num_computed_tokens
                 with record_function_or_nullcontext("schedule: reserve complete READY query"):
                     new_blocks = p2.reserve_target_ready(
                         request, num_new_tokens, num_scheduled_tokens,
@@ -502,6 +503,7 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     req_index += 1
                     continue
+                num_new_tokens -= request.num_computed_tokens - computed_before
             elif (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True

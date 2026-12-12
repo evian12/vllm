@@ -400,3 +400,77 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize('invalidate', [False, True])
+def test_real_scheduler_reuses_current_target_suffix_only_until_reallocated(tmp_path, invalidate):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+                                 max_model_len=128, num_blocks=8, skip_tokenizer_init=True)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    scheduler._cdb_p2 = q
+    q.s, q.window, q.target_epoch, q.block_size, q.max_k = scheduler, 1, 0, 16, 8
+    q._coordinate_verify_recovery = q._target_verify_deferred_cache = True
+    q._exact_reclaim_deficit = q.online_phase_enabled = True
+    q._kv_reservation_policy, q._kv_progress_request_id = 'domain_refill', 'pin'
+    q._model_domain_pool = DraftDomainBlockPool(16, False, 16)
+    q._verify_temporary, q._verify_cache_debt, q._target_page_wait = {}, {}, {}
+    q._target_committed_slots, q._released_verify_prefixes = {}, {}
+    q.ready, q.cached_leases, q.commits, q.carry, q.contexts, q.leases, q.inflight = (
+        {}, {}, {}, {}, {}, {}, {})
+    q.draft_wait = {'pin': {}}
+    q.rpc = Mock(side_effect=lambda _, payload: dict(
+        serial=payload['serial'], request=payload['request'],
+        released=payload['pages'][payload['keep']:]))
+    for rid, maximum, outputs in [('pin', 16, 8), ('peer', 8, 4), ('borrower', 32, 16)]:
+        req, = create_requests(num_requests=1, num_tokens=16, max_tokens=maximum, req_ids=[rid])
+        assert manager.allocate_slots(req, 32) is not None
+        req.append_output_token_ids([90] * outputs)
+        req.num_computed_tokens = req.num_tokens - 1
+        req.status = RequestStatus.RUNNING
+        scheduler.requests[rid] = req
+        scheduler.running.append(req)
+        q.cached_leases[rid] = q.draft_pool.get_new_blocks(2)
+    row = scheduler.requests['borrower']
+    q.ready['borrower'] = {'tokens': list(range(7))}
+    assert q.admit_temporary_verify_page(row, 8, {'peer': [90, 91]})
+    page_id, = manager.allocate_slots(row, 8, num_lookahead_tokens=0).get_block_ids()[0]
+    row.append_output_token_ids([0, 91])
+    row.num_computed_tokens = 33
+    q.settle_temporary_verify_page(('peer', 'borrower'))
+    assert q._verify_cache_debt == {'borrower': 1}
+    assert q.rpc.call_args.args[1]['request'] == 'borrower'
+    assert pool.get_num_free_blocks() == 1
+    if invalidate:
+        other, = pool.get_new_blocks(1)
+        assert other.block_id == page_id
+        pool.free_blocks([other])
+        assert page_id not in pool.cdb_released_target_tags
+    for rid, offered in (('peer', [91, 90]), ('borrower', list(range(7, 14)))):
+        req = scheduler.requests[rid]
+        req.spec_token_ids = offered.copy()
+        q.ready[rid] = dict(tokens=offered, context_tokens=req.num_tokens,
+                            fingerprint=token_fingerprint(list(req.all_token_ids)), window=1, ready_at=1)
+    result = scheduler.schedule()
+    assert result.scheduled_spec_decode_tokens['peer'] == [91, 90]
+    assert not result.preempted_req_ids
+    if invalidate:
+        assert 'borrower' not in result.scheduled_spec_decode_tokens
+        assert q._verify_cache_debt == {'borrower': 1} and pool.get_num_free_blocks() == 1
+    else:
+        assert result.scheduled_spec_decode_tokens['borrower'] == list(range(7, 14))
+        assert result.num_scheduled_tokens['borrower'] == 8
+        position = result.scheduled_cached_reqs.req_ids.index('borrower')
+        assert result.scheduled_cached_reqs.num_computed_tokens[position] == 33
+        assert result.scheduled_cached_reqs.new_block_ids[position] == ([page_id],)
+        assert pool.get_num_free_blocks() == 0
+        assert q._verify_temporary == {'borrower': 2} and not q._verify_cache_debt

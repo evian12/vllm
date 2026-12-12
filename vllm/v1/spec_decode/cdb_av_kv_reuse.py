@@ -2101,6 +2101,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
+    def _released_target_prefix(self, request, held, needed):
+        tickets = getattr(self, "_released_verify_prefixes", None)
+        rid = request.request_id
+        if not tickets or rid not in tickets or needed != held + 1:
+            return None
+        page, tag, tokens = tickets[rid]
+        pool = self.s.kv_cache_manager.block_pool
+        start = held * self.block_size
+        if (pool.cdb_released_target_tags.get(page.block_id) is not tag
+                or page.ref_cnt != 0 or request.num_computed_tokens != start
+                or request.num_tokens != start + len(tokens) + 1
+                or self._verify_cache_debt.get(rid) != len(tokens)
+                or tuple(request.all_token_ids[start:start + len(tokens)]) != tokens):
+            return None
+        return page, len(tokens)
+
     def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
         """An offered row is committed only after its complete query has pages."""
         rid = request.request_id
@@ -2114,20 +2130,44 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request, count, held, keep, manager.block_pool.get_num_free_blocks())
         if temporary and keep > held:
             temporary = self.target_allocation_fits_kv(request, rebuild, lookahead=0)
-        if not (
-            temporary
-            or needed <= held
-            or self.target_allocation_fits_kv(request, count, lookahead=0)
-            or self.reclaim_unwritten_after_verify(request, count, scheduled)
-            or (not settle and self.admit_temporary_verify_page(request, count, scheduled_verify))
-        ):
+        reusable = self._released_target_prefix(request, held, needed)
+        durable = not temporary and (needed <= held or self.target_allocation_fits_kv(
+            request, count, lookahead=0))
+        if not temporary and not durable and reusable is not None:
+            temporary = self.admit_temporary_verify_page(
+                request, count, scheduled_verify, has_released_prefix=True)
+        if not (temporary or durable or self.reclaim_unwritten_after_verify(request, count, scheduled)
+                or (not settle and reusable is None
+                    and self.admit_temporary_verify_page(request, count, scheduled_verify))):
             if rid not in self._target_page_wait:
                 at = self._target_page_wait[rid] = time.monotonic_ns()
                 logger.info("[CDB_TARGET_READY_PAGE_WAIT] %s", json.dumps(dict(
                     id=rid, held=held, needed=needed, query=count,
                     free=manager.block_pool.get_num_free_blocks(), at_ns=at)))
             return None
-        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
+        if reusable is None:
+            blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
+        else:
+            page, recovered = reusable
+            pool = manager.block_pool
+            if pool.cdb_preferred_target_block is not None:
+                raise RuntimeError("A Target reuse reservation was already pending")
+            pool.cdb_preferred_target_block = page
+            try:
+                blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
+            finally:
+                pool.cdb_preferred_target_block = None
+            if blocks is not None:
+                allocated, = blocks.get_block_ids()
+                if allocated != [page.block_id]:
+                    raise RuntimeError("Released Target prefix did not regain its physical page")
+                request.num_computed_tokens += recovered
+                del self._verify_cache_debt[rid]
+                del self._released_verify_prefixes[rid]
+                logger.info("[CDB_TARGET_RELEASED_PREFIX_REUSE] %s", json.dumps(dict(
+                    id=rid, page=page.block_id, skipped_inputs=recovered,
+                    target_query=count - recovered, temporary=rid in self._verify_temporary,
+                    at_ns=time.monotonic_ns())))
         if blocks is None:
             raise RuntimeError("Target READY promise lost before a completed reservation")
         if temporary:
@@ -2183,12 +2223,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         debt = getattr(self, "_verify_cache_debt", {}).get(req.request_id)
         return bool(debt and req.num_computed_tokens == req.num_tokens - 1 - debt)
 
-    def admit_temporary_verify_page(self, request, count, scheduled_verify):
+    def admit_temporary_verify_page(self, request, count, scheduled_verify, *, has_released_prefix=False):
         """Use a physically free Target page without promising durable growth."""
         rid = request.request_id
         if (not self._target_verify_deferred_cache or self._verify_temporary
                 or not scheduled_verify or rid not in self.ready
-                or request.num_output_placeholders or rid in self._verify_cache_debt):
+                or request.num_output_placeholders
+                or (rid in self._verify_cache_debt and not has_released_prefix)):
             return False
         incumbent = None
         if getattr(self, "_joint_reclaim_batch", False):
@@ -2329,6 +2370,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 keep = True
                 previous_progress = pin
             if not keep:
+                released = owned[-1]
                 if not self._release_target_suffix(rid, prior_pages, owned):
                     raise RuntimeError("Temporary Target Verify release lacked Worker ACK")
                 returned = 1
@@ -2336,6 +2378,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if debt:
                     self._verify_cache_debt[rid] = debt
                     request.num_computed_tokens = retain
+                    tickets = getattr(self, "_released_verify_prefixes", None)
+                    if tickets is not None:
+                        tag = object()
+                        tokens = tuple(request.all_token_ids[retain:valid])
+                        manager.block_pool.cdb_released_target_tags[released.block_id] = tag
+                        tickets[rid] = released, tag, tokens
         del self._verify_temporary[rid]
         logger.info("[CDB_TARGET_VERIFY_DEFERRED_CACHE] %s", json.dumps(dict(
             id=rid, temporary_pages=1, finished=stopped, valid=valid,
@@ -2759,6 +2807,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_release_at = None
         self._verify_temporary = {}
         self._verify_cache_debt = {}
+        self._released_verify_prefixes = None
+        if is_enabled("CDB_AV_REUSE_RELEASED_TARGET_PREFIX"):
+            if (not self._exact_reclaim_deficit or not self._coordinate_verify_recovery
+                    or not self._target_verify_deferred_cache or self._settled_verify_admission):
+                raise ValueError("Freed-page reuse requires exact single-page Verify recovery")
+            self._released_verify_prefixes = {}
         if self._target_verify_deferred_cache and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or not self._uses_mixed_prefill):
@@ -3068,6 +3122,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for rid in tuple(debt):
             if rid not in self.s.requests:
                 del debt[rid]
+        tickets = getattr(self, "_released_verify_prefixes", None)
+        if tickets:
+            tags = self.s.kv_cache_manager.block_pool.cdb_released_target_tags
+            for rid, (page, tag, _) in tuple(tickets.items()):
+                if rid not in debt or tags.get(page.block_id) is not tag:
+                    del tickets[rid]
+                    if tags.get(page.block_id) is tag:
+                        del tags[page.block_id]
         waiting = getattr(self, "_target_page_wait", {})
         for rid in tuple(waiting):
             if rid not in self.ready:
