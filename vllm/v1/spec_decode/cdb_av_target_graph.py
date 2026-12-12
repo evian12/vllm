@@ -334,7 +334,7 @@ class TargetFullGraph:
         if key is None:
             self._record('fallback_layout')
             return None
-        mixed_bound = self.max_query if key[-1] == 'bounded' else None
+        mixed_bound = key[2] if key[-1] == 'bounded' else None
         entry = self.cache.get(key)
         requested_key = key
         if entry is None and self.reuse_bounds:
@@ -462,7 +462,7 @@ class TargetFullGraph:
 
             def refresh_inputs():
                 update_metadata(entry['meta'], live,
-                    mixed_bound=self.max_query if self.dynamic else None)
+                    mixed_bound=key[2] if key[-1] == 'bounded' else None)
                 entry['ids'].copy_(ids)
                 entry['positions'].copy_(pos)
 
