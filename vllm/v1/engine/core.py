@@ -1318,11 +1318,12 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
-        accepted = None
+        accepted, handoff = None, None
         if model_executed and getattr(self, '_cdb_target_boundary_ingress', False):
             accepted = self._accept_one_add_after_target()
-        handoff = (getattr(getattr(self, '_cdb_persistent', None), 'prefill_before_next_draft', None)
-                   if accepted is not None else None)
+            if accepted is not None or getattr(self.scheduler, 'waiting', None):
+                draft_queue = getattr(self, '_cdb_persistent', None)
+                handoff = getattr(draft_queue, 'prefill_before_next_draft', None)
         # An empty Target schedule can still advance the Draft queue.
         draft = None
         if (

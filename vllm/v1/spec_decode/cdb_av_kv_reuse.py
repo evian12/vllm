@@ -3149,9 +3149,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().before_target(output)
         post_target = self.__dict__.pop('_post_target_prefill_candidate', None)
         if post_target and post_target[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
-            rid, age = post_target
+            rid, age, queued, running, peers = post_target
+            verify = output.scheduled_spec_decode_tokens
             logger.info('[CDB_POST_TARGET_PREFILL_EXECUTED] %s', json.dumps(dict(
-                id=rid, age_s=age, verify_rows=len(output.scheduled_spec_decode_tokens),
+                id=rid, age_s=age, already_waiting=queued, previously_running=running,
+                verify_rows=len(verify), retained_ready=all(peer in verify for peer in peers),
                 at_ns=time.monotonic_ns())))
         light_prefill = self.__dict__.pop('_light_prefill_candidate', None)
         if light_prefill and light_prefill[0] in output.num_scheduled_tokens.keys() - output.scheduled_spec_decode_tokens.keys():
@@ -3692,12 +3694,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if age_limit is None:
             return False
         s = self.s
+        running, capacity = len(s.running), s.max_num_running_reqs
         if (getattr(self, '_p3_window_open', False) or len(s.waiting) != 1
-                or not 0 < len(s.running) <= s.max_num_running_reqs // 2
+                or not 0 < running <= capacity
                 or any(not req.num_output_tokens for req in s.running)):
             return False
+        needs_peer = rid is None or running > capacity // 2
+        if needs_peer and (not getattr(self, '_light_prefill_use_spare_rows', False)
+                           or not 0 < len(self.ready) < capacity):
+            return False
         head = s.waiting.peek_request()
-        if (head.request_id != rid or head.status != RequestStatus.WAITING
+        if ((rid is not None and head.request_id != rid) or head.status != RequestStatus.WAITING
                 or head.num_computed_tokens or head.num_output_tokens
                 or head.has_encoder_inputs or head.lora_request is not None):
             return False
@@ -3710,7 +3717,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or not self.target_allocation_fits_kv(
                     head, prompt, computed=0, lookahead=0, require_complete_reservation=True)):
             return False
-        self._post_target_prefill_candidate = rid, age
+        peers = tuple(self.ready) if needs_peer else ()
+        if peers and len(self._durable_verify_batch(
+                peers, s.max_num_scheduled_tokens - prompt)) != len(peers):
+            return False
+        self._post_target_prefill_candidate = head.request_id, age, rid is None, running, peers
         return True
 
     def _light_prefill_can_run(self, status):
