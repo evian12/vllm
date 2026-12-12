@@ -1189,9 +1189,13 @@ class PersistentDraftQueue:
         )
 
         def bounded(cap, source):
-            if not is_enabled('CDB_AV_OUTPUT_BUDGET_CAP'):
+            exact_reclaim = getattr(self, "_exact_reclaim_deficit", False)
+            if not exact_reclaim and not is_enabled('CDB_AV_OUTPUT_BUDGET_CAP'):
                 return cap, source
             limited = bound_output_budget_cap(cap, req.max_tokens, req.num_output_tokens)
+            # The last output still uses one speculative candidate in strict CDB.
+            if exact_reclaim and req.num_output_tokens < req.max_tokens:
+                limited = max(1, limited)
             if limited != cap:
                 emit('p2_output_budget_cap', req_id=req.request_id,
                      context_tokens=req.num_tokens, max_tokens=req.max_tokens,

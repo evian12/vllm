@@ -64,3 +64,37 @@ def test_zero_cap_never_allocates_or_reaches_worker_plan(monkeypatch,cls):
     assert q.leases=={} and q.ready=={} and q.inflight=={}
     assert q.cached_leases is cached and len(cached['tail'])==1
     assert q.frozen==set()
+
+
+@pytest.mark.parametrize("remaining,expected", [(9, 8), (4, 3), (2, 1), (1, 1)])
+def test_exact_reclaim_limits_terminal_query_without_ar(monkeypatch, remaining, expected):
+    monkeypatch.delenv("CDB_AV_OUTPUT_BUDGET_CAP", raising=False)
+    q = queue(ReuseDraftQueue)
+    q._exact_reclaim_deficit = True
+    q._packed_ready_recovery = True
+    request = SimpleNamespace(
+        request_id="tail", num_prompt_tokens=32, max_tokens=16,
+        num_output_tokens=16 - remaining, num_tokens=48 - remaining,
+        sampling_params=SimpleNamespace(extra_args=None),
+    )
+    manager = SimpleNamespace(get_blocks=lambda _: SimpleNamespace(blocks=([],)))
+    q.s = SimpleNamespace(running=[request], num_lookahead_tokens=8, max_model_len=1024,
+                          kv_cache_manager=manager)
+    q.leases, q.cached_leases, q.block_size = {}, {}, 16
+
+    cap, source = q.resolve_k_cap(request, None)
+    assert (cap, source) == (expected, "configured")
+    claim, = q._safe_kv_claims()
+    assert (claim.max_target, claim.max_draft) == (3, 3)
+    assert request.num_tokens + cap <= claim.max_target * q.block_size
+    assert request.num_tokens + cap - 1 <= claim.max_draft * q.block_size
+    assert q.target_kv_lookahead(request, 46, 8) == 2
+    assert q.target_kv_lookahead(request, 48, 8) == 0
+
+
+def test_exact_reclaim_accounts_for_lookahead_during_short_prompt_completion():
+    q = queue(ReuseDraftQueue)
+    q._exact_reclaim_deficit = True
+    q.s = SimpleNamespace(num_lookahead_tokens=8)
+    request = SimpleNamespace(num_prompt_tokens=15, max_tokens=1)
+    assert q.target_kv_lookahead(request, 15, 8) == 8
