@@ -259,3 +259,22 @@ def test_physical_draft_deficit_prioritizes_short_receiver_without_moving_backed
     assert [request.request_id for request in new] == ["pin", "short", "backed", "long", "two_pages"]
     q._model_domain_pool.get_num_free_blocks.return_value = 1
     assert q._order_draft_reclaim_receivers(requests, "pin") is requests
+
+
+def test_prefill_can_pack_only_with_current_materialized_decode_inputs():
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size, q.window = 16, 5
+    q.carry = {"live": {"progress": 1}, "partial": {"progress": 1, "prefill_cursor": 8}}
+    q.leases = {"live": [object()], "partial": [object()], "new_ready": [object()]}
+    q.s = NS(requests={rid: NS(num_tokens=15) for rid in q.leases})
+    q._demand_draft_progress = 4, {"new_ready": 2}
+
+    def backed():
+        return [rid for rid, _, position, pages in q._draft_decode_page_positions()
+                if position < len(pages) * q.block_size]
+
+    assert backed() == ["live"]
+    q._demand_draft_progress = 5, {"new_ready": 2}
+    assert backed() == []
+    q._demand_draft_progress = 5, {"new_ready": 1}
+    assert backed() == ["new_ready"]

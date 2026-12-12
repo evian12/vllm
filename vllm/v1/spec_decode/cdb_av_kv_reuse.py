@@ -3446,10 +3446,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if (getattr(self, '_resident_draft_funding', False) and not audit
                         and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
                     if getattr(self, "_exact_reclaim_deficit", False):
+                        packed_prefill = charge == prefill_cost and (
+                            bool(plans) or (on_demand and any(
+                                position < len(blocks) * self.block_size
+                                for _, _, position, blocks in self._draft_decode_page_positions()
+                            ))
+                        )
                         funded = self._fund_blocked_resident_draft(
                             req, extra, cap,
                             first_draft=commit is None and req.num_output_tokens == 1,
-                            packed_prefill=bool(plans) and charge == prefill_cost)
+                            packed_prefill=packed_prefill)
                     else:
                         funded = self._fund_blocked_resident_draft(req, extra, cap)
                 if not funded:
@@ -3551,21 +3557,27 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 record["packed_ready_recovery"] = True
         trims.clear()
 
-    def _prepare_next_draft_pages(self, temporary=None):
+    def _draft_decode_page_positions(self):
+        """Use the latest Worker ACK, or the parked Carry at the open boundary."""
         previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         if previous_window != self.window:
-            progress = {rid: state["progress"] for rid, state in self.carry.items()}
+            progress = {rid: state["progress"] for rid, state in self.carry.items()
+                        if "prefill_cursor" not in state}
+        for rid, count in progress.items():
+            pages = self.leases.get(rid)
+            if count >= 1 and pages is not None:
+                yield rid, count, self.s.requests[rid].num_tokens - 1 + count, pages
+
+    def _prepare_next_draft_pages(self, temporary=None):
+        previous_window, progress = getattr(self, "_demand_draft_progress", (None, {}))
         candidates = []
         backed_peer = False
         pin = getattr(self, "_kv_progress_request_id", None)
-        for rid, count in progress.items():
-            if count < 1 or rid not in self.leases:
-                continue
-            request = self.s.requests[rid]
-            position = request.num_tokens - 1 + count
-            if position >= len(self.leases[rid]) * self.block_size:
-                if position != len(self.leases[rid]) * self.block_size:
-                    raise RuntimeError("On-demand Draft skipped a physical page")
+        for rid, count, position, pages in self._draft_decode_page_positions():
+            capacity = len(pages) * self.block_size
+            if position > capacity:
+                raise RuntimeError("On-demand Draft skipped a physical page")
+            if position == capacity:
                 candidates.append((rid, position, count))
             else:
                 backed_peer = True
