@@ -460,3 +460,49 @@ def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retr
         assert q.rpc.call_args.args[1]['request'] == 'borrower'
     else:
         assert not q._verify_temporary and not q.rpc.called
+
+
+@pytest.mark.parametrize('other_ends, first_accepts', [(False, False), (False, True), (True, True)])
+def test_multiple_verify_loans_settle_against_actual_rejections_and_finished_rows(other_ends, first_accepts):
+    pool = BlockPool(11, False, 16)
+    ids = ('pin', 'peer', 'first', 'second')
+    owned = {rid: pool.get_new_blocks(2) for rid in ids}
+    requests = {rid: NS(request_id=rid, num_tokens=32, num_computed_tokens=31,
+                        num_output_placeholders=0, is_finished=lambda: False) for rid in ids}
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._target_verify_deferred_cache = q._exact_reclaim_deficit = q._multiple_ready_verify_loans = True
+    q._kv_progress_request_id, q.block_size, q.max_k = 'pin', 16, 8
+    q._verify_temporary, q._verify_cache_debt, q._target_committed_slots = {}, {}, {}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 10)
+    q.ready = {rid: {'tokens': list(range(7))} for rid in ('first', 'second')}
+    q.s = NS(requests=requests, max_num_running_reqs=4, max_num_scheduled_tokens=128,
+             kv_cache_manager=NS(block_pool=pool, coordinator=NS(
+                 get_blocks=lambda rid: (owned[rid],))))
+    q._safe_kv_claims = lambda: [KVClaim(rid, len(owned[rid]), 1, 4 if rid != 'peer' else 2, 1)
+                                 for rid in requests]
+    q.rpc = Mock(side_effect=lambda _, p: dict(serial=p['serial'], request=p['request'],
+                                              released=p['pages'][p['keep']:]))
+    selected = {'peer': [5]}
+    first = requests['first']
+    second = requests['second']
+    assert q.admit_temporary_verify_page(first, 8, selected)
+    owned['first'].extend(pool.get_new_blocks(1))
+    selected['first'] = q.ready['first']['tokens']
+    assert not q.admit_temporary_verify_page(second, 8, {'first': selected['first']})
+    assert q.admit_temporary_verify_page(second, 8, selected)
+    owned['second'].extend(pool.get_new_blocks(1))
+    selected['second'] = q.ready['second']['tokens']
+    assert not q.rpc.called and pool.get_num_free_blocks() == 0
+    first.num_computed_tokens = 33 if first_accepts else 32
+    first.num_tokens = first.num_computed_tokens + 1
+    second.num_computed_tokens, second.num_tokens = 34, 35
+    q._target_committed_slots.update(first=7 if not first_accepts else 6, second=5)
+    if other_ends:
+        pool.free_blocks(owned['peer'])
+        requests.pop('peer')
+    q.settle_temporary_verify_page(selected)
+    assert pool.get_num_free_blocks() == 2 and q._verify_temporary == {}
+    expected_debt = {} if other_ends else ({'first': 1} if first_accepts else {}) | {'second': 2}
+    assert q._verify_cache_debt == expected_debt
+    assert q.rpc.call_count == (0 if other_ends else 2)
+    assert len(owned['first']) == len(owned['second']) == (3 if other_ends else 2)

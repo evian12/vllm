@@ -2192,9 +2192,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def admit_temporary_verify_page(self, request, count, scheduled_verify):
         """Use a physically free Target page without promising durable growth."""
         rid = request.request_id
-        if (not self._target_verify_deferred_cache or self._verify_temporary
-                or not scheduled_verify or rid not in self.ready
+        borrowed = self._verify_temporary
+        if (not self._target_verify_deferred_cache or not scheduled_verify
+                or rid not in self.ready or rid in borrowed
                 or request.num_output_placeholders or rid in self._verify_cache_debt):
+            return False
+        if borrowed and (not getattr(self, "_multiple_ready_verify_loans", False)
+                         or not scheduled_verify.keys() - borrowed.keys()
+                         or not borrowed.keys() <= scheduled_verify.keys()
+                         or ((len(borrowed) + 1) * self.block_size
+                             + self.s.max_num_running_reqs * (self.max_k + 1)
+                             > self.s.max_num_scheduled_tokens)):
             return False
         incumbent = None
         if getattr(self, "_joint_reclaim_batch", False):
@@ -2223,10 +2231,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or needed > current.max_target
                 or max_rebuild + self.max_k + 1 > self.s.max_num_scheduled_tokens):
             return False
-        # The existing proof must hold if this one temporary page is returned.
-        # Counting the new page here would turn it into a durable reservation.
+        # Recheck the independent completion proof with all loans returned.
+        # Existing borrowers have already allocated physical pages in this batch.
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
+        if borrowed:
+            from dataclasses import replace
+
+            by_id = {claim.request_id: claim for claim in claims}
+            if any(r not in by_id or by_id[r].target != held + 1 for r, held in borrowed.items()):
+                return False
+            for old, held in borrowed.items():
+                by_id[old] = replace(by_id[old], target=held)
+            claims = list(by_id.values())
+            free += len(borrowed)
         if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
@@ -2294,7 +2312,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def settle_temporary_verify_page(self, verify_ids=()):
         """Settle after rejection and all normal Target finish releases."""
-        if getattr(self, "_settled_verify_admission", False):
+        if getattr(self, "_settled_verify_admission", False) or len(self._verify_temporary) > 1:
             self._settle_verify_batch_cache(verify_ids)
             return
         if not self._verify_temporary:
@@ -2704,6 +2722,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._retry_ready_with_verify_peer = is_enabled("CDB_AV_RETRY_READY_WITH_VERIFY_PEER")
+        self._multiple_ready_verify_loans = is_enabled("CDB_AV_MULTIPLE_READY_VERIFY_LOANS")
+        if self._multiple_ready_verify_loans and (
+                not self._exact_reclaim_deficit or not self._target_verify_deferred_cache):
+            raise ValueError("Multiple READY Verify loans require exact reclamation and deferred cache")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3134,6 +3156,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        if len(getattr(self, "_verify_temporary", ())) > 1:
+            logger.info("[CDB_TARGET_VERIFY_BATCH_LOANS] %s", json.dumps(dict(
+                borrowers=list(self._verify_temporary), verify=list(output.scheduled_spec_decode_tokens),
+                free=self.s.kv_cache_manager.block_pool.get_num_free_blocks(), at_ns=time.monotonic_ns())))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
