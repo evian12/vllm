@@ -132,3 +132,42 @@ def test_joint_prefill_combines_tails_and_keeps_acknowledged_ownership(decline_s
     for rid, pages in acks:
         assert pages == original[rid][len(holds[rid]):]
         assert q.ready[rid]["target_rebuild"] == computed[rid] - min(computed[rid], len(holds[rid]) * 16)
+
+
+@pytest.mark.parametrize("ending_in_batch, expected", [(False, True), (True, False)])
+def test_exact_profile_prefill_reclaims_one_page_only_after_settlement(ending_in_batch, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._exact_reclaim_deficit = q._combined_prefill_reclaim = q._post_forward_reclaim = True
+    q.block_size, q.max_k, q._kv_progress_request_id = 16, 8, "pin"
+    q.leases, q.inflight, q._target_page_wait = {}, {}, {}
+    q.ready = {"donor": {"tokens": [1, 2, 3]}}
+    pool = BlockPool(48, False, 16)
+    owned = pool.get_new_blocks(3)
+    pin_owned = pool.get_new_blocks(12)
+    pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    pin = NS(request_id="pin", max_tokens=100, num_output_tokens=99)
+    donor = NS(status=RequestStatus.RUNNING, num_tokens=36, num_computed_tokens=35,
+               num_output_placeholders=0, has_encoder_inputs=False, lora_request=None,
+               is_finished=lambda: False)
+    head = NS(request_id="head", status=RequestStatus.WAITING, num_prompt_tokens=64,
+              num_output_tokens=0, num_computed_tokens=0, has_encoder_inputs=False, lora_request=None)
+    holders = {"pin": pin_owned, "donor": owned}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 16)
+    q.s = NS(max_model_len=256, max_num_scheduled_tokens=128, max_num_running_reqs=4,
+             requests={"donor": donor, "pin": pin}, kv_cache_manager=NS(
+                 block_pool=pool, coordinator=NS(get_blocks=lambda rid: (holders[rid],)),
+                 get_block_ids=lambda rid: ([p.block_id for p in holders[rid]],)))
+    q._safe_kv_claims = lambda _: [
+        KVClaim("pin", 12, 1, 12, 1), KVClaim("donor", len(owned), 1, 6, 6),
+        KVClaim("head", 0, 0, 8, 8)]
+    q.rpc = Mock(side_effect=lambda _, p: dict(
+        serial=p["serial"], request=p["request"], released=p["pages"][p["keep"]:]))
+    verify = {"pin": [1]} if ending_in_batch else {}
+    assert not q.fund_target_prefill(head, 64, verify)
+    q.note_target_pages_available(3)
+    assert q.fund_target_prefill(head, 64, verify) is expected
+    assert q.rpc.call_count == int(expected)
+    assert len(owned) == 3 - int(expected)
+    assert pool.get_num_free_blocks() == 3 + int(expected)
+    if expected:
+        assert q.ready["donor"]["target_rebuild"] == 3

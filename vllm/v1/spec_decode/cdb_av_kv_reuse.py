@@ -960,7 +960,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return getattr(self, '_kv_reservation_policy', 'complete') == 'domain_refill'
 
     def _kv_progress_margin(self):
-        if getattr(self, "_settled_verify_admission", False):
+        if (getattr(self, "_settled_verify_admission", False)
+                or getattr(self, "_exact_reclaim_deficit", False)):
             return 0
         return 2 * self.s.max_num_running_reqs
 
@@ -1653,7 +1654,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
 
-        margin = self._kv_progress_margin()
+        margin = 2 * self.s.max_num_running_reqs
         if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
             return True
 
@@ -1837,6 +1838,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager = s.kv_cache_manager
         target_free = manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
+        exact = getattr(self, "_exact_reclaim_deficit", False)
+        if exact and count != request.num_prompt_tokens:
+            return False
         if (getattr(self, "_settled_verify_admission", False)
                 and not self._can_supply_another_first_draft(request, draft_free)):
             return False
@@ -1845,6 +1849,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         short = first_pages - target_free
         if short <= 0 or draft_pages > draft_free:
             return False
+        if exact:
+            ending = [s.requests[rid] for rid in scheduled_verify
+                      if rid in s.requests and s.requests[rid].max_tokens - s.requests[rid].num_output_tokens == 1]
+            if sum(len(manager.get_block_ids(req.request_id)[0]) for req in ending) >= short:
+                return False
         rid = request.request_id
         claims = {c.request_id: c for c in self._safe_kv_claims(request)}
         head = claims[rid]
@@ -1856,7 +1865,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims[rid] = replace(head, target=first_pages, draft=draft_pages)
         available_draft = draft_free - draft_pages
         offers = []
-        joint = getattr(self, "_joint_reclaim_batch", False)
+        joint = getattr(self, "_joint_reclaim_batch", False) or exact
         for donor_id in sorted(self.ready.keys() - scheduled_verify.keys() - {pin}):
             if donor_id in self.leases or donor_id in self.inflight:
                 continue
@@ -1932,6 +1941,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         short = first_pages - target_free
         margin = self._kv_progress_margin()
         holding = {rid: (computed, owned, limit) for rid, computed, owned, limit in offers}
+        if getattr(self, "_exact_reclaim_deficit", False):
+            taken = self._price_exact_target_reclaim(short, holding, claims, pin, available_draft)
+            if not taken:
+                return False
+            return self._transfer_target_prefill_pages(head, taken, holding, short, target_free, committed)
         taken = {}
         heap = []
         now = time.monotonic()
@@ -1963,6 +1977,38 @@ class ReuseDraftQueue(PersistentDraftQueue):
         else:
             return False
 
+        return self._transfer_target_prefill_pages(head, taken, holding, short, target_free, committed)
+
+    def _price_exact_target_reclaim(self, deficit, holding, claims, pin, draft_free):
+        from dataclasses import replace
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+        from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, choose_ready_suffixes
+
+        block = self.block_size
+        now = time.monotonic()
+        offers = [
+            ReadySuffix(rid, len(owned), limit, computed, self._ready_reclaim_urgency(rid, now))
+            for rid, (computed, owned, limit) in holding.items()
+        ]
+
+        def usable(taken):
+            if len(taken) > self.s.max_num_running_reqs:
+                return False
+            revised = dict(claims)
+            inputs = (self.s.max_num_running_reqs - len(taken)) * (self.max_k + 1)
+            for rid, count in taken.items():
+                computed, owned, _ = holding[rid]
+                keep = len(owned) - count
+                inputs += computed + len(self.ready[rid]["tokens"]) + 1 - min(computed, keep * block)
+                revised[rid] = replace(revised[rid], target=keep)
+            return (inputs <= self.s.max_num_scheduled_tokens
+                    and progress_sequence(0, draft_free, revised.values(),
+                                          margin=0, progress=pin) is not None)
+
+        return choose_ready_suffixes(offers, deficit, block, usable)
+
+    def _transfer_target_prefill_pages(self, head, taken, holding, short, target_free, committed):
+        block = self.block_size
         released = 0
         for rid, take in taken.items():
             computed, owned, _ = holding[rid]
@@ -1979,7 +2025,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 head=head, donor=rid, pages=take, rebuild=rebuild, physical_deficit=short,
                 free_before=target_free, prior_forward_settled_at_ns=committed,
                 ending_verify=[], at_ns=time.monotonic_ns())))
-        return released == total
+        return released == sum(taken.values())
 
     def _release_target_suffix(self, rid, keep, owned):
         manager = self.s.kv_cache_manager
@@ -2221,6 +2267,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return
         if not self._verify_temporary:
             return
+        if getattr(self, "_exact_reclaim_deficit", False):
+            self._release_finished_draft_for_verify(verify_ids)
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         rid, prior_pages = next(iter(self._verify_temporary.items()))
@@ -2274,12 +2322,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         requests = {
             rid: self.s.requests.get(rid) for rid in dict.fromkeys((*verify_ids, *provisional))
         }
-        finished_draft = [
-            rid for rid, request in requests.items()
-            if (request is None or request.is_finished()) and rid in getattr(self, "cached_leases", {})
-        ]
-        if finished_draft:
-            self.discard_cached(finished_draft, "target_finished_before_verify_settlement")
+        self._release_finished_draft_for_verify(requests)
         live = {}
         for rid, request in requests.items():
             if request is None or request.is_finished():
@@ -2332,6 +2375,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 retained_valid=request.num_computed_tokens,
                 free_after=manager.block_pool.get_num_free_blocks())))
         provisional.clear()
+
+    def _release_finished_draft_for_verify(self, verify_ids):
+        cached = getattr(self, "cached_leases", {})
+        finished = [
+            rid for rid in verify_ids if rid in cached
+            and ((request := self.s.requests.get(rid)) is None or request.is_finished())
+        ]
+        if finished:
+            self.discard_cached(finished, "target_finished_before_verify_settlement")
 
     def target_allocation_fits_kv(self, request, num_new_tokens, *,
                                  computed=None, lookahead=None,
@@ -2607,6 +2659,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._combined_prefill_reclaim = is_enabled("CDB_AV_COMBINED_PREFILL_RECLAIM")
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
+        self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -2641,6 +2694,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Post-forward reclaim requires coordinated Verify recovery")
         if self._joint_reclaim_batch and not self._post_forward_reclaim:
             raise ValueError("Joint reclaim batches require post-forward reclaim")
+        if self._exact_reclaim_deficit and (not self._post_forward_reclaim
+                or not self._resident_draft_funding or not self._target_verify_deferred_cache
+                or self._settled_verify_admission):
+            raise ValueError("Exact reclaim deficits require settled releases and the regular phase policy")
         if self._skip_repeat_empty_target and (
                 not self._joint_reclaim_batch or not self._draft_on_demand):
             raise ValueError("Skipping repeat empty Target requires joint on-demand Draft")
@@ -2678,10 +2735,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._draft_on_demand and not self._packed_ready_recovery:
             raise ValueError("On-demand Draft pages require packed READY recovery")
         if self._same_window_ready_funding and (not self._draft_on_demand
-                                               or not self._joint_reclaim_batch):
+                                               or not (self._joint_reclaim_batch or self._exact_reclaim_deficit)):
             raise ValueError("Same-window READY funding requires on-demand Draft and joint reclaim")
         if self._temporary_draft_page and (not self._draft_on_demand
-                                           or not self._joint_reclaim_batch):
+                                           or not (self._joint_reclaim_batch or self._exact_reclaim_deficit)):
             raise ValueError("Temporary Draft pages require on-demand Draft and joint reclaim")
         if self._packed_ready_recovery and (
                 not self._resident_draft_funding or not self.online_phase_enabled
@@ -2758,9 +2815,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
         missing = max(0, context + candidates + 1 - budget)
         return min(held, (missing + self.block_size - 1) // self.block_size)
 
-    def _fund_blocked_resident_draft(self, request, extra, cap, *, same_window=False):
+    def _ready_reclaim_urgency(self, rid, now):
+        history = getattr(self, "_draft_deadline", None)
+        age = history.delivery_age(rid, now) if history else None
+        if age is None:
+            return 0.
+        overdue = max(0., age / getattr(self, "_joint_prefill_tpot", history.budget_s) - 1.)
+        return min(self.block_size, overdue * history.last_delivery[rid][1])
+
+    def _fund_blocked_resident_draft(self, request, extra, cap, *, same_window=False,
+                                     first_draft=False):
         """Try READY-only recovery after the ordinary Draft plan was actually denied."""
-        from vllm.v1.spec_decode.cdb_av_staged_prefill import ready_funding_plan
+        from vllm.v1.spec_decode.cdb_av_staged_prefill import (
+            ReadySuffix, exact_draft_funding_plan, ready_funding_plan,
+        )
 
         if not self.progress_kv_enabled or not self._uses_mixed_prefill or not extra:
             return False
@@ -2770,15 +2838,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         owners = {claim.request_id: claim for claim in claims}
         free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks())
+        exact = getattr(self, "_exact_reclaim_deficit", False)
+        if exact and extra <= free[1]:
+            return False
         margin = self._kv_progress_margin()
-        def verify_growth(req, candidates):
+        def verify_growth(req, candidates, record=None):
             # Joint Verify allocates the actual query and any folded cache debt.
-            extra_query = (self._verify_cache_debt.get(req.request_id, 0) if same_window
-                           else self.s.num_lookahead_tokens)
+            if exact:
+                extra_query = self.target_rebuild_inputs(req.request_id, record or {})
+            else:
+                extra_query = (self._verify_cache_debt.get(req.request_id, 0) if same_window
+                               else self.s.num_lookahead_tokens)
             end = min(self.s.max_model_len, req.num_computed_tokens + candidates + 1
                       + extra_query)
             return max(0, (end+self.block_size-1)//self.block_size - owners[req.request_id].target)
-        offers = []
+        offers, exact_offers = [], []
+        now = time.monotonic() if exact else 0.
         window_ready = self._window_ready_offers() if same_window else {}
         for did, row in (self.ready | window_ready).items():
             req = self.s.requests.get(did)
@@ -2797,9 +2872,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 row['context_tokens'], candidates, len(pages), terminal)
             expendable = len(pages) - keep
             if expendable > 0:
-                offers.append((did, expendable, verify_growth(req, candidates)))
-        plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
-                                  progress=pin, target_growth=verify_growth(request,cap))
+                growth = verify_growth(req, candidates, row)
+                offers.append((did, expendable, growth))
+                if exact:
+                    valid = row["context_tokens"] + candidates - 1
+                    priority = 0. if terminal else self._ready_reclaim_urgency(did, now)
+                    offer = ReadySuffix(did, len(pages), expendable, 0 if terminal else valid, priority)
+                    exact_offers.append((offer, growth, 0 if terminal else valid + 2))
+        if exact:
+            plan = exact_draft_funding_plan(
+                free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
+                target_growth=verify_growth(request, 1 if first_draft else cap),
+                budget=self.s.max_num_scheduled_tokens, capacity=self.s.max_num_running_reqs)
+        else:
+            plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
+                                      progress=pin, target_growth=verify_growth(request,cap))
         marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan))
         if same_window:
             logger.info('[CDB_WINDOW_READY_FUNDING] %s', json.dumps(dict(
@@ -3287,7 +3374,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if denied:
                 if (getattr(self, '_resident_draft_funding', False) and not audit
                         and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
-                    funded = self._fund_blocked_resident_draft(req, extra, cap)
+                    if getattr(self, "_exact_reclaim_deficit", False):
+                        funded = self._fund_blocked_resident_draft(
+                            req, extra, cap, first_draft=commit is None and req.num_output_tokens == 1)
+                    else:
+                        funded = self._fund_blocked_resident_draft(req, extra, cap)
                 if not funded:
                     local_cap = self._draft_cap_on_retained_pages(len(prefix), len(cached), cap) if packed_recovery else 0
                     if (local_cap and (not self.safe_kv_enabled
@@ -3417,9 +3508,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                    and self.draft_allocation_fits_kv(request, 1))
             if not fit:
                 verify_k = min(self.max_k, count + 1)
-                fit = self._fund_blocked_resident_draft(request, 1, verify_k)
-                if not fit and same_window:
-                    fit = self._fund_blocked_resident_draft(request, 1, verify_k, same_window=True)
+                if getattr(self, "_exact_reclaim_deficit", False):
+                    fit = self._fund_blocked_resident_draft(request, 1, verify_k, same_window=same_window)
+                else:
+                    fit = self._fund_blocked_resident_draft(request, 1, verify_k)
+                    if not fit and same_window:
+                        fit = self._fund_blocked_resident_draft(request, 1, verify_k, same_window=True)
             replacement = None
             if fit:
                 block, = self.draft_pool.get_new_blocks(1)

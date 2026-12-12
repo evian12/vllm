@@ -586,7 +586,8 @@ class PersistentDraftQueue:
             return 'target_verify_budget'
         if req.num_tokens + cap >= self.s.max_model_len:
             return 'model_length'
-        on_demand = getattr(self, "_settled_verify_admission", False)
+        on_demand = (getattr(self, "_settled_verify_admission", False)
+                     or getattr(self, "_exact_reclaim_deficit", False))
         next_inputs = req.num_tokens if on_demand else req.num_tokens + cap
         nblocks = (next_inputs + self.block_size - 1) // self.block_size
         pool = self.draft_pool

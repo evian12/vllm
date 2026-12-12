@@ -153,3 +153,34 @@ def test_joint_resident_funding_checks_both_successor_verifies():
     assert not ready_funding_plan((5,8), claims,"r",2, offers,margin=2,progress="pin",target_growth=1)
     assert not ready_funding_plan((9,10), claims,"r",2,offers,margin=2,progress="pin")
     assert not ready_funding_plan((9,8), claims,"r",2,[("pin",2,0)],margin=2,progress="pin")
+
+
+def test_exact_draft_deficit_uses_two_cheapest_ready_tails_without_extra_pages():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    claims = [KVClaim("pin", 2, 10, 2, 10), KVClaim("next", 1, 1, 2, 3),
+              KVClaim("a", 2, 2, 2, 2), KVClaim("b", 2, 2, 2, 2),
+              KVClaim("terminal", 2, 1, 2, 1)]
+    offers = [
+        (ReadySuffix("a", 2, 1, 17), 0, 19),
+        (ReadySuffix("b", 2, 1, 31), 0, 33),
+        (ReadySuffix("terminal", 1, 1, 0), 0, 0),
+    ]
+    arguments = dict(block=16, progress="pin", target_growth=1, budget=40, capacity=4)
+    assert exact_draft_funding_plan((1, 0), claims, "next", 2, offers, **arguments) == (
+        ("terminal", 0), ("a", 1))
+    assert exact_draft_funding_plan((1, 2), claims, "next", 2, offers, **arguments) == ()
+    assert exact_draft_funding_plan((1, 0), claims, "next", 2, offers,
+                                    **(arguments | {"budget": 4})) == ()
+
+
+def test_exact_draft_deficit_uses_alternative_when_donor_verify_cannot_fit():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, exact_draft_funding_plan
+
+    claims = [KVClaim("pin", 2, 10, 2, 10), KVClaim("next", 1, 1, 2, 2),
+              KVClaim("cheap", 2, 2, 3, 2), KVClaim("alternate", 2, 2, 2, 2)]
+    offers = [(ReadySuffix("cheap", 2, 1, 17), 1, 19),
+              (ReadySuffix("alternate", 2, 1, 20), 0, 22)]
+    assert exact_draft_funding_plan(
+        (1, 0), claims, "next", 1, offers, block=16, progress="pin",
+        target_growth=1, budget=40, capacity=4) == (("alternate", 1),)

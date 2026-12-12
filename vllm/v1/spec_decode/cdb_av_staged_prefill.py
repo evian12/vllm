@@ -16,6 +16,98 @@ class DraftHolding:
     confirmed_inputs: int | None = None
 
 
+@dataclass(frozen=True)
+class ReadySuffix:
+    request_id: str
+    held: int
+    expendable: int
+    valid_inputs: int
+    urgency: float = 0.
+
+
+def choose_ready_suffixes(offers, deficit, block, feasible):
+    """Price contiguous tails and accept only an exact, usable physical transfer."""
+    from heapq import heapify, heappop, heappush
+
+    if deficit <= 0 or sum(offer.expendable for offer in offers) < deficit:
+        return {}
+    choices = {offer.request_id: offer for offer in offers}
+
+    def fill(excluded):
+        def page_cost(offer, already):
+            boundary = (offer.held - already - 1) * block
+            replay = min(block, max(0, offer.valid_inputs - boundary))
+            return replay + offer.urgency
+
+        heap = [(page_cost(offer, 0), rid) for rid, offer in choices.items() if rid != excluded]
+        heapify(heap)
+        taken = {}
+        total_cost = 0.
+        for _ in range(deficit):
+            if not heap:
+                return None
+            price, rid = heappop(heap)
+            total_cost += price
+            count = taken[rid] = taken.get(rid, 0) + 1
+            if count < choices[rid].expendable:
+                heappush(heap, (page_cost(choices[rid], count), rid))
+        return total_cost, taken
+
+    first = fill(None)
+    if first is None:
+        return {}
+    if feasible(first[1]):
+        return first[1]
+    # A cheap donor may consume a scarce Verify page or block the finisher.
+    # Price the alternatives with that donor omitted before giving up.
+    alternatives = [trial for rid in first[1] if (trial := fill(rid)) is not None]
+    for _, taken in sorted(alternatives, key=lambda trial: (trial[0], sorted(trial[1]))):
+        if feasible(taken):
+            return taken
+    return {}
+
+
+def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
+                             block, progress, target_growth, budget, capacity):
+    """Pay only the actual shortfall and keep donor restoration in an ordinary batch."""
+    from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+    deficit = draft_growth - free[1]
+    owners = {claim.request_id: claim for claim in claims}
+    if deficit <= 0 or progress not in owners or receiver not in owners:
+        return ()
+    rec = owners[receiver]
+    if (rec.draft + draft_growth > rec.max_draft
+            or rec.target + target_growth > rec.max_target):
+        return ()
+    by_id = {offer.request_id: (offer, growth, restore)
+             for offer, growth, restore in offers if offer.request_id not in (progress, receiver)}
+
+    def usable(taken):
+        if len(taken) > capacity:
+            return False
+        revised = dict(owners)
+        revised[receiver] = replace(rec, target=rec.target + target_growth, draft=rec.draft + draft_growth)
+        target = target_growth
+        inputs = capacity
+        for rid, count in taken.items():
+            offer, growth, restore = by_id[rid]
+            claim = owners[rid]
+            if claim.target + growth > claim.max_target:
+                return False
+            keep = offer.held - count
+            if restore:
+                inputs += max(0, restore - keep * block) - 1
+            target += growth
+            revised[rid] = replace(claim, draft=keep, target=claim.target + growth)
+        return (inputs <= budget and target <= free[0]
+                and progress_sequence(free[0] - target, 0, revised.values(), margin=0,
+                                      progress=progress) is not None)
+
+    taken = choose_ready_suffixes([offer for offer, _, _ in by_id.values()], deficit, block, usable)
+    return tuple((rid, by_id[rid][0].held - count) for rid, count in taken.items())
+
+
 def draft_page_partition(held_pages, valid_inputs, confirmed_inputs, block):
     """Count distinct full physical pages at the end of a Draft block table."""
     if not 0 <= confirmed_inputs <= valid_inputs <= held_pages * block or block <= 0:
