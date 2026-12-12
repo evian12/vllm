@@ -414,6 +414,12 @@ class Scheduler(SchedulerInterface):
             if p2 is not None and request.request_id in p2.frozen and not offered_ready:
                 req_index += 1
                 continue
+            staged_tail = (
+                getattr(p2, "_stage_target_prefill_tail", False)
+                and p2.is_staged_prefill(request))
+            if staged_tail and p2.staged_prefill_waits():
+                req_index += 1
+                continue
 
             # do not schedule another step for the same request while it still has
             # output placeholders for PP.
@@ -491,7 +497,7 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            running_lookahead = self.num_lookahead_tokens
+            running_lookahead = 0 if staged_tail else self.num_lookahead_tokens
             new_blocks = None
             if offered_ready:
                 with record_function_or_nullcontext("schedule: reserve complete READY query"):
@@ -507,7 +513,8 @@ class Scheduler(SchedulerInterface):
                         continue
                     new_blocks, num_new_tokens = prefix
             elif (getattr(p2, 'safe_kv_enabled', False) is True
-                    and not p2.target_allocation_fits_kv(request, num_new_tokens)):
+                    and not p2.target_allocation_fits_kv(
+                        request, num_new_tokens, lookahead=0 if staged_tail else None)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True
                 deferred = getattr(p2, "_target_verify_deferred_cache", False) is True
                 if not (combined or deferred) or request.request_id not in p2.ready:
@@ -851,7 +858,15 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
-                if getattr(p2, 'safe_kv_enabled', False) is True:
+                stage_target_prefix = (
+                    getattr(p2, "_stage_target_prefill_tail", False)
+                    and not load_kv_async and not num_computed_tokens and self.connector is None
+                    and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()
+                    and p2.quote_staged_prefill(request, num_new_tokens, scheduled_spec_decode_tokens))
+                if stage_target_prefix:
+                    num_new_tokens -= 1
+                    fits = True
+                elif getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
                     # The progress policy protects those opportunities directly;
@@ -925,6 +940,8 @@ class Scheduler(SchedulerInterface):
                 self._update_connector_prefix_cache_stats(request)
 
                 self.running.append(request)
+                if stage_target_prefix:
+                    p2.note_staged_prefill(request, num_new_tokens)
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp

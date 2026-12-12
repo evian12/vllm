@@ -620,3 +620,71 @@ def test_under_pressure_cap_only_with_live_streaming_finisher(
     queue.s.waiting.peek_request.return_value = head
     assert queue._delivery_prefill_buffer_full(False) is blocked
     assert queue._last_pressure_cap_head == (head.request_id if blocked else None)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_staged_target_prompt_spends_only_a_spare_verify_row(tmp_path, enabled):
+    from transformers import OPTConfig
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=256).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=128,
+                                 max_model_len=256, num_blocks=64, skip_tokenizer_init=True,
+                                 num_speculative_tokens=8)
+    ids = ("verify", "live1", "live2", "live3", "head")
+    for rid in ids:
+        request, = create_requests(1, num_tokens=17 if rid == "head" else 12,
+                                   max_tokens=16, req_ids=[rid])
+        scheduler.add_request(request)
+    requests = scheduler.requests
+    assert scheduler.schedule().num_scheduled_tokens == {rid: 12 for rid in ids[:-1]}
+    for rid in ids[:-1]:
+        requests[rid].append_output_token_ids(42)
+    requests["verify"].spec_token_ids = [43]
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s, q.window, q.block_size, q.max_k = scheduler, 1, 16, 8
+    q._model_domain_pool = DraftDomainBlockPool(64, False, 16)
+    q._kv_reservation_policy, q._kv_progress_request_id = "domain_refill", "verify"
+    q._coordinate_verify_recovery = q._exact_reclaim_deficit = True
+    q._stage_target_prefill_tail, q._staged_target_prefill = enabled, None
+    q._delivery_prefill_spare_rows = 0
+    q.online_phase_enabled = True
+    q.ready = {"verify": {"tokens": [43]}}
+    q.leases, q.inflight, q.cached_leases = {}, {}, {}
+    q.draft_wait = {rid: {} for rid in ids[1:4]}
+    q._verify_cache_debt, q._verify_temporary, q._target_page_wait = {}, {}, {}
+    q.refresh_draft_wait = lambda: None
+    scheduler._cdb_p2 = q
+
+    first = scheduler.schedule()
+    assert first.scheduled_spec_decode_tokens == {"verify": [43]}
+    assert not first.preempted_req_ids
+    if not enabled:
+        assert first.num_scheduled_tokens == {"verify": 2}
+        assert not q._staged_target_prefill
+        return
+
+    assert first.num_scheduled_tokens == {"verify": 2, "head": 16}
+    head = requests["head"]
+    assert head.num_computed_tokens == 16 and not head.num_output_tokens
+    assert q._staged_target_prefill == "head"
+    assert len(scheduler.kv_cache_manager.get_block_ids("head")[0]) == 1
+    assert q.staged_prefill_waits() and "head" in q.preempt_protected
+
+    q.note_target_pages_available(scheduler.kv_cache_manager.block_pool.get_num_free_blocks(), ("verify",))
+    assert q._staged_target_prefix_settled
+    q.ready.clear()
+    q.draft_wait["verify"] = {}
+    held = scheduler.schedule()
+    assert "head" not in held.num_scheduled_tokens
+
+    scheduler.finish_requests("live3", RequestStatus.FINISHED_STOPPED)
+    assert not q.staged_prefill_waits()
+    assert q.online_continue_target()
+    closing = scheduler.schedule()
+    assert closing.num_scheduled_tokens == {"head": 1}
+    assert not closing.preempted_req_ids
+    assert len(scheduler.kv_cache_manager.get_block_ids("head")[0]) == 2

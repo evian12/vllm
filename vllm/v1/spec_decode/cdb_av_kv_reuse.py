@@ -989,6 +989,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         progress = getattr(self, '_kv_progress_request_id', None)
         if self.progress_kv_enabled and progress is not None:
             protected = protected | {progress}
+        parked = getattr(self, "_staged_target_prefill", None)
+        if parked is not None:
+            protected = protected | {parked}
         return protected
 
     def _live_progress_id(self, claims):
@@ -1041,8 +1044,45 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
             margin=self._kv_progress_margin())
 
+    def _streaming_residents(self):
+        return sum(bool(request.num_output_tokens) and not request.is_finished()
+                   for request in self.s.running)
+
+    def quote_staged_prefill(self, request, count, verified):
+        """Spend a spare row to cache the prompt while all delivery rows are busy."""
+        if (not getattr(self, "_stage_target_prefill_tail", False)
+                or self._delivery_prefill_spare_rows != 0
+                or self._staged_target_prefill is not None or not verified
+                or len(verified) >= self.s.max_num_running_reqs
+                or len(self.s.running) != self.s.max_num_running_reqs
+                or self._streaming_residents() != self.s.max_num_running_reqs
+                or request.status != RequestStatus.WAITING
+                or request.num_computed_tokens or request.num_output_tokens
+                or request.has_encoder_inputs or request.lora_request is not None
+                or request.num_prompt_tokens != count or count <= 1):
+            return False
+        # A planned early chunk may not reclaim pages from an executing Verify.
+        # The live proof checks the final prompt boundary, including pages that
+        # the one-token tail might later need.
+        return self.target_allocation_fits_kv(request, count, computed=0, lookahead=0)
+
+    def is_staged_prefill(self, request):
+        return (self._staged_target_prefill == request.request_id
+                and not request.num_output_tokens)
+
+    def staged_prefill_waits(self):
+        return self._streaming_residents() >= self.s.max_num_running_reqs
+
+    def note_staged_prefill(self, request, count):
+        if self._staged_target_prefill is not None or count != request.num_prompt_tokens - 1:
+            raise RuntimeError("Unexpected staged Target prefix allocation")
+        self._staged_target_prefill = request.request_id
+        self._staged_target_prefix_settled = False
+
     def _delivery_prefill_buffer_full(self, fully_reserved=None):
         """Spend a Target row on Prefill only while the service buffer needs it."""
+        if getattr(self, "_staged_target_prefill", None) is not None:
+            return True
         spare = getattr(self, '_delivery_prefill_spare_rows', None)
         if spare is None:
             return False
@@ -2255,6 +2295,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def note_target_pages_available(self, free_before, verify_ids=()):
         self._target_forward_settled_ns = time.monotonic_ns()
+        parked = getattr(self, "_staged_target_prefill", None)
+        if parked is not None and not self._staged_target_prefix_settled:
+            request = self.s.requests.get(parked)
+            if (request is not None and not request.is_finished()
+                    and request.num_computed_tokens == request.num_prompt_tokens - 1):
+                self._staged_target_prefix_settled = True
+                logger.info("[CDB_STAGED_TARGET_PREFIX] %s", json.dumps(dict(
+                    id=parked, prefix_tokens=request.num_computed_tokens, verify_rows=len(verify_ids),
+                    at_ns=self._target_forward_settled_ns)))
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns, "physical_release"
@@ -2879,6 +2928,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._stage_target_prefill_tail = is_enabled("CDB_AV_STAGE_TARGET_PREFILL_TAIL")
+        if self._stage_target_prefill_tail and not (
+                self.progress_kv_enabled and self._coordinate_verify_recovery):
+            raise ValueError("Staged Target Prefill needs coordinated two-pool Verify")
+        self._staged_target_prefill = None
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3262,6 +3316,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def reconcile(self):
         super().reconcile()
+        parked = getattr(self, "_staged_target_prefill", None)
+        if parked is not None:
+            request = self.s.requests.get(parked)
+            if request is None or request.is_finished() or request.num_output_tokens:
+                if request is not None and request.num_output_tokens:
+                    logger.info("[CDB_STAGED_TARGET_TAIL] %s", json.dumps(dict(
+                        id=parked, at_ns=time.monotonic_ns())))
+                self._staged_target_prefill = None
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
@@ -4115,6 +4177,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return planned
 
     def online_continue_target(self):
+        parked = getattr(self, "_staged_target_prefill", None)
+        if parked is not None and self._staged_target_prefix_settled:
+            request = self.s.requests.get(parked)
+            if (request is not None and not request.is_finished()
+                    and request.num_computed_tokens == request.num_prompt_tokens - 1
+                    and not self.staged_prefill_waits()
+                    and self.target_allocation_fits_kv(request, 1, lookahead=0)):
+                return True
         joint = getattr(self, "_joint_reclaim_batch", False)
         normal = False if joint else super().online_continue_target()
         if not getattr(self, "_coordinate_verify_recovery", False):
