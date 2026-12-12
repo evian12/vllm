@@ -402,8 +402,10 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
 
 
-@pytest.mark.parametrize('retry', [False, True])
-def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retry):
+@pytest.mark.parametrize('retry, debt_prefix', [(False, False), (True, False), (True, True)])
+def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retry, debt_prefix):
+    import time
+
     from transformers import OPTConfig
 
     from tests.v1.core.utils import create_requests, create_scheduler
@@ -428,8 +430,12 @@ def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retr
     q.draft_wait = {'pin': {}}
     q.rpc = Mock(side_effect=lambda _, p: dict(
         serial=p['serial'], request=p['request'], released=p['pages'][p['keep']:]))
-    for rid, maximum, outputs, offered in [('pin', 16, 8, []), ('borrower', 32, 16, list(range(7))),
-                                            ('peer', 8, 4, [90, 91])]:
+    offered_count = 8 if debt_prefix else 7
+    borrower_output = 26 if debt_prefix else 16
+    for rid, maximum, outputs, offered in [
+        ('pin', 16, 8, []), ('borrower', 32, borrower_output, list(range(offered_count))),
+        ('peer', 8, 4, [90, 91]),
+    ]:
         req, = create_requests(num_requests=1, num_tokens=16, max_tokens=maximum, req_ids=[rid])
         assert manager.allocate_slots(req, 32) is not None
         req.append_output_token_ids([90] * outputs)
@@ -444,18 +450,37 @@ def test_real_scheduler_retries_ready_after_a_durable_verify_peer(tmp_path, retr
                                 fingerprint=token_fingerprint(prefix), window=1, ready_at=1)
     row = scheduler.requests['borrower']
     assert manager.block_pool.get_num_free_blocks() == 1
-    assert not q.target_allocation_fits_kv(row, 8, lookahead=0)
+    query = 8
+    if debt_prefix:
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+        q._one_page_debt_verify = True
+        q._folded_repeat_verify_loans = {}
+        q._draft_deadline = DraftDeadline('shadow', .05, objective='joint')
+        q._draft_deadline.target_cycle_s = .05
+        q._draft_deadline.service['borrower'] = (1, 8, 9)
+        q._target_page_wait['borrower'] = time.monotonic_ns() - 10**9
+        q._verify_cache_debt['borrower'] = 9
+        row.num_computed_tokens = 32
+        query = 18
+    assert not q.target_allocation_fits_kv(row, query, lookahead=0)
     result = scheduler.schedule()
-    expected = {'peer': [90, 91]} | ({'borrower': list(range(7))} if retry else {})
+    verify_count = 6 if debt_prefix else 7
+    expected = {'peer': [90, 91]} | ({'borrower': list(range(verify_count))} if retry else {})
     assert result.scheduled_spec_decode_tokens == expected and not result.preempted_req_ids
     assert manager.block_pool.get_num_free_blocks() == int(not retry)
     if retry:
         assert q._verify_temporary == {'borrower': 2}
         q.before_target(result)
+        if debt_prefix:
+            assert result.num_scheduled_tokens['borrower'] == 16
+            q.committed(row, expected['borrower'], [0, 91])
+            assert q.commits['borrower']['drafts'] == list(range(8))
+            assert q.commits['borrower']['verified_count'] == 6
         row.append_output_token_ids([0, 91])
-        row.num_computed_tokens = 33
+        row.num_computed_tokens = row.num_tokens - 1
         q.settle_temporary_verify_page(expected)
-        assert q._verify_cache_debt == {'borrower': 1}
+        assert q._verify_cache_debt == {'borrower': 11 if debt_prefix else 1}
         assert manager.block_pool.get_num_free_blocks() == 1
         assert q.rpc.call_args.args[1]['request'] == 'borrower'
     else:
