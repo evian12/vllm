@@ -1046,10 +1046,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return False
         return self._complete_domain_reservations_fit() if fully_reserved is None else fully_reserved
 
-    def target_refill_demand_allows(self):
+    def target_refill_demand_allows(self, *, terminal_row=False):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
         fully_reserved = self._complete_domain_reservations_fit()
-        if self._delivery_prefill_buffer_full(fully_reserved):
+        if not terminal_row and self._delivery_prefill_buffer_full(fully_reserved):
             return False
         ready_in_worker = set(getattr(self, '_worker_step_ready_ids', ()))
         active = set(self.leases) - ready_in_worker
@@ -1059,6 +1059,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.s.max_num_running_reqs, active, staged,
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=fully_reserved)
+
+    def prefill_can_join_terminal_verify(self, request, verify):
+        """Use a spare execution row while a scheduled Verify delivers its last token."""
+        if (not verify or getattr(self, "_terminal_prefill_offer", None) is not None
+                or request.status != RequestStatus.WAITING
+                or request.num_output_tokens or request.has_encoder_inputs or request.lora_request is not None
+                or not self._delivery_prefill_buffer_full()):
+            return False
+        terminal = tuple(rid for rid in verify
+                         if (self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens == 1
+                             and not self.s.requests[rid].num_output_placeholders))
+        if not terminal or not self.target_refill_demand_allows(terminal_row=True):
+            return False
+        self._terminal_prefill_offer = request.request_id, terminal
+        return True
 
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
@@ -2832,6 +2847,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self.terminal_verify_prefill = is_enabled("CDB_AV_TERMINAL_VERIFY_PREFILL")
+        if self.terminal_verify_prefill and (
+                self._delivery_prefill_spare_rows is None or not self._coordinate_verify_recovery):
+            raise ValueError("Terminal Verify Prefill requires the delivery buffer and coordinated verification")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3272,6 +3291,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        offer = self.__dict__.pop("_terminal_prefill_offer", None)
+        if offer is not None:
+            rid, terminal = offer
+            if rid in output.num_scheduled_tokens and rid not in output.scheduled_spec_decode_tokens:
+                logger.info("[CDB_TERMINAL_VERIFY_PREFILL] %s", json.dumps(dict(
+                    id=rid, terminal_verify=terminal, verify_rows=len(output.scheduled_spec_decode_tokens),
+                    at_ns=time.monotonic_ns())))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:

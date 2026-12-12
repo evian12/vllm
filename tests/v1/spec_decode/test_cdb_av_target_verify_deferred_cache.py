@@ -590,3 +590,78 @@ def test_adaptive_prefill_buffer_uses_acknowledged_draft_width(width, blocked_at
     q.s.running.append(object())
     assert q._delivery_prefill_buffer_full(True)
     assert not q._delivery_prefill_buffer_full(False)
+
+
+@pytest.mark.parametrize('remaining, placeholders, scheduled, demand, expected', [
+    (1, 0, True, True, True), (2, 0, True, True, False),
+    (1, 1, True, True, False), (1, 0, False, True, False),
+    (1, 0, True, False, False),
+])
+def test_terminal_verify_refill_needs_a_real_final_row_and_draft_demand(
+    remaining, placeholders, scheduled, demand, expected,
+):
+    from vllm.v1.request import RequestStatus
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._delivery_prefill_buffer_full = Mock(return_value=True)
+    q.target_refill_demand_allows = Mock(return_value=demand)
+    q.s = NS(requests={'done': NS(max_tokens=24, num_output_tokens=24-remaining,
+                                 num_output_placeholders=placeholders)})
+    request = NS(request_id='head', status=RequestStatus.WAITING,
+                 num_output_tokens=0, has_encoder_inputs=False, lora_request=None)
+    verify = {'done': [3, 4]} if scheduled else {}
+    assert q.prefill_can_join_terminal_verify(request, verify) is expected
+    if expected:
+        assert q._terminal_prefill_offer == ('head', ('done',))
+        q.target_refill_demand_allows.assert_called_once_with(terminal_row=True)
+        assert not q.prefill_can_join_terminal_verify(request, verify)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_real_scheduler_prefills_with_a_verified_terminal_peer(tmp_path, enabled):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+                                 max_model_len=128, num_blocks=8, skip_tokenizer_init=True)
+    manager = scheduler.kv_cache_manager
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    scheduler._cdb_p2 = q
+    q.s, q.window, q.target_epoch, q.block_size, q.max_k = scheduler, 1, 0, 16, 8
+    q._coordinate_verify_recovery = q._target_verify_deferred_cache = True
+    q._exact_reclaim_deficit = q.online_phase_enabled = True
+    q.terminal_verify_prefill = enabled
+    q._kv_reservation_policy, q._kv_progress_request_id = 'domain_refill', 'done'
+    q._model_domain_pool = DraftDomainBlockPool(16, False, 16)
+    q._verify_temporary, q._verify_cache_debt, q._target_page_wait = {}, {}, {}
+    q.ready, q.cached_leases, q.leases, q.inflight, q.carry, q.contexts, q.draft_wait = (
+        {}, {}, {}, {}, {}, {}, {})
+    q._target_committed_slots = {}
+    q._delivery_prefill_buffer_full = Mock(return_value=True)
+    done, = create_requests(num_requests=1, num_tokens=16, max_tokens=4, req_ids=['done'])
+    head, = create_requests(num_requests=1, num_tokens=16, max_tokens=24, req_ids=['head'])
+    assert manager.allocate_slots(done, 32) is not None
+    done.append_output_token_ids([90, 91, 92])
+    done.num_computed_tokens = done.num_tokens - 1
+    done.status = RequestStatus.RUNNING
+    tokens = [93, 94]
+    done.spec_token_ids = tokens.copy()
+    scheduler.requests['done'] = done
+    scheduler.running.append(done)
+    q.cached_leases['done'] = q.draft_pool.get_new_blocks(2)
+    q.ready['done'] = dict(tokens=tokens, context_tokens=done.num_tokens,
+                           fingerprint=token_fingerprint(list(done.all_token_ids)), window=1, ready_at=1)
+    scheduler.add_request(head)
+    result = scheduler.schedule()
+    assert result.scheduled_spec_decode_tokens == {'done': tokens} and not result.preempted_req_ids
+    assert ('head' in result.num_scheduled_tokens) is enabled
+    if enabled:
+        assert result.num_scheduled_tokens['head'] == 16
+        assert [row.req_id for row in result.scheduled_new_reqs] == ['head']
+    q.before_target(result)
+    assert not hasattr(q, "_terminal_prefill_offer") and set(q.inflight) == {'done'}

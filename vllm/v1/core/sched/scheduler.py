@@ -860,7 +860,12 @@ class Scheduler(SchedulerInterface):
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
                     fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
+                            and (not progress_policy or p2.target_refill_demand_allows()
+                                 or (getattr(p2, "terminal_verify_prefill", False)
+                                     and not load_kv_async and not num_computed_tokens
+                                     and num_new_tokens == request.num_prompt_tokens
+                                     and p2.prefill_can_join_terminal_verify(
+                                         request, scheduled_spec_decode_tokens)))
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,
