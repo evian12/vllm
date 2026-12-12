@@ -429,8 +429,11 @@ def worker_rpc(runner, operation, payload):
             from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
             cls = ReuseDraftSession
         session = runner._cdb_persistent_session = cls(runner.drafter)
-    if operation == 'p2_open':
-        return session.open_window(payload, runner.requests)
+    if operation in ('p2_open', 'p2_open_prepare'):
+        ack = session.open_window(payload, runner.requests)
+        if operation == 'p2_open_prepare':
+            ack['prepared'] = session.prepare(payload['plans'], runner.requests)['prepared']
+        return ack
     if operation == 'p2_prepare':
         return session.prepare(payload['plans'], runner.requests)
     if operation == 'p2_step':
@@ -476,6 +479,9 @@ class PersistentDraftQueue:
         from vllm.v1.spec_decode.cdb_av_config import get_window_h
         self.online_phase_enabled = os.getenv("CDB_AV_ONLINE_PHASE", "0") == "1"
         self.horizon = None if self.online_phase_enabled else get_window_h()
+        self._solo_open_prepare = (
+            self.online_phase_enabled and is_enabled("CDB_AV_SOLO_OPEN_PREPARE")
+            and not is_enabled("CDB_AV_REUSE_REPLAY"))
         if self.online_phase_enabled:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
@@ -1484,17 +1490,18 @@ class PersistentDraftQueue:
             return False
 
         staged_ids = [plan["req_id"] for plan in plans]
+        fused = (getattr(self, "_solo_open_prepare", False)
+                 and len(plans) == len(self.s.running) == 1
+                 and not self.s.waiting and not previous_leases
+                 and not getattr(self, "audit_leases", None)
+                 and not getattr(self, "_priced_prefill_draft", False))
+        open_payload = dict(window=self.window, H=self.horizon,
+                            target_epoch=self.target_epoch, capacity=capacity,
+                            max_k=self.max_k)
         try:
-            open_ack = self.rpc(
-                "open",
-                dict(
-                    window=self.window,
-                    H=self.horizon,
-                    target_epoch=self.target_epoch,
-                    capacity=capacity,
-                    max_k=self.max_k,
-                ),
-            )
+            if fused:
+                open_payload["plans"] = plans
+            open_ack = self.rpc("open_prepare" if fused else "open", open_payload)
             from vllm.v1.spec_decode.cdb_av_config import (
                 validate_draft_open_ack,
             )
@@ -1511,16 +1518,17 @@ class PersistentDraftQueue:
                     "P2 Worker open-window acknowledgement mismatch"
                 ) from exc
             if plans:
-                ack = self.rpc("prepare", {"plans": plans})
-                expected = [plan["req_id"] for plan in plans]
-                if ack["prepared"] != expected:
+                ack = open_ack if fused else self.rpc("prepare", {"plans": plans})
+                if ack.get("prepared") != staged_ids:
                     raise RuntimeError("P2 preparation acknowledgement mismatch")
+                if fused:
+                    emit("p2_fused_open_prepare", window=self.window, rows=1)
                 if intra:
                     emit(
                         "p2_intra_admit",
                         window=self.window,
                         after_step=0,
-                        req_ids=expected,
+                        req_ids=staged_ids,
                     )
         except BaseException:
             try:
