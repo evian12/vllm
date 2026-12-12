@@ -2825,6 +2825,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
+        self._solo_recent_waste = (
+            is_enabled("CDB_AV_SOLO_RECENT_DRAFT_WASTE") and self._exact_reclaim_deficit
+            and os.getenv("CDB_AV_K_POLICY") == "hf_confidence"
+        )
+        self._solo_short_probe = None
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
@@ -3361,9 +3366,25 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if set(expected_verify) == set(verify) and expected_prefill == prefill:
             self._target_orders_pending[head] = quote | dict(observed_forwards=0, observed_output=0)
 
+    def _recent_solo_waste_cap(self, request, cap, source):
+        advice = getattr(self, "_solo_short_probe", None)
+        if (advice is None or source != "configured" or advice[0] != request.request_id
+                or len(self.s.running) != 1 or self.s.running[0] is not request
+                or self.s.waiting or request.sampling_params.temperature != 0):
+            return cap
+        return min(cap, advice[1])
+
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if getattr(self, "_solo_recent_waste", False) and record is not None:
+            self._solo_short_probe = None
+            if (generated and drafts and len(self.s.running) == 1 and self.s.running[0] is req
+                    and not self.s.waiting and req.sampling_params.temperature == 0):
+                accepted = len(generated) - 1
+                next_cap = max(2, accepted + 2)
+                if len(drafts) >= next_cap + 2:
+                    self._solo_short_probe = req.request_id, next_cap
         if (getattr(self, "_prefill_draft_handoff", False)
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
@@ -3459,7 +3480,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 )
                 continue
             ctx = RefillQueue.context(req) if self.acceptance_replay else None
-            cap, k_source = self.resolve_k_cap(req, ctx)
+            configured_cap, k_source = self.resolve_k_cap(req, ctx)
+            probe_cap = self._recent_solo_waste_cap(req, configured_cap, k_source)
+            cap = probe_cap
             if cap == 0:
                 continue  # Cached leases follow existing finish/preempt cleanup.
             cached_owner = self.cached_leases.get(rid)
@@ -3642,6 +3665,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if rid == swapped_id:
                 plan["deadline_reordered"] = True
             plans.append(plan)
+            advice = getattr(self, "_solo_short_probe", None)
+            if advice is not None and advice[0] == rid:
+                if cap == probe_cap and probe_cap < configured_cap:
+                    emit("p2_solo_recent_draft_waste_probe", window=self.window, req_id=rid,
+                         effective_cap=cap, configured_cap=configured_cap)
+                self._solo_short_probe = None
             if funded:
                 plan['ready_funded'] = True
                 logger.info('[CDB_DRAFT_FUNDING_PLAN] %s', json.dumps(dict(

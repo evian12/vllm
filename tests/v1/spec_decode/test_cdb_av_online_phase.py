@@ -270,3 +270,32 @@ def test_open_prepare_uses_both_acks_before_exposing_window(mode):
         assert rollback == []
     assert calls == (["open", "prepare"] if mode in ("disabled", "audit", "waiting", "multiple", "priced")
                      else ["open_prepare"])
+
+
+@pytest.mark.parametrize("proposed, delivered, competing, temperature, expected", [
+    (7, 3, False, 0, 4), (6, 1, False, 0, 2), (3, 1, False, 0, 8),
+    (8, 9, False, 0, 8), (7, 3, True, 0, 8), (7, 3, False, .5, 8),
+])
+def test_isolated_probe_only_follows_a_real_expensive_verify_rejection(
+    monkeypatch, proposed, delivered, competing, temperature, expected,
+):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    monkeypatch.setattr(PersistentDraftQueue, "committed", lambda *args: None)
+    request = NS(request_id="r", sampling_params=NS(temperature=temperature), is_finished=lambda: False)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._solo_recent_waste = True
+    q._solo_short_probe = ("old", 2)
+    q._draft_deadline = None
+    q.s = NS(running=[request], waiting=[object()] if competing else [])
+    q.inflight = {"r": {"fingerprint": "owned", "old_prefix": [12]}}
+    q.cached_leases = {"r": [object()]}
+    q.commits = {}
+    q.committed(request, list(range(proposed)), list(range(delivered)))
+    assert q._recent_solo_waste_cap(request, 8, "configured") == expected
+    assert q._recent_solo_waste_cap(request, 8, "dynamic") == 8
+    q.s.waiting = [object()]
+    assert q._recent_solo_waste_cap(request, 8, "configured") == 8
