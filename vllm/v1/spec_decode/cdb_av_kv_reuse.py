@@ -941,7 +941,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             tokens = scheduler.num_target_tokens_for_running_request(request, token_budget)
             if tokens != len(expected) + 1:
                 return ()
-            length = min(request.num_computed_tokens + tokens + scheduler.num_lookahead_tokens,
+            length = min(request.num_computed_tokens + tokens + self._verify_lookahead(),
                          scheduler.max_model_len)
             pages = (length + self.block_size - 1) // self.block_size
             offers.append(ReadyVerifyGrowth(rid, tokens, max(0, pages - by_id[rid].target),
@@ -1018,6 +1018,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                'full-attention, progress reservation, Draft wait, '
                                'no prefix cache/connector/audit, and full Ready token capacity')
 
+    def _verify_lookahead(self):
+        return 0 if getattr(self, "_ready_actual_lookahead", False) else self.s.num_lookahead_tokens
+
+    def _target_completion_extra(self):
+        lookahead = self.s.num_lookahead_tokens
+        if getattr(self, "_ready_actual_lookahead", False):
+            return max(self.max_k, lookahead)
+        return self.max_k + lookahead
+
     def _safe_kv_claims(self, candidate=None):
         from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
         manager = self.s.kv_cache_manager
@@ -1027,6 +1036,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise RuntimeError('KV candidate request identity mismatch')
             requests.append(candidate)
         claims = []
+        target_extra = self._target_completion_extra()
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
@@ -1035,7 +1045,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             target_blocks, = manager.get_blocks(rid).blocks
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
             claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(end+self.max_k+self.s.num_lookahead_tokens),
+                                  pages(end + target_extra),
                                   pages(end+self.max_k)))
         return claims
 
@@ -1126,12 +1136,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         horizon = min((tokens for tokens in remaining if tokens), default=0)
         target_room = target_free - margin
         draft_room = draft_free - margin
+        target_extra = self._target_completion_extra()
         for req, claim, tokens in zip(members, claims, remaining, strict=True):
             assert req.request_id == claim.request_id
-            length = (req.num_prompt_tokens + req.num_output_tokens
-                      + min(tokens, horizon) + self.max_k)
-            target_length = min(length + self.s.num_lookahead_tokens, self.s.max_model_len)
-            draft_length = min(length, self.s.max_model_len)
+            length = req.num_prompt_tokens + req.num_output_tokens + min(tokens, horizon)
+            target_length = min(length + target_extra, self.s.max_model_len)
+            draft_length = min(length + self.max_k, self.s.max_model_len)
             target_pages = (target_length + self.block_size - 1) // self.block_size
             draft_pages = (draft_length + self.block_size - 1) // self.block_size
             target_room -= max(0, target_pages - claim.target)
@@ -1194,7 +1204,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             resident_holding_counts=dict(Counter(h.phase for h in holdings)), **proof)))
 
     def _fund_normal_ready_query(self, request, count, claims, free, pin, draft_growth):
-        """Transfer one unused Target tail, retaining normal lookahead and the same finisher."""
+        """Transfer one unused Target tail while preserving the same finisher."""
         from dataclasses import replace
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
 
@@ -1203,7 +1213,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         owners = {claim.request_id: claim for claim in claims}
         cap = self.block_size
         end = request.num_computed_tokens + count
-        nominal = min(self.s.max_model_len, end + self.s.num_lookahead_tokens)
+        lookahead = self._verify_lookahead()
+        nominal = min(self.s.max_model_len, end + lookahead)
         if (nominal + cap - 1) // cap - owners[rid].target != 1:
             return None
         margin = 2 * self.s.max_num_running_reqs
@@ -1261,7 +1272,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         manager.block_pool.free_blocks([owned.pop()])
         donor._cdb_tail_donated = True
         donor._cdb_tail_wait_started = started
-        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=self.s.num_lookahead_tokens)
+        blocks = manager.allocate_slots(request, count, num_lookahead_tokens=lookahead)
         if blocks is None or manager.block_pool.get_num_free_blocks() != free[0]:
             raise RuntimeError("Target trim transfer did not fund exactly one page")
         logger.info("[CDB_TARGET_TAIL_TRANSFER] %s", json.dumps(dict(serial=serial, donor=did,
@@ -1359,10 +1370,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             computed = request.num_computed_tokens
         if lookahead is None:
             lookahead = self.s.num_lookahead_tokens
+            if getattr(self, "_ready_actual_lookahead", False) and request.request_id in self.ready:
+                lookahead = 0
         tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
         pages = (tokens+self.block_size-1)//self.block_size
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
+        if getattr(self, "_ready_actual_lookahead", False) and pages > claim.max_target:
+            return False
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import (
                 complete_reservations_fit, progress_after_growth,
@@ -1607,6 +1622,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
             raise ValueError("Draft deadlines require online domain_refill with HF confidence")
+        self._ready_actual_lookahead = is_enabled("CDB_AV_READY_ACTUAL_LOOKAHEAD")
+        if self._ready_actual_lookahead and not (self.progress_kv_enabled and self.online_phase_enabled):
+            raise ValueError("Actual READY lookahead requires online domain_refill")
         self._natural_finisher_choice = os.getenv('CDB_AV_NATURAL_FINISHER_CHOICE', 'off')
         if self._natural_finisher_choice not in ('off', 'shadow', 'on'):
             raise ValueError('CDB_AV_NATURAL_FINISHER_CHOICE must be off, shadow, or on')

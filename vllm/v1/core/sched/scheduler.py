@@ -498,13 +498,19 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # CDB READY already includes the candidate query and its bonus input.
+            verify_lookahead = self.num_lookahead_tokens
+            if (getattr(p2, "_ready_actual_lookahead", False)
+                    and request.request_id in p2.ready):
+                verify_lookahead = 0
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=verify_lookahead,
                     )
 
                     if new_blocks is not None:

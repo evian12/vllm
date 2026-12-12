@@ -38,3 +38,45 @@ def test_query_on_existing_pages_precedes_any_transfer(with_local):
         assert result == (remote,2,"funded")
         q._fund_normal_ready_query.assert_called_once()
         manager.allocate_slots.assert_not_called()
+
+
+@pytest.mark.parametrize("actual_lookahead,expected_held,expected_max", [(False, 3, 6), (True, 2, 5)])
+def test_real_scheduler_ready_verify_uses_actual_query_geometry(
+    tmp_path, actual_lookahead, expected_held, expected_max,
+):
+    from transformers import OPTConfig
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=256).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=128,
+        max_model_len=256, skip_tokenizer_init=True, num_speculative_tokens=8,
+    )
+    scheduler.num_lookahead_tokens = 8
+    request, = create_requests(num_requests=1, num_tokens=28, max_tokens=44)
+    scheduler.add_request(request)
+    assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 28
+    request.append_output_token_ids(42)
+    request.spec_token_ids = [43, 44]
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._kv_reservation_policy = "domain_refill"
+    queue._ready_actual_lookahead = actual_lookahead
+    queue._model_domain_pool = DraftDomainBlockPool(17, False, 16)
+    queue._kv_progress_request_id = request.request_id
+    queue.s = scheduler
+    queue.block_size, queue.max_k, queue.window = 16, 8, 1
+    queue.ready = {request.request_id: {"tokens": [43, 44]}}
+    queue.inflight, queue.leases, queue.draft_wait, queue.cached_leases = {}, {}, {}, {}
+    queue.refresh_draft_wait = lambda: None
+    scheduler._cdb_p2 = queue
+
+    claim, = queue._safe_kv_claims()
+    assert (claim.target, claim.max_target, claim.max_draft) == (2, expected_max, 5)
+    result = scheduler.schedule()
+    assert result.num_scheduled_tokens == {request.request_id: 3}
+    assert result.scheduled_spec_decode_tokens == {request.request_id: [43, 44]}
+    assert not result.preempted_req_ids
+    pages, = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert len(pages) == expected_held
