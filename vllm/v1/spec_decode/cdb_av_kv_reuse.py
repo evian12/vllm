@@ -1753,6 +1753,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (getattr(self, "_funded_first_draft_prefill", False)
                 and getattr(self, "_staged_first_draft_id", None) is None
                 and not self._first_target_commit
+                # First-Draft funding alone can admit more streaming requests
+                # than the Verify batch can serve at once.
+                and sum(req.num_output_tokens > 0 and not req.is_finished() for req in self.s.running)
+                    < self.s.max_num_running_reqs
                 and self.target_refill_demand_allows()
                 and self._first_draft_fits(
                     request, scheduled_verify, first_target_pending=True, prioritize=True)):

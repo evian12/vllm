@@ -530,12 +530,13 @@ def test_real_scheduler_fills_an_unnominated_ready_row_only_on_owned_pages(
     assert set(q.inflight) == set(expected)
 
 
-@pytest.mark.parametrize("available, already_staged, remaining_demand, expected", [
-    (4, False, True, True), (3, False, True, False),
-    (4, True, True, False), (4, False, False, False),
+@pytest.mark.parametrize("available, already_staged, remaining_demand, streaming_rows, expected", [
+    (4, False, True, 3, True), (3, False, True, 3, False),
+    (4, True, True, 3, False), (4, False, False, 3, False),
+    (4, False, True, 4, False),
 ])
 def test_staged_prefill_relaxes_cohort_only_with_funded_first_draft(
-    available, already_staged, remaining_demand, expected,
+    available, already_staged, remaining_demand, streaming_rows, expected,
 ):
     from vllm.v1.request import RequestStatus
 
@@ -547,6 +548,7 @@ def test_staged_prefill_relaxes_cohort_only_with_funded_first_draft(
     q._first_target_commit = {}
     q._model_domain_pool = NS(get_num_free_blocks=lambda: available)
     q.s.max_model_len = 128
+    q.s.running = [NS(num_output_tokens=1, is_finished=lambda: False) for _ in range(streaming_rows)]
     q.leases, q.carry, q.draft_wait = {}, {}, {}
     q.target_refill_demand_allows = Mock(return_value=remaining_demand)
     q._fund_prefill_after_target_commit = Mock(return_value=False)
