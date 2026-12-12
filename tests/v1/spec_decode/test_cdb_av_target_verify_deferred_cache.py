@@ -259,3 +259,93 @@ def test_verify_uses_exact_page_and_settles_it_after_other_batch_releases(
     assert q.rpc.called is not release_in_same_forward
     assert (original_page in owned) is release_in_same_forward
     assert q._verify_cache_debt.get("row", 0) == (0 if release_in_same_forward else 3)
+
+
+@pytest.mark.parametrize("pin_needs, expected_kept", [(1, 4), (2, 3)])
+def test_verify_restores_old_confirmed_prefix_only_when_it_can_keep_it(
+    pin_needs, expected_kept,
+):
+    q, row, owned, _, pool = make_queue()
+    q._settled_verify_admission = q._coordinate_verify_recovery = True
+    q._kv_reservation_policy = "domain_refill"
+    q._target_page_wait = {}
+    q._verify_cache_debt["row"] = 14
+    row.num_computed_tokens, row.num_tokens = 48, 63
+    q.s.running = [row]
+    q.s.num_lookahead_tokens, q.s.max_model_len = 8, 128
+    q._safe_kv_claims = lambda *args: [
+        KVClaim("pin", 1, 1, 1 + pin_needs, 1), KVClaim("row", len(owned), 1, 5, 1),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+
+    def allocate(request, count, *, num_lookahead_tokens):
+        assert num_lookahead_tokens == 0
+        pages = pool.get_new_blocks(2)
+        owned.extend(pages)
+        return pages
+
+    manager.allocate_slots = Mock(side_effect=allocate)
+    q.reclaim_unwritten_after_verify = Mock(return_value=False)
+    ready = q._durable_verify_batch(["row"], 64)
+    assert bool(ready) is (pin_needs == 1)
+    granted = q.reserve_target_ready(row, 22, {}, {})
+    if pin_needs == 1:
+        assert granted and q._verify_temporary == {"row": 4}
+        # Commit consumes the old debt before posting any newly deferred inputs.
+        q._verify_cache_debt.clear()
+        row.num_computed_tokens, row.num_tokens = 67, 68
+        q.settle_temporary_verify_page({"row": list(range(7))})
+        assert q._verify_cache_debt["row"] == 3
+        assert row.num_computed_tokens == 64
+    else:
+        assert granted is None and not q._verify_temporary
+        manager.allocate_slots.assert_not_called()
+        assert q._verify_cache_debt["row"] == 14
+    assert len(owned) == expected_kept
+
+
+def test_settlement_releases_finished_draft_lease_before_current_target_retention():
+    q, row, owned, _, pool = make_queue()
+    q._settled_verify_admission = True
+    q._verify_temporary["row"] = 3
+    owned.extend(pool.get_new_blocks(1))
+    row.num_computed_tokens, row.num_tokens = 51, 52
+    q.cached_leases = {"finished_pin": [object()]}
+    q.s.requests["finished_pin"] = NS(is_finished=lambda: True)
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: int(not q.cached_leases))
+    q._safe_kv_claims = lambda *args: [KVClaim("row", len(owned), 1, 4, 2)]
+    q.discard_cached = Mock(side_effect=lambda ids, _: [q.cached_leases.pop(rid) for rid in ids])
+    q.settle_temporary_verify_page({"finished_pin": [1], "row": list(range(7))})
+    q.discard_cached.assert_called_once_with(["finished_pin"], "target_finished_before_verify_settlement")
+    assert len(owned) == 4 and not q._verify_cache_debt and not q.rpc.called
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_narrow_target_yields_only_for_one_backed_step_and_joint_verify(monkeypatch, fits):
+    now = 40.0
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    q, row, _, _, _ = make_queue()
+    q.window = 12
+    q._online_ready_wait = .05
+    q.ready["row"]["ready_at"] = now
+    q.s.requests["carry"] = NS(num_tokens=35, max_tokens=64, num_output_tokens=15)
+    q.s.kv_cache_manager.get_block_ids = lambda rid: ([1, 2, 3],)
+    q.s.max_model_len = 128
+    row.max_tokens, row.num_output_tokens = 64, 12
+    q.leases = {"carry": [1, 2, 3]}
+    q.carry = {"carry": {"progress": 6, "cap": 8, "next_position": 40}}
+    q._draft_deadline = NS(draft_step_s=.002,
+        target_seconds_by_rows={1: .010, 2: .014},
+        last_commit={"carry": (0, 7)}, service={"row": (1, 7, 8), "carry": (1, 7, 8)})
+    q._durable_verify_batch = Mock(return_value=["row", "carry"] if fits else ["row"])
+    assert q._observe_phase_delivery(["row"], True, one_step=True) is fits
+    if fits:
+        assert q._draft_before_verify == (13, {"carry"})
+    else:
+        assert not hasattr(q, "_draft_before_verify")
+    q.carry["carry"]["progress"] = 5
+    q._durable_verify_batch.reset_mock()
+    assert not q._observe_phase_delivery(["row"], True, one_step=True)
+    q._durable_verify_batch.assert_not_called()

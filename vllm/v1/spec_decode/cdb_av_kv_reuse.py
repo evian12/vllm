@@ -2042,14 +2042,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         held = len(manager.get_block_ids(rid)[0])
         needed = (request.num_computed_tokens + count + self.block_size - 1) // self.block_size
         settle = getattr(self, "_settled_verify_admission", False)
+        rebuild = self.target_rebuild_inputs(rid, self.ready.get(rid, {})) if settle else 0
+        keep = self._verified_rebuild_floor(request, held, rebuild)
         temporary = settle and needed > held and self._verify_growth_can_settle(
-            request, count, held, manager.block_pool.get_num_free_blocks())
+            request, count, held, keep, manager.block_pool.get_num_free_blocks())
+        if temporary and keep > held:
+            temporary = self.target_allocation_fits_kv(request, rebuild, lookahead=0)
         if not (
             temporary
             or needed <= held
             or self.target_allocation_fits_kv(request, count, lookahead=0)
             or self.reclaim_unwritten_after_verify(request, count, scheduled)
-            or self.admit_temporary_verify_page(request, count, scheduled_verify)
+            or (not settle and self.admit_temporary_verify_page(request, count, scheduled_verify))
         ):
             if rid not in self._target_page_wait:
                 at = self._target_page_wait[rid] = time.monotonic_ns()
@@ -2061,23 +2065,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if blocks is None:
             raise RuntimeError("Target READY promise lost before a completed reservation")
         if temporary:
-            self._verify_temporary[rid] = held
+            self._verify_temporary[rid] = keep
         self._target_page_wait.pop(rid, None)
         ticket = getattr(self, "_target_release_ticket", None)
         if ticket is not None and rid == ticket[0]:
             self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
         return blocks
 
-    def _verify_growth_can_settle(self, request, count, held, free):
-        """Preview exact writes and the largest suffix a rejection can leave to rebuild."""
+    def _verified_rebuild_floor(self, request, held, rebuild):
+        rebuilt = (request.num_computed_tokens + rebuild + self.block_size - 1) // self.block_size
+        return max(held, rebuilt) if rebuild else held
+
+    def _verify_growth_can_settle(self, request, count, held, keep, free):
+        """Only newly computed positions beyond the retained prefix may be deferred."""
         end = request.num_computed_tokens + count
         growth = (end + self.block_size - 1) // self.block_size - held
         if growth > free or request.num_computed_tokens > held * self.block_size:
             return False
-        return (
-            end - held * self.block_size + self.max_k + 1 <= self.s.max_num_scheduled_tokens
-            or self.target_allocation_fits_kv(request, count, lookahead=0)
-        )
+        return end - keep * self.block_size + self.max_k + 1 <= self.s.max_num_scheduled_tokens
 
     def note_target_pages_available(self, free_before):
         self._target_forward_settled_ns = time.monotonic_ns()
@@ -2252,9 +2257,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         manager = self.s.kv_cache_manager
         provisional = self._verify_temporary
+        requests = {
+            rid: self.s.requests.get(rid) for rid in dict.fromkeys((*verify_ids, *provisional))
+        }
+        finished_draft = [
+            rid for rid, request in requests.items()
+            if (request is None or request.is_finished()) and rid in getattr(self, "cached_leases", {})
+        ]
+        if finished_draft:
+            self.discard_cached(finished_draft, "target_finished_before_verify_settlement")
         live = {}
-        for rid in dict.fromkeys((*verify_ids, *provisional)):
-            request = self.s.requests.get(rid)
+        for rid, request in requests.items():
             if request is None or request.is_finished():
                 continue
             if rid not in provisional and not self._target_committed_slots.get(rid):
@@ -3450,6 +3463,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
+        backed = getattr(self, "_draft_before_verify", None)
+        if backed is not None and backed[0] == self.window and self._p3_steps >= 1:
+            self._draft_before_verify = None
+            if reason is None and any(rid in status["ready_req_ids"] for rid in backed[1]):
+                reason = "draft_verify_ready"
         episode = getattr(self, "_priced_draft_episode", None)
         if (reason is None and episode is not None
                 and episode[0] == self.window
@@ -3572,15 +3590,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
             req = s.requests[rid]
             record = self.ready.get(rid, {})
             count = worker_ready[rid] if worker_ready is not None and rid in worker_ready else len(record["tokens"])
-            work = count + 1 + self.target_rebuild_inputs(rid, record)
+            rebuild = self.target_rebuild_inputs(rid, record)
+            work = count + 1 + rebuild
             end = req.num_computed_tokens + work
             if (work > budget or req.is_finished()
                     or end > s.max_model_len - 1 or rid not in claims):
                 continue
             claim = claims[rid]
             growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
-            physical = getattr(self, "_settled_verify_admission", False) and (
-                self._verify_growth_can_settle(req, work, claim.target, free))
+            physical = False
+            if getattr(self, "_settled_verify_admission", False):
+                keep = self._verified_rebuild_floor(req, claim.target, rebuild)
+                physical = self._verify_growth_can_settle(req, work, claim.target, keep, free)
+                if physical and keep > claim.target:
+                    physical = progress_after_growth(
+                        free, draft_free, claims.values(), rid, target=keep - claim.target,
+                        margin=self._kv_progress_margin(), progress=pin) is not None
             if not growth or physical or (growth <= claim.max_target - claim.target and progress_after_growth(
                     free, draft_free, claims.values(), rid, target=growth,
                     margin=self._kv_progress_margin(), progress=pin) is not None):
@@ -3645,6 +3670,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._handoff_first_draft()
             if continue_target and not urgent and self._price_first_draft(planned, budget):
                 return False
+            if (continue_target and not urgent
+                    and getattr(self, "_settled_verify_admission", False)
+                    and self._observe_phase_delivery(planned, continue_target, one_step=True)):
+                return False
             if not urgent and getattr(self, "_joint_phase_delivery_shadow", False):
                 self._observe_phase_delivery(planned, continue_target)
             return continue_target
@@ -3665,13 +3694,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             at_ns=time.monotonic_ns())))
         return True
 
-    def _observe_phase_delivery(self, planned, continue_target):
+    def _observe_phase_delivery(self, planned, continue_target, *, one_step=False):
         """Price one more already-backed Draft interval on the settled snapshot."""
         from vllm.v1.spec_decode.cdb_av_draft_deadline import (
             DraftDelivery, prefer_draft, projected_tokens,
         )
 
         history = self._draft_deadline
+        if history is None:
+            return
         step_s = history.draft_step_s
         target_s = history.target_seconds_by_rows.get(len(planned))
         if not self.carry or step_s is None or target_s is None:
@@ -3691,7 +3722,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             output.append(value)
         if slack <= step_s:
             return
-        deliveries = []
+        deliveries, expected_ready = [], {}
         for rid, state in self.carry.items():
             if ("prefill_cursor" in state or rid not in self.leases
                     or state["progress"] >= state["cap"]):
@@ -3704,19 +3735,36 @@ class ReuseDraftQueue(PersistentDraftQueue):
             steps = max(1, k - state["progress"])
             k = state["progress"] + steps
             end = request.num_tokens + k
-            if (state["next_position"] + steps > len(self.leases[rid]) * self.block_size
+            if ((one_step and steps != 1)
+                    or state["next_position"] + steps > len(self.leases[rid]) * self.block_size
                     or end > s.max_model_len - 1
                     or end > len(s.kv_cache_manager.get_block_ids(rid)[0]) * self.block_size):
                 continue
             value = projected_tokens(history.service.get(rid), k,
                                      request.max_tokens - request.num_output_tokens)
             if value is not None:
+                expected_ready[rid] = k
                 deliveries.append(DraftDelivery(rid, steps * step_s, value))
         choice = prefer_draft(immediate_tokens=sum(output), target_seconds=target_s,
                               waiting_budget_seconds=slack, deliveries=deliveries,
                               current_rows=len(planned),
                               spare_rows=s.max_num_running_reqs-len(planned),
                               target_seconds_by_rows=history.target_seconds_by_rows)
+        if one_step:
+            if choice is None:
+                return False
+            extra = {rid: expected_ready[rid] for rid in choice.verify_requests}
+            proposed = {*planned, *extra}
+            executable = self._durable_verify_batch(
+                (*planned, *extra), s.max_num_scheduled_tokens, worker_ready=extra)
+            if proposed != set(executable):
+                return False
+            self._draft_before_verify = self.window + 1, frozenset(extra)
+            logger.info("[CDB_BACKED_DRAFT_BEFORE_VERIFY] %s", json.dumps(dict(
+                target=planned, next_verify=choice.verify_requests, draft_ms=step_s * 1000,
+                target_tok_s=sum(output) / target_s, projected_tok_s=choice.tokens_per_s,
+                window=self.window)))
+            return True
         if deliveries:
             logger.info("[CDB_JOINT_PHASE_DELIVERY_SHADOW] %s", json.dumps(dict(
                 target=planned, continue_target=continue_target,
