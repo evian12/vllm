@@ -851,6 +851,7 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
+                idle_delivery_prefill = False
                 if getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
@@ -858,9 +859,16 @@ class Scheduler(SchedulerInterface):
                     # its residency is governed by safe growth, execution by the
                     # existing per-tick row cap.
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
+                    demand = not progress_policy or p2.target_refill_demand_allows()
+                    if (not demand and getattr(p2, "_idle_target_delivery_prefill", False)
+                            and not load_kv_async and not num_computed_tokens and not effective_lookahead_tokens
+                            and not self.use_pp and not self.need_mamba_block_aligned_split
+                            and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
+                        idle_delivery_prefill = p2.can_use_idle_target_for_delivery_prefill(
+                            request, num_new_tokens, scheduled_spec_decode_tokens)
                     fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
+                            and (demand or idle_delivery_prefill)
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,
@@ -925,6 +933,8 @@ class Scheduler(SchedulerInterface):
                 self._update_connector_prefix_cache_stats(request)
 
                 self.running.append(request)
+                if idle_delivery_prefill and not cdb_funded:
+                    p2.note_idle_target_delivery_prefill(request, len(scheduled_spec_decode_tokens))
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp

@@ -620,3 +620,33 @@ def test_under_pressure_cap_only_with_live_streaming_finisher(
     queue.s.waiting.peek_request.return_value = head
     assert queue._delivery_prefill_buffer_full(False) is blocked
     assert queue._last_pressure_cap_head == (head.request_id if blocked else None)
+
+
+@pytest.mark.parametrize("residents, width, rows, count, capped, funded, result", [
+    (5, 3.1, 3, 12, True, True, True),
+    (5, 3.1, 4, 12, True, True, False),
+    (5, 3.1, 0, 12, True, True, False),
+    (5, 3.7, 2, 12, True, True, False),
+    (5, 3.1, 2, 11, True, True, False),
+    (5, 3.1, 2, 12, False, True, False),
+    (5, 3.1, 2, 12, True, False, False),
+    (7, 3.1, 2, 12, True, True, False),
+])
+def test_fill_one_real_target_vacancy_only_for_a_funded_draft(
+    residents, width, rows, count, capped, funded, result,
+):
+    from vllm.v1.request import RequestStatus
+
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue._delivery_draft_width = width
+    queue._delivery_prefill_buffer_full = Mock(return_value=capped)
+    queue._first_draft_fits = Mock(return_value=funded)
+    queue.s = NS(max_num_running_reqs=4, running=[object()] * residents)
+    request = NS(request_id="fresh", status=RequestStatus.WAITING,
+                 num_output_tokens=0, num_computed_tokens=0, num_prompt_tokens=12,
+                 has_encoder_inputs=False, lora_request=None)
+    verify = {str(index): [7] for index in range(rows)}
+    assert queue.can_use_idle_target_for_delivery_prefill(request, count, verify) is result
+    if result:
+        queue._first_draft_fits.assert_called_once_with(
+            request, verify, first_target_pending=True)

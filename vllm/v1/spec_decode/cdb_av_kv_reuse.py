@@ -1084,6 +1084,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=fully_reserved)
 
+    def can_use_idle_target_for_delivery_prefill(self, request, count, verify):
+        """Use a funded first Draft to fill one otherwise idle Target row."""
+        capacity = self.s.max_num_running_reqs
+        width = self._delivery_draft_width
+        if (not 0 < len(verify) < capacity or width is None or width >= capacity - .5
+                or len(self.s.running) >= 2 * capacity - 1
+                or request.status != RequestStatus.WAITING or request.num_output_tokens
+                or request.num_computed_tokens or request.has_encoder_inputs
+                or request.lora_request is not None or count != request.num_prompt_tokens):
+            return False
+        return (self._delivery_prefill_buffer_full()
+                and self._first_draft_fits(request, verify, first_target_pending=True))
+
+    def note_idle_target_delivery_prefill(self, request, verify_rows):
+        logger.info("[CDB_IDLE_TARGET_DELIVERY_PREFILL] %s", json.dumps(dict(
+            id=request.request_id, verify_rows=verify_rows, residents=len(self.s.running),
+            draft_width=self._delivery_draft_width, at_ns=time.monotonic_ns())))
+
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
@@ -2856,6 +2874,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._cap_pressured_delivery_prefill and not self._adapt_delivery_prefill_rows:
             raise ValueError("Pressure delivery cap requires actual Draft width feedback")
         self._last_pressure_cap_head = None
+        self._idle_target_delivery_prefill = is_enabled("CDB_AV_IDLE_TARGET_DELIVERY_PREFILL")
+        if self._idle_target_delivery_prefill and not self._cap_pressured_delivery_prefill:
+            raise ValueError("Idle-row admission requires the adaptive delivery cap")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
