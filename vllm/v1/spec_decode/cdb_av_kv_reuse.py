@@ -2286,6 +2286,61 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_progress_request_id = rid
         return True
 
+    def _settled_ready_witness(self, receiver, free, claims, pin):
+        """Preserve accepted cache when measured service supports a Ready witness."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
+
+        deadline = getattr(self, "_draft_deadline", None)
+        if (not getattr(self, "_settled_alternate_witness", False)
+                or pin is None or pin in self.ready or deadline is None
+                or not deadline.target_cycle_s or not deadline.target_s
+                or not deadline.draft_step_s):
+            return None
+        now = time.monotonic()
+        old = self.s.requests[pin]
+        delivery = deadline.last_delivery.get(pin)
+        if delivery is None or now - delivery[0] + deadline.target_cycle_s > deadline.budget_s * delivery[1]:
+            return None
+
+        def estimate(request):
+            history = deadline.service.get(request.request_id)
+            remaining = request.max_tokens - request.num_output_tokens
+            if history is None or history[0] < 4 or remaining <= 0:
+                return None
+            calls, draft_steps, outputs = history
+            return remaining * (calls * deadline.target_s + draft_steps * deadline.draft_step_s) / outputs
+
+        current = {claim.request_id: claim for claim in claims}
+        old_cost = estimate(old)
+        if old_cost is None:
+            return None
+
+        # After rejection/EOS have settled, a published Ready row can take
+        # over without waiting for the borrower to finish its next Draft.
+        choices = []
+        for rid in (self.ready.keys() & current.keys()) - {receiver.request_id}:
+            request = self.s.requests[rid]
+            if (request.status != RequestStatus.RUNNING or request.is_finished()
+                    or rid in self._verify_cache_debt or request.num_output_placeholders
+                    or request.has_encoder_inputs):
+                continue
+            claim = current[rid]
+            work = len(self.ready[rid]["tokens"]) + 1
+            if (request.num_computed_tokens + work > claim.target * self.block_size
+                    or work > self.s.max_num_scheduled_tokens):
+                continue
+            cost = estimate(request)
+            if cost is not None and cost + deadline.target_cycle_s < old_cost:
+                choices.append((cost, -claim.target, rid))
+        for cost, _, rid in sorted(choices):
+            if progress_sequence(*free, claims, margin=0, progress=rid) is not None:
+                self._kv_progress_request_id = rid
+                logger.info("[CDB_SETTLED_READY_WITNESS] %s", json.dumps(dict(
+                    previous=pin, witness=rid, kept_for=receiver.request_id, free=free,
+                    remaining_cost=cost, previous_cost=old_cost, at_ns=time.monotonic_ns())))
+                return rid
+        return None
+
     def settle_temporary_verify_page(self, verify_ids=()):
         """Settle after rejection and all normal Target finish releases."""
         if getattr(self, "_settled_verify_admission", False):
@@ -2326,6 +2381,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 keep = rejected_donor is not None
             if (valid > retain and not keep and getattr(self, "_exact_reclaim_deficit", False)
                     and self._prefer_settled_verify_finisher(request, verify_ids, free, claims, pin)):
+                keep = True
+                previous_progress = pin
+            if valid > retain and not keep and self._settled_ready_witness(request, free, claims, pin):
                 keep = True
                 previous_progress = pin
             if not keep:
@@ -2694,6 +2752,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
+        self._settled_alternate_witness = is_enabled("CDB_AV_SETTLED_ALTERNATE_WITNESS")
+        if self._settled_alternate_witness and (
+                not self._exact_reclaim_deficit or self._draft_deadline is None
+                or self._draft_deadline.objective == "deadline"):
+            raise ValueError("Alternate settled witness requires exact reclaim and measured service")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")

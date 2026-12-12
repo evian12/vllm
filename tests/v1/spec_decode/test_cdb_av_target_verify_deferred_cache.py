@@ -400,3 +400,47 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize(("barrier", "expected"), [
+    (None, "alternate"), ("due", "pin"), ("debt", "pin"), ("draft", "pin"),
+    ("target", "pin"), ("rejected", "pin"), ("slower", "pin"),
+])
+def test_settled_alternate_ready_witness_preserves_actual_accepted_writes(monkeypatch, barrier, expected):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = q._settled_alternate_witness = True
+    q._target_page_wait = {}
+    q._draft_deadline = deadline = DraftDeadline("shadow", .040, objective="joint")
+    deadline.target_s, deadline.target_cycle_s, deadline.draft_step_s = .010, .030, .004
+    deadline.last_delivery["pin"] = (.8 if barrier == "due" else .990, 2)
+    deadline.service = {"pin": (8, 60, 40), "alternate": (8, 52, 40)}
+    monkeypatch.setattr("time.monotonic", lambda: 1.)
+    q.s.requests["pin"] = NS(request_id="pin", max_tokens=100, num_output_tokens=10)
+    q.s.requests["alternate"] = NS(
+        request_id="alternate", max_tokens=100, num_output_tokens=0 if barrier == "slower" else 70,
+        num_computed_tokens=47 if barrier == "target" else 40,
+        num_output_placeholders=0, has_encoder_inputs=False, status=RequestStatus.RUNNING,
+        is_finished=lambda: False)
+    q.ready["alternate"] = {"tokens": [1]}
+    if barrier == "debt":
+        q._verify_cache_debt["alternate"] = 1
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 12, 1, 13, 1), KVClaim("row", len(owned), 1, 5, 1),
+        KVClaim("alternate", 3, 1, 3, 19 if barrier == "draft" else 1),
+    ]
+    if barrier == "draft":
+        q._model_domain_pool = NS(get_num_free_blocks=lambda: 17)
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    assert q.admit_temporary_verify_page(row, 8, {"other": [1]})
+    owned.extend(pool.get_new_blocks(1))
+    row.num_computed_tokens = 48 if barrier == "rejected" else 49
+    row.num_tokens = row.num_computed_tokens + 1
+    q.settle_temporary_verify_page(("other", "row"))
+
+    assert q._kv_progress_request_id == expected
+    assert len(owned) == (4 if expected == "alternate" else 3)
+    assert q.rpc.called is (expected == "pin")
+    assert q._verify_cache_debt.get("row", 0) == int(expected == "pin" and barrier != "rejected")
