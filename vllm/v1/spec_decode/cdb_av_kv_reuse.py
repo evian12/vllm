@@ -1198,6 +1198,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 else ready_rank.get(req.request_id, len(ready_rank))))
             return tuple(ready_ids)
 
+        if len(ready_ids) > capacity and getattr(self, "_verify_order", None):
+            owed = self._deferred_turns()
+            if owed.keys() & self.ready.keys():
+                now = time.monotonic()
+                ready_ids = sorted(ready_ids, key=lambda rid: (
+                    now - self.ready[rid]["ready_at"] < self._online_ready_wait,
+                    owed.get(rid, len(owed))))
         selected = select_progress_ready(
             running_ids, ready_ids, occupied, capacity,
             costs={rid: len(record['tokens']) + 1 + self.target_rebuild_inputs(rid, record)
@@ -3130,8 +3137,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.s.running.sort(key=lambda request: order[request.request_id])
         return super().begin_target_schedule(token_budget)
 
+    def _deferred_turns(self):
+        """Earliest confirmed displacement first, only until the peer is verified."""
+        return {pair[2]: i for i, pair in enumerate(
+            p for p in self._verify_order if p[3] is not None and p[4] is None
+            and p[2] in self._mixed_prefill_awaiting_verify)}
+
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()
+        self.__dict__.pop("_draft_turn_offer", None)
         if self.safe_kv_enabled:
             order = self._safe_kv_order()
             first = self.__dict__.pop("_prefill_draft_priority", None)
@@ -3142,6 +3156,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 requests.sort(key=lambda request: (
                     request.request_id != pin, request.request_id != first,
                     order[request.request_id]))
+            limit = getattr(self, "_cdb_admit_limit", None)
+            if (getattr(self, "_verify_order", None) and self.draft_wait_enabled
+                    and limit and limit < len(requests)):
+                owed = self._deferred_turns()
+                # Do not fund the exchange by stealing pages or splitting
+                # a prompt. Only move an already backed, short continuation.
+                for req in requests[limit:]:
+                    rid = req.request_id
+                    if rid in owed and self._continuation_inputs(rid) not in (1, 2):
+                        del owed[rid]
+                if owed:
+                    before = {r.request_id for r in requests[:limit]}
+                    requests.sort(key=lambda r: (
+                        r.request_id != pin, r.request_id != first,
+                        owed.get(r.request_id, len(self._verify_order))))
+                    moved = [r.request_id for r in requests[:limit] if r.request_id not in before]
+                    if moved:
+                        self._draft_turn_offer = moved
         return requests
 
     def _continuation_quote(self, rid, now, ready):
@@ -5438,6 +5470,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     f'Incomplete Worker Prepare acknowledgement: expected={expected}, '
                     f'prepared={result.get("prepared")}'
                 )
+            turns = self.__dict__.pop("_draft_turn_offer", None)
+            if turns and expected:
+                for rid in turns:
+                    if rid in expected:
+                        logger.info("[CDB_DEFERRED_PREPARE_ACK] %s", json.dumps(dict(
+                            id=rid, window=self.window, epoch=self.target_epoch, at=time.time())))
             if expected and getattr(self, "_mixed_prefill_first", None):
                 stamp = time.monotonic()
                 for rid in expected:

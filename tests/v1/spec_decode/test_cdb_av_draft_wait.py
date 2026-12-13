@@ -495,3 +495,55 @@ def test_admission_prices_actual_service_and_queue(case):
         assert quote["peer_pace"]["slack"] == pytest.approx(.51)
         assert quote["output"] < quote["cost"]
         assert not q._mixed_prefill_awaiting_verify
+
+
+@pytest.mark.parametrize("case", [
+    "owed", "not_verified", "already_served", "unprotected", "next_page",
+    "large_rebuild", "pinned", "first", "no_contention", "cancelled",
+])
+def test_deferred_turn_follows_execution_and_keeps_first_rights(queue, case):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.__dict__.update(queue.__dict__)
+    q._kv_reservation_policy = "domain_refill"
+    q._safe_kv_order = lambda: {"normal": 0, "owed": 1}
+    q._kv_progress_request_id = "normal" if case == "pinned" else None
+    if case == "first":
+        q._prefill_draft_priority = "normal"
+    q.refresh_draft_wait = lambda: None
+    q.draft_wait = {k: dict(request=Request(k)) for k in ("normal", "owed")}
+    q._mixed_prefill_awaiting_verify = set() if case == "unprotected" else {"owed"}
+    q._verify_order = [[3, "lead", "owed", None if case == "not_verified" else 17,
+                        16 if case == "already_served" else None]]
+    q._cdb_admit_limit = 2 if case == "no_contention" else 1
+    q._continuation_inputs = lambda rid: {"next_page": None, "large_rebuild": 25}.get(case, 2)
+    if case == "cancelled":
+        del q.draft_wait["owed"]
+    rows = q.draft_plan_requests()
+    assert rows[0].request_id == ("owed" if case == "owed" else "normal")
+    assert bool(getattr(q, "_draft_turn_offer", None)) == (case == "owed")
+    assert q.s.kv_cache_manager.block_pool.allocations == []
+
+
+@pytest.mark.parametrize("case", ["owed", "expired", "pinned", "unconfirmed", "released"])
+def test_verify_repayment_retains_urgent_or_already_funded_rows(queue, monkeypatch, case):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 20.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.__dict__.update(queue.__dict__)
+    q._kv_reservation_policy = "domain_refill"
+    q._online_ready_wait = .05
+    q._mixed_prefill_awaiting_verify = {"e"}
+    q._verify_order = [[8, "lead", "e", None if case == "unconfirmed" else 17, None]]
+    q._kv_progress_request_id = "d" if case == "pinned" else None
+    q.ready = {k: dict(tokens=[1], ready_at=19.99) for k in "abcde"}
+    if case == "expired":
+        for k in "abcd":
+            q.ready[k]["ready_at"] = 19.9
+    if case == "released":
+        q._target_released_batch = tuple("abcd"), "a", 19.998
+    selected = q.select_target_ready(list(q.ready), list(q.ready), set(), 128)
+    assert len(selected) == 4
+    assert ("e" in selected) == (case in ("owed", "pinned"))
+    if case == "pinned":
+        assert selected[0] == "d"
