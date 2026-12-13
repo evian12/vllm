@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 import os
 import socket
 import time
@@ -641,12 +642,16 @@ class AsyncLLM(EngineClient):
         logger_manager = self.logger_manager
         input_processor = self.input_processor
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        trace_first = os.getenv("CDB_AV_FIRST_STREAM_TRACE") == "1"
 
         async def output_handler():
             try:
                 while True:
                     # 1) Pull EngineCoreOutputs from the EngineCore.
                     outputs = await engine_core.get_output_async()
+                    if trace_first:
+                        received_wall = time.time()
+                        first = outputs.first_stream_requests()
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (
@@ -677,6 +682,8 @@ class AsyncLLM(EngineClient):
                                 processed_outputs.reqs_to_abort
                             )
 
+                    if trace_first and first:
+                        processed_wall = time.time()
                     output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
                     # 4) Logging.
@@ -688,6 +695,16 @@ class AsyncLLM(EngineClient):
                             scheduler_stats=outputs.scheduler_stats,
                             iteration_stats=iteration_stats,
                             mm_cache_stats=input_processor.stat_mm_cache(),
+                        )
+                    if trace_first and first:
+                        logger.info(
+                            "[CDB_FIRST_STREAM_API] %s",
+                            json.dumps(dict(
+                                requests=first,
+                                engine_timestamp=outputs.timestamp,
+                                received_wall=received_wall,
+                                processed_wall=processed_wall,
+                            )),
                         )
             except Exception as e:
                 logger.exception("AsyncLLM output_handler failed.")

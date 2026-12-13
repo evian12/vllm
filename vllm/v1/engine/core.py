@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import os
 import queue
 import signal
@@ -1506,9 +1507,12 @@ class EngineCoreProc(EngineCore):
                 else None
             )
             max_reuse_bufs = len(sockets) + 1
+            trace_first = os.getenv("CDB_AV_FIRST_STREAM_TRACE") == "1"
 
             while True:
                 output = self.output_queue.get()
+                if trace_first:
+                    dequeued_at = time.monotonic()
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
                         socket.send(output)
@@ -1524,15 +1528,31 @@ class EngineCoreProc(EngineCore):
                     coord_socket.send_multipart(encoder.encode(outputs))
                     continue
 
+                first = outputs.first_stream_requests() if trace_first else ()
                 # Reclaim buffers that zmq is finished with.
                 while pending and pending[-1][0].done:
                     reuse_buffers.append(pending.pop()[2])
 
                 buffer = reuse_buffers.pop() if reuse_buffers else bytearray()
                 buffers = encoder.encode_into(outputs, buffer)
+                if first:
+                    send_started = time.monotonic()
+                    send_wall = time.time()
                 tracker = sockets[client_index].send_multipart(
                     buffers, copy=False, track=True
                 )
+                if first:
+                    logger.info(
+                        "[CDB_FIRST_STREAM_SENDER] %s",
+                        json.dumps(dict(
+                            requests=first,
+                            engine_timestamp=outputs.timestamp,
+                            engine_to_dequeue_s=dequeued_at - outputs.timestamp,
+                            prepare_send_s=send_started - dequeued_at,
+                            send_call_s=time.monotonic() - send_started,
+                            send_wall=send_wall,
+                        )),
+                    )
                 if not tracker.done:
                     ref = outputs if len(buffers) > 1 else None
                     pending.appendleft((tracker, ref, buffer))
