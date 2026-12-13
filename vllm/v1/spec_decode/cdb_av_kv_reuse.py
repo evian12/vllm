@@ -86,7 +86,10 @@ class ReuseDraftSession(PersistentDraftSession):
             self.policy == 'hf_confidence'
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
-        self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._draft_boundary_delivery = (
+            os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+            or os.getenv("CDB_AV_STREAM_TPOT_COHORT") == "1"
+        )
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
@@ -3859,6 +3862,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                        or self._stream_tpot_peer_near_ready(status, history)):
             return False
         due = {rid: slack for rid, slack in due.items() if rid in planned}
+        if (cohort and due and max(due.values()) < 0
+                and status.get("delivery_active")
+                and self._observe_draft_boundary_delivery(status, None, quote_only=True)):
+            emit("p2_stream_tpot_backed_draft_value", window=self.window, step=self._p3_steps)
+            return False
         if due:
             self._stream_tpot_ticket = due
         return bool(due)
@@ -4318,8 +4326,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 projected_tok_s=choice.tokens_per_s if choice else None,
                 at_ns=time.monotonic_ns())))
 
-    def _observe_draft_boundary_delivery(self, status, reason):
-        """Price the next phase using the just-acknowledged Draft step."""
+    def _observe_draft_boundary_delivery(self, status, reason, *, quote_only=False):
+        """Price existing Draft work from the last Worker acknowledgement."""
         from vllm.v1.spec_decode.cdb_av_draft_deadline import (
             DraftDelivery, prefer_draft, projected_tokens,
         )
@@ -4366,7 +4374,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if observed is None or progress[rid] >= cap:
                 continue
             steps = max(1, min(observed[1], cap) - progress[rid])
-            if status["remaining_steps"] is not None and steps > status["remaining_steps"]:
+            if ((quote_only and steps != 1)
+                    or (status["remaining_steps"] is not None and steps > status["remaining_steps"])):
                 continue
             k = progress[rid] + steps
             end = request.num_tokens + k
@@ -4386,6 +4395,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                               deliveries=deliveries, current_rows=len(planned),
                               target_seconds_by_rows=history.target_seconds_by_rows,
                               spare_verify_tokens=budget)
+        if quote_only:
+            return choice
         self._draft_delivery_priced = self.window, self._p3_steps
         logger.info("[CDB_DRAFT_BOUNDARY_DELIVERY_SHADOW] %s", json.dumps(dict(
             window=self.window, step=self._p3_steps, target=planned,

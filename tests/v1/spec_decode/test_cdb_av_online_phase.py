@@ -367,3 +367,51 @@ def test_tpot_cohort_admits_overdue_flow_in_wide_batch_and_protects_funded_peer(
     assert q._stream_tpot_due(status, []) is fires
     if fires:
         assert q._stream_tpot_ticket == {"due": pytest.approx(-.018)}
+
+
+@pytest.mark.parametrize(("third_row_cost", "first_commit", "peer_pages", "previous_k", "fires"), [
+    (.011, .80, 3, 2, False),
+    (.018, .80, 3, 2, True),
+    (.011, .832, 3, 2, True),
+    (.011, .80, 1, 2, True),
+    (.011, .80, 3, 3, True),
+])
+def test_overdue_verify_yields_only_to_a_profitable_backed_draft_step(
+        monkeypatch, third_row_cost, first_commit, peer_pages, previous_k, fires):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.spec_decode import cdb_av_kv_reuse
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    ids = ("due", "other", "peer")
+    requests = {rid: NS(request_id=rid, num_output_tokens=14,
+                        num_tokens=22, num_computed_tokens=21, max_tokens=30)
+                for rid in ids}
+    q = cdb_av_kv_reuse.ReuseDraftQueue.__new__(cdb_av_kv_reuse.ReuseDraftQueue)
+    q.s = NS(running=list(requests.values()), requests=requests, waiting=[],
+             max_num_running_reqs=4, max_num_scheduled_tokens=1024,
+             max_model_len=4096,
+             kv_cache_manager=NS(get_block_ids=lambda rid: [list(range(3))]))
+    q.window, q._p3_steps = 4, 1
+    q.ready, q.leases = {}, {"peer": list(range(peer_pages))}
+    q.block_size, q.max_k = 16, 8
+    q._stream_tpot_phase, q._online_ready_wait = .012, .025
+    q._stream_tpot_cohort = True
+    q._stream_first_commit = {"due": first_commit, "other": .90, "peer": .98}
+    q._online_ready_since = {"due": .99, "other": .99}
+    q._draft_deadline = history = DraftDeadline("shadow", .04, objective="joint")
+    history.service = {"due": (4, 8, 8), "other": (4, 8, 8), "peer": (4, 8, 12)}
+    history.last_commit["peer"] = (.99, previous_k)
+    history.target_s, history.draft_step_s = .010, .004
+    history.target_seconds_by_rows = {2: .010, 3: third_row_cost}
+    q._durable_verify_batch = lambda *args, **kwargs: ["due", "other"]
+    q.target_rebuild_inputs = lambda *args: 0
+    status = {"active_req_ids": ["peer"], "ready_req_ids": ["due", "other"],
+              "progress": {"due": 2, "other": 2, "peer": 1},
+              "delivery_active": {"peer": (8, 22)}, "remaining_steps": 3}
+    observed = []
+    monkeypatch.setattr("time.monotonic", lambda: 1.)
+    monkeypatch.setattr(cdb_av_kv_reuse, "emit", lambda event, **_: observed.append(event))
+    assert q._stream_tpot_due(status, []) is fires
+    assert hasattr(q, "_stream_tpot_ticket") is fires
+    assert observed == ([] if fires else ["p2_stream_tpot_backed_draft_value"])
