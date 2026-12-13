@@ -1051,6 +1051,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_kv_progress import select_progress_ready
 
         capacity = self.s.max_num_running_reqs
+        self.__dict__.pop("_continuation_target", None)
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
@@ -1112,6 +1113,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 mixed = self._offer_earlier_mixed_prefill(selected, occupied, token_budget)
                 if mixed:
                     return mixed
+        if (getattr(self, "_mixed_prefill_first", None)
+                and len(selected) == capacity and len(ready_ids) > capacity):
+            waiting = [rid for rid in ready_ids if rid in running_ids and rid not in selected]
+            quote = self._continuation_swap(selected, waiting, ready=True)
+            if quote:
+                revised = tuple(quote["id"] if rid == quote["displaced"] else rid for rid in selected)
+                if set(self._durable_verify_batch(revised, token_budget)) == set(revised):
+                    self._continuation_target = quote, revised
+                    return revised
         return selected
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
@@ -2631,6 +2641,99 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     order[request.request_id]))
         return requests
 
+    def _continuation_quote(self, rid, now, ready):
+        """Price the next delivery from completed per-stream observations."""
+        request = self.s.requests[rid]
+        remaining = request.max_tokens - request.num_output_tokens
+        service = self._draft_deadline.service.get(rid)
+        if not service or not service[0] or remaining <= 0:
+            return None
+        if ready:
+            from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+            output = projected_tokens(service, len(self.ready[rid]["tokens"]), remaining)
+            if not output:
+                return None
+        else:
+            output = min(remaining, service[2] / service[0])
+        state = self._mixed_prefill_first.get(rid)
+        if state is None:
+            return output, float("inf"), 0., 0.
+        first, budget, samples = state
+        if len(samples) < 2:
+            return None
+        start, old = samples[0]
+        end, new = samples[-1]
+        if end <= start or new <= old or new != request.num_output_tokens:
+            return None
+        interval = (end - start) / (len(samples) - 1)
+        tail = remaining * (end - start) / (new - old)
+        slack = (request.max_tokens - 1) * budget - (now - first) - tail
+        return output, slack, interval, now - end
+
+    def _continuation_swap(self, selected, waiting, *, ready):
+        """One equal-width exchange. Keep the pinned and already deferred rows."""
+        cycle = self._draft_deadline.target_cycle_s
+        if not cycle:
+            return None
+        now = time.monotonic()
+        offers = []
+        for rid in waiting:
+            if rid not in self._mixed_prefill_first:
+                continue
+            quote = self._continuation_quote(rid, now, ready)
+            if quote is None:
+                continue
+            output, slack, interval, age = quote
+            if age >= interval and slack < 0:
+                offers.append((rid, output, slack, age))
+        if not offers:
+            return None
+        best = None
+        for peer in reversed(selected):
+            req = self.s.requests[peer]
+            if (peer == getattr(self, "_kv_progress_request_id", None)
+                    or peer in self._mixed_prefill_awaiting_verify
+                    or req.max_tokens - req.num_output_tokens <= self.max_k + 1
+                    or (ready and now + cycle - self.ready[peer]["ready_at"] > self._online_ready_wait)):
+                continue
+            quote = self._continuation_quote(peer, now, ready)
+            if quote is None:
+                continue
+            cost, room, interval, _ = quote
+            if room < max(cycle, interval):
+                continue
+            for rid, output, slack, age in offers:
+                if output < cost:
+                    continue
+                if not ready:
+                    # Compare confirmed Draft inputs, including a previously
+                    # trimmed suffix. No K lookahead is needed for on-demand KV.
+                    first = self._continuation_inputs(rid)
+                    other = self._continuation_inputs(peer)
+                    if first is None or other is None or first > other:
+                        continue
+                score = (output - cost, slack, age)
+                if best is None or score > best[0]:
+                    best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
+                                       slack=slack, age=age, window=self.window,
+                                       side="ready" if ready else "draft")
+        return best[1] if best else None
+
+    def _continuation_inputs(self, rid):
+        req = self.s.requests[rid]
+        commit = self.commits.get(rid)
+        if (not commit or not self._draft_on_demand
+                or req.num_tokens > self.block_size * len(self.cached_leases.get(rid, ()))):
+            return None
+        valid = len(commit["old_prefix"]) + min(commit["accepted"], len(commit["drafts"]) - 1)
+        return req.num_tokens - min(valid, commit.get("kv_valid_upto", valid))
+
+    def _confirm_continuation(self, quote):
+        self._mixed_prefill_awaiting_verify.add(quote["displaced"])
+        logger.info("[CDB_CONTINUATION_EXECUTED] %s", json.dumps(dict(
+            **quote, at=time.time(), delivered=self.s.requests[quote["id"]].num_output_tokens,
+            peer_delivered=self.s.requests[quote["displaced"]].num_output_tokens)))
+
     def _first_delivery_order(self, requests):
         """Spend a waiting Draft slot only if another cycle risks the first delivery."""
         limit = self._cdb_admit_limit
@@ -2869,6 +2972,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_first = {}
             self._mixed_prefill_awaiting_verify = set()
             self._first_delivery_moves = {}
+            self._continuation_draft = {}
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3251,6 +3355,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     if getattr(self, "_mixed_prefill_budgets", ()):
                         self._mixed_prefill_first.pop(rid, None)
                         self._first_delivery_moves.pop(rid, None)
+                        self._continuation_draft.pop(rid, None)
                         self._mixed_prefill_awaiting_verify.discard(rid)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
@@ -3304,6 +3409,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_mixed_prefill_budgets", ()):
             tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
             prefill = tokens.keys() - verify.keys()
+            exchange = self.__dict__.pop("_continuation_target", None)
+            if exchange and exchange[0]["window"] == self.window and set(exchange[1]) == set(verify):
+                self._confirm_continuation(exchange[0])
             quote = self.__dict__.pop("_mixed_prefill_quote", None)
             self.__dict__.pop("_mixed_prefill_observation", None)
             if len(prefill) == 1 and verify:
@@ -3481,7 +3589,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
         previous = ordered
         ordered = self._first_delivery_order(previous)
-        if ordered is not previous:
+        exchange = None
+        limit = self._cdb_admit_limit
+        if (ordered is previous and getattr(self, "_mixed_prefill_first", None)
+                and self.draft_wait_enabled and limit and limit < len(ordered)):
+            ids = [req.request_id for req in ordered]
+            exchange = self._continuation_swap(ids[:limit], ids[limit:], ready=False)
+            if exchange:
+                ordered = list(previous)
+                i, j = ids.index(exchange["id"]), ids.index(exchange["displaced"])
+                ordered[i], ordered[j] = ordered[j], ordered[i]
+        if ordered is not previous and not exchange:
             slot = self._cdb_admit_limit - 1
             moved = ordered[slot].request_id
             displaced = previous[slot].request_id
@@ -3700,11 +3818,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     receiver=rid, position=req.num_tokens, window=self.window,
                     forward_inputs=prefill_cost, growth=extra, cap=cap)))
             planned_prefill_tokens+=prefill_cost
+        if exchange:
+            admitted = {plan["req_id"] for plan in plans}
+            if exchange["id"] in admitted and exchange["displaced"] not in admitted:
+                self._continuation_draft[exchange["id"]] = exchange
         if getattr(self, "_mixed_prefill_first", None):
             for plan in plans:
                 rid = plan["req_id"]
                 if rid in self._mixed_prefill_first and self.s.requests[rid].num_output_tokens == 1:
-                    shifted = (ordered is not previous and rid == moved
+                    shifted = (not exchange and ordered is not previous and rid == moved
                                and all(row["req_id"] != displaced for row in plans))
                     self._first_delivery_moves[rid] = displaced if shifted else None
         return plans
@@ -3713,6 +3835,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for rid in tuple(self._first_delivery_moves):
             if result["progress"].get(rid, 0) > 0:
                 displaced = self._first_delivery_moves.pop(rid)
+                if displaced is not None:
+                    self._mixed_prefill_awaiting_verify.add(displaced)
                 started = self._mixed_prefill_first[rid][0]
                 logger.info("[CDB_FIRST_DELIVERY_DRAFT] %s", json.dumps(dict(
                     id=rid, displaced=displaced, window=self.window, elapsed=time.monotonic() - started)))
@@ -4344,6 +4468,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and self._window_ready_trims):
             self._publish_window_ready_trims(result)
 
+        if operation == "step" and getattr(self, "_continuation_draft", None):
+            for rid in tuple(self._continuation_draft):
+                if result["progress"].get(rid, 0) > 0:
+                    self._confirm_continuation(self._continuation_draft.pop(rid))
         if operation == "step" and getattr(self, "_first_delivery_moves", None):
             self._observe_first_delivery_step(result)
         if (measure_step and not result.get("prefill_pending")

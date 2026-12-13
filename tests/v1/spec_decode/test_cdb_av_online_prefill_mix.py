@@ -267,6 +267,7 @@ def test_first_delivery_requires_worker_progress(monkeypatch):
     q = ReuseDraftQueue.__new__(ReuseDraftQueue)
     q.window = 2
     q._first_delivery_moves = {"head": "peer"}
+    q._mixed_prefill_awaiting_verify = set()
     q._mixed_prefill_first = {"head": (1., .02, [])}
     q._observe_first_delivery_step({"progress": {"head": 0, "peer": 3}})
     info.assert_not_called()
@@ -274,3 +275,63 @@ def test_first_delivery_requires_worker_progress(monkeypatch):
     q._observe_first_delivery_step({"progress": {"head": 2}})
     info.assert_called_once()
     assert not q._first_delivery_moves
+    assert q._mixed_prefill_awaiting_verify == {"peer"}
+
+
+@pytest.mark.parametrize("side", ["draft", "ready"])
+@pytest.mark.parametrize("case", [
+    "exchange", "protect", "pinned", "recent", "healthy", "terminal", "lower_yield",
+    "no_history", "pending", "needs_page", "trimmed", "ready_wait", "stale",
+])
+def test_continuation_exchange(monkeypatch, side, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    ids = ("old", "new")
+    rows = {rid: NS(request_id=rid, num_output_tokens=11, num_tokens=30, max_tokens=61) for rid in ids}
+    q.s = NS(requests=rows)
+    q.max_k, q.block_size, q.window = 8, 16, 3
+    q._draft_on_demand = True
+    q._online_ready_wait = .1
+    q.ready = {rid: dict(ready_at=9.98, tokens=[1, 2, 3]) for rid in ids}
+    q.cached_leases = {rid: [1, 2] for rid in ids}
+    q.commits = {rid: dict(old_prefix=[1]*28, drafts=[2, 3], accepted=1) for rid in ids}
+    q._draft_deadline = NS(target_cycle_s=.04, service={"old": (2, 6, 4), "new": (2, 6, 6)})
+    q._mixed_prefill_first = {"new": (9.58, .02, [(9.74, 6), (9.81, 8), (9.90, 11)])}
+    q._mixed_prefill_awaiting_verify = set()
+    if case == "recent":
+        q._mixed_prefill_first["new"] = (9.58, .02, [(9.83, 6), (9.98, 11)])
+    if case == "healthy":
+        q._mixed_prefill_first["new"] = (9.8, .04, [(9.83, 6), (9.90, 11)])
+    if case == "protect":
+        q._mixed_prefill_first["old"] = (9.7, .02, [(9.73, 6), (9.90, 11)])
+    if case == "pinned":
+        q._kv_progress_request_id = "old"
+    if case == "pending":
+        q._mixed_prefill_awaiting_verify.add("old")
+    if case == "lower_yield":
+        q._draft_deadline.service["old"] = (2, 6, 8)
+    if case == "no_history":
+        q._draft_deadline.service.clear()
+    if case == "terminal":
+        rows["old"].max_tokens = 20
+    if case == "needs_page":
+        q.cached_leases["new"].pop()
+    if case == "trimmed":
+        q.commits["new"]["kv_valid_upto"] = 16
+    if case == "ready_wait":
+        q.ready["old"]["ready_at"] = 9.9
+    if case == "stale":
+        rows["new"].num_output_tokens += 1
+    ready = side == "ready"
+    offer = q._continuation_swap(["old"], ["new"], ready=ready)
+    eligible = (case == "exchange" or (ready and case in ("needs_page", "trimmed"))
+                or (not ready and case == "ready_wait"))
+    assert bool(offer) == eligible
+    if eligible:
+        assert offer["id"] == "new" and offer["displaced"] == "old"
+        assert offer["side"] == side and offer["output"] >= offer["cost"]
+        assert not q._mixed_prefill_awaiting_verify
+        q._confirm_continuation(offer)
+        assert q._continuation_swap(["old"], ["new"], ready=ready) is None
