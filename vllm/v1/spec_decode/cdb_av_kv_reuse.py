@@ -1052,6 +1052,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         capacity = self.s.max_num_running_reqs
         self.__dict__.pop("_continuation_target", None)
         self.__dict__.pop("_retained_verify", None)
+        self.__dict__.pop("_cohort_offer", None)
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
@@ -1107,7 +1108,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return handoff
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity):
-            if self.online_prefill_fits(selected[:-1], occupied, token_budget):
+            if self.online_prefill_fits(selected[:-1], occupied, token_budget, displaced=selected[-1]):
                 if self._retain_delivery_batch(selected, token_budget):
                     return selected
                 return selected[:-1]
@@ -1187,7 +1188,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
              winner=winner, selected=handoff)
         return handoff
 
-    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False, earliest=None):
+    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False,
+                            earliest=None, displaced=None):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
         if not self.s.waiting or token_budget is None:
             return False
@@ -1214,7 +1216,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not self.target_allocation_fits_kv(
                 request, prompt_tokens, computed=0, lookahead=0,
                 require_complete_reservation=True):
-            return False
+            if (displaced is None or prompt_tokens != request.num_prompt_tokens
+                    or not getattr(self, "_mixed_prefill_budgets", None)
+                    or not getattr(self, "_coordinate_verify_recovery", False)
+                    or not getattr(self, "_exact_reclaim_deficit", False)
+                    or not getattr(self, "_preserve_prefill_kv_headroom", False)
+                    or getattr(self, "_settled_verify_admission", False)
+                    or getattr(self, "_prefill_draft_handoff", False)):
+                return False
+            return self._offer_cohort_prefill(request, verify, displaced)
         if not getattr(self, "_prefill_draft_handoff", False) or request.max_tokens <= 1:
             return True
         balanced = getattr(self, "_balanced_prefill_draft", False)
@@ -1235,6 +1245,86 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=request.request_id, verify=len(verify), supplied=supplied,
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
+
+    def _offer_cohort_prefill(self, head, verify, displaced):
+        """Compare serving now with waiting for the next resident to finish."""
+        from dataclasses import replace
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        history = self._draft_deadline
+        cycle = history.target_cycle_s
+        if (not cycle or displaced == self._kv_progress_request_id
+                or displaced in self._mixed_prefill_awaiting_verify):
+            return False
+        peer = self.s.requests[displaced]
+        if peer.max_tokens - peer.num_output_tokens <= len(self.ready[displaced]["tokens"]) + 1:
+            return False
+        age = time.time() - head.arrival_time
+        if age >= self._mixed_prefill_budgets[-1][0]:
+            return False
+        band = (head.num_prompt_tokens - 1) // 64
+        # Use this shape or the nearest observed longer prompt at the same width.
+        profiles = [(size, value) for (rows, size), (_, value) in self._mixed_prefill_cost.items()
+                    if rows == len(verify) and size >= band]
+        if not profiles:
+            return False
+        mixed = min(profiles)[1]
+        soon = age + mixed + (history.draft_step_s or 0.)
+        # Optimistically let each resident take part in every Target cycle.
+        # This estimates urgency only. No future release enters the KV ledger.
+        visits = []
+        for req in self.s.running:
+            calls, _, tokens = history.service.get(req.request_id, (0, 0, 0))
+            yield_per_call = tokens / calls if calls and tokens else self.max_k + 1
+            visits.append(max(1., (req.max_tokens - req.num_output_tokens) / yield_per_call))
+        later = soon + min(visits) * cycle
+        tier = next((t for t, _ in self._mixed_prefill_budgets if soon <= t < later), None)
+        if tier is None:
+            return False
+        now = time.monotonic()
+        pure = history.target_seconds_by_rows.get(len(verify) + 1, history.target_s)
+        if not pure:
+            return False
+        for rid in (*verify, displaced):
+            if rid not in self._mixed_prefill_first:
+                continue
+            quote = self._continuation_quote(rid, now, True)
+            delay = max(cycle, mixed) if rid == displaced else max(0., mixed - pure)
+            if quote is None or self._retention_margin(rid, now, quote[0], pure, delay):
+                return False
+
+        # Reserve nothing. Project this batch's exact Verify growth first, then
+        # the ordinary admission guard and one real first Draft input prefix.
+        free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        draft = self.draft_pool.get_num_free_blocks()
+        claims = self._safe_kv_claims(head)
+        growth = 0
+        for i, claim in enumerate(claims):
+            rid = claim.request_id
+            if rid not in verify:
+                continue
+            req, row = self.s.requests[rid], self.ready[rid]
+            end = req.num_computed_tokens + len(row["tokens"]) + 1 + self.target_rebuild_inputs(rid, row)
+            pages = max(claim.target, (end + self.block_size - 1) // self.block_size)
+            if end >= self.s.max_model_len or pages > claim.max_target:
+                return False
+            growth += pages - claim.target
+            claims[i] = replace(claim, target=pages)
+        if growth > free or not self._prefill_cohort_fits(head, claims, free - growth, draft):
+            return False
+        target_pages = (head.num_prompt_tokens + self.block_size - 1) // self.block_size
+        draft_pages = (head.num_prompt_tokens + self.block_size) // self.block_size
+        if progress_after_growth(free - growth, draft, claims, head.request_id,
+                                 target=target_pages, draft=draft_pages,
+                                 margin=self._kv_progress_margin(),
+                                 progress=self._live_progress_id(claims)) is None:
+            return False
+        self._cohort_offer = dict(head=head.request_id, displaced=displaced, verify=list(verify),
+                                  tier=tier, predicted_now=soon, predicted_after=later,
+                                  target_free=free, draft_free=draft, verify_growth=growth,
+                                  target_pages=target_pages, draft_pages=draft_pages, window=self.window)
+        return True
 
     def _retention_margin(self, key, now, output, pure, delay):
         """Protect a tier only if this batch choice changes its predicted outcome."""
@@ -3633,6 +3723,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
             prefill = tokens.keys() - verify.keys()
             self._record_retained_verify(verify, prefill)
+            offer = self.__dict__.pop("_cohort_offer", None)
+            if offer and offer["window"] == self.window:
+                matched = set(offer["verify"]) == set(verify) and prefill == {offer["head"]}
+                if matched:
+                    self._mixed_prefill_awaiting_verify.add(offer["displaced"])
+                logger.info("[CDB_COHORT_PREFILL] %s", json.dumps(dict(offer, matched=matched)))
             exchange = self.__dict__.pop("_continuation_target", None)
             if exchange and exchange[0]["window"] == self.window and set(exchange[1]) == set(verify):
                 self._confirm_continuation(exchange[0])

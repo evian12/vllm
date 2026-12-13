@@ -552,3 +552,81 @@ def test_retention_depends_on_actual_batch_time(age, first, delay, expected):
         tier, slack = margin
         assert tier == expected and slack == pytest.approx(.003)
         assert 0 <= slack < delay
+
+
+@pytest.mark.parametrize("case", [
+    "crossing", "draft_short", "target_short", "no_profile", "larger_profile",
+    "already_late", "can_wait", "deferred", "terminal", "protect_tier", "missed_both", "legacy",
+])
+def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.)
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
+                                 max_num_batched_tokens=64, max_model_len=512,
+                                 num_blocks=27 if case == "target_short" else 34,
+                                 skip_tokenizer_init=True)
+    scheduler.num_lookahead_tokens = 8
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s, q.window, q.block_size, q.max_k = scheduler, 1, 16, 8
+    q._online_mix_waiting_prefill = q.online_phase_enabled = True
+    q._online_prefill_wait = .1
+    q._kv_reservation_policy = "domain_refill"
+    q._coordinate_verify_recovery = q._preserve_prefill_kv_headroom = True
+    q._exact_reclaim_deficit = case != "legacy"
+    q._model_domain_pool = DraftDomainBlockPool(23 if case == "draft_short" else 35, False, 16)
+    q.leases, q.inflight, q.draft_wait, q._target_page_wait = {}, {}, {}, {}
+    q.cached_leases, q.ready = {}, {}
+    rows = create_requests(num_requests=4, num_tokens=8, max_tokens=128)
+    for idx, req in enumerate(rows):
+        count = 118 if not idx else 8
+        if idx == 3 and case == "terminal":
+            count = 125
+        scheduler.kv_cache_manager.allocate_slots(req, 7 + count)
+        req.append_output_token_ids([42] * count)
+        req.num_computed_tokens = 7 + count
+        req.spec_token_ids = [2, 3]
+        req.status = RequestStatus.RUNNING
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        q.cached_leases[req.request_id] = q.draft_pool.get_new_blocks((count + 22) // 16)
+        q.ready[req.request_id] = dict(tokens=[2, 3], ready_at=9.99)
+    head, = create_requests(num_requests=1, num_tokens=16, max_tokens=128, req_ids=["head"])
+    head.arrival_time = {"already_late": 7., "can_wait": 9.7}.get(case, 9.)
+    scheduler.add_request(head)
+    q._kv_progress_request_id = rows[0].request_id
+    q._mixed_prefill_budgets = ((1.2, .02), (1.8, .03), (2.4, .04))
+    q._mixed_prefill_cost = {} if case == "no_profile" else {
+        (3, int(case == "larger_profile")): (5, .020)}
+    q._mixed_prefill_first = {}
+    peer = rows[-1].request_id
+    q._mixed_prefill_awaiting_verify = {peer} if case == "deferred" else set()
+    q._draft_deadline = NS(target_cycle_s=.040, target_s=.015, draft_step_s=.004,
+                           service={r.request_id: (4, 8, 4) for r in rows},
+                           target_seconds_by_rows={4: .015})
+    if case in ("protect_tier", "missed_both"):
+        # One token now, 119 left at 20 ms. Pure costs 15 ms and the
+        # next Target cycle costs 40 ms. Budget is 127 * 20 ms.
+        first = 9.88 if case == "protect_tier" else 9.83
+        q._mixed_prefill_first[peer] = (first, .020, [(9.89, 4), (9.97, 8)])
+        assert 2.54 - (10. - first + .015 + 119 * .02) == pytest.approx(
+            .025 if case == "protect_tier" else -.025)
+    scheduler._cdb_p2 = q
+    assert not q.target_allocation_fits_kv(head, 16, computed=0, lookahead=0,
+                                          require_complete_reservation=True)
+    before = q.draft_pool.get_num_free_blocks()
+    batch = scheduler.schedule()
+    mixed = case in ("crossing", "larger_profile", "missed_both")
+    assert len(batch.num_scheduled_tokens) == 4
+    assert len(batch.scheduled_spec_decode_tokens) == (3 if mixed else 4)
+    assert ("head" in batch.num_scheduled_tokens) == mixed
+    assert rows[0].request_id in batch.scheduled_spec_decode_tokens
+    assert q.draft_pool.get_num_free_blocks() == before
+    if mixed:
+        assert q._cohort_offer["displaced"] == peer
+        assert q._cohort_offer["verify_growth"] == 2
+        assert q._cohort_offer["draft_pages"] == 2
+        assert q._cohort_offer["target_pages"] == 1
+        assert peer not in batch.scheduled_spec_decode_tokens
