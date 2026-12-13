@@ -817,3 +817,22 @@ def test_backed_prefill_protects_measured_delivery_across_frozen_tiers():
     assert not q._backed_prefill_preserves_delivery(100.)
     q._draft_deadline.service['0'] = (1, 4, 5)
     assert q._backed_prefill_preserves_delivery(100.)
+
+
+def test_backed_prefill_prices_expected_contention_in_each_physical_pool():
+    q, _, _, _, pool = make_queue()
+    q.s.running = [
+        NS(request_id=rid, num_tokens=64, num_output_tokens=100, max_tokens=106)
+        for rid in ('a', 'b')
+    ]
+    q.s.max_model_len = 256
+    q.s.kv_cache_manager.block_pool.get_num_free_blocks = Mock(return_value=5)
+    q._draft_deadline = NS(service={'a': (3, 15, 12), 'b': (3, 9, 6)})
+    q._safe_kv_claims = lambda: [KVClaim(r, 4, 4, 8, 8) for r in ('a', 'b')]
+    head = NS(request_id='head', num_tokens=32, num_output_tokens=0, max_tokens=100)
+    assert q._backed_prefill_kv_pressure(head, 5) == (0, 0)
+    assert q._backed_prefill_kv_pressure(head, 3) == (0, 2)
+    q.s.kv_cache_manager.block_pool.get_num_free_blocks.return_value = 4
+    assert q._backed_prefill_kv_pressure(head, 5) == (1, 0)
+    q._draft_deadline.service.clear()
+    assert q._backed_prefill_kv_pressure(head, 1) == (0, 0)

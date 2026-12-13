@@ -1159,9 +1159,45 @@ class ReuseDraftQueue(PersistentDraftQueue):
         free = self.draft_pool.get_num_free_blocks()
         if request.max_tokens == 1:
             return True
-        return (draft_pages <= free
-                and (not getattr(self, "_backed_draft_supply", False)
-                     or self._can_supply_another_first_draft(request, free)))
+        backed = (draft_pages <= free
+                  and (not getattr(self, "_backed_draft_supply", False)
+                       or self._can_supply_another_first_draft(request, free)))
+        if not backed or not getattr(self, "_price_backed_draft_kv", False):
+            return backed
+        target, draft = self._backed_prefill_kv_pressure(request, free)
+        self._backed_supply_kv_quotes += 1
+        self._backed_supply_kv_vetoes += bool(target or draft)
+        return not (target or draft)
+
+    def _backed_prefill_kv_pressure(self, request, draft_free):
+        """Quote extra resident pressure through the next expected natural page release."""
+        import math
+
+        service = self._draft_deadline.service
+        running = [row for row in self.s.running if row.num_output_tokens < row.max_tokens]
+        rates = {}
+        for row in running:
+            observed = service.get(row.request_id)
+            if observed is not None and observed[0] > 0:
+                rates[row.request_id] = observed[2] / observed[0]
+        if not rates:
+            return 0, 0
+        default_rate = sum(rates.values()) / len(rates)
+        rounds = min((row.max_tokens - row.num_output_tokens)
+                     / rates.get(row.request_id, default_rate) for row in running)
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        target_growth, draft_growth = 0, 0
+        for row in (*running, request):
+            rid = row.request_id
+            committed = min(row.max_tokens - row.num_output_tokens,
+                            math.ceil(rounds * rates.get(rid, default_rate)))
+            inputs = min(self.s.max_model_len, row.num_tokens + committed)
+            pages = (inputs + self.block_size - 1) // self.block_size
+            claim = claims.get(rid)
+            target_growth += max(0, pages - (claim.target if claim else 0))
+            draft_growth += max(0, pages - (claim.draft if claim else 0))
+        target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        return max(0, target_growth - target_free), max(0, draft_growth - draft_free)
 
     def _simple_tpot_deadline(self, rid, now, candidate_count=None):
         history = self._draft_deadline
@@ -3518,6 +3554,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Priced Draft supply requires backed Draft supply and delivery budgets")
         self._backed_supply_delivery_quotes = 0
         self._backed_supply_delivery_vetoes = 0
+        self._price_backed_draft_kv = is_enabled("CDB_AV_PRICE_BACKED_DRAFT_KV")
+        if self._price_backed_draft_kv and not (self._backed_draft_supply and composition):
+            raise ValueError("Priced Draft KV requires backed Draft supply and delivery history")
+        self._backed_supply_kv_quotes = 0
+        self._backed_supply_kv_vetoes = 0
         if self._physical_only_admission and not self._target_verify_host_escape:
             raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
