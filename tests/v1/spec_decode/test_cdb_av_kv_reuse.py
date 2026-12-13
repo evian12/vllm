@@ -207,3 +207,69 @@ def test_certified_reuse_rejects_same_length_mutation(where):
     assert count == 0
     assert reason == {"cached": "cached_input_lineage", "now": "commit_prefix",
                       "draft": "provenance", "old": "provenance"}[where]
+
+
+@pytest.mark.parametrize("length", [0, 1, 16, 2048, 4096])
+def test_scheduler_projection_leaves_worker_lineage_checks_intact(length):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import _PROJECTED_INPUTS
+
+    old = list(range(length))
+    for k in range(9):
+        drafts = list(range(5001, 5001 + k))
+        actual = old + drafts[:-1]
+        for accepted in range(k + 1):
+            generated = drafts[:accepted] + [6000]
+            cert = make_certificate(old, drafts, generated)
+            for current in [old + generated, old + generated + [6001], old + [99], []]:
+                assert reuse_span_diagnostic(_PROJECTED_INPUTS, current, old, drafts, cert) == (
+                    reuse_span_diagnostic(actual, current, old, drafts, cert))
+            if actual:
+                wrong = list(actual)
+                wrong[-1] += 1
+                assert reuse_span(wrong, old + generated, old, drafts, cert) == (
+                    0, "cached_input_lineage")
+            cert["source_fp"] = "wrong"
+            assert reuse_span_diagnostic(_PROJECTED_INPUTS, old + generated, old, drafts,
+                                         cert)[1] == "provenance"
+
+
+def test_cycle_service_partitions_nonempty_settlements(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode import cdb_av_kv_reuse as reuse
+
+    fake = SimpleNamespace(monotonic_ns=lambda: now, time=lambda: now / 1e9)
+    log = Mock()
+    monkeypatch.setattr(reuse, "time", fake)
+    monkeypatch.setattr(reuse, "logger", log)
+    meter = reuse._CycleService()
+    verify = SimpleNamespace(total_num_scheduled_tokens=4, scheduled_spec_decode_tokens={"r": [1, 2, 3]},
+                             num_scheduled_tokens={"r": 4})
+    empty = SimpleNamespace(total_num_scheduled_tokens=0)
+    mixed = SimpleNamespace(total_num_scheduled_tokens=6, scheduled_spec_decode_tokens={"r": [1, 2, 3]},
+                            num_scheduled_tokens={"r": 4, "p": 2})
+    meter.scheduled = 0
+    now = 1
+    meter.dispatch(verify)
+    now = 10
+    meter.settle(now)
+    for i in range(128):
+        start = now
+        now += 4
+        meter.charge("step", start)
+        meter.scheduled = now
+        now += 1
+        meter.dispatch(empty)
+        meter.scheduled = now
+        now += 2
+        meter.dispatch(verify if i else mixed)
+        now += 8
+        meter.settle(now)
+    log.info.assert_called_once()
+    record = json.loads(log.info.call_args.args[1])
+    assert record["counts"] == {"target": 128, "target_plan": 256, "step": 128}
+    assert record["spans_ns"] == {"target": 1024, "target_plan": 384, "step": 512}
+    assert record["remaining_ns"] == 0 and record["elapsed_ns"] == 1920
+    assert record["shapes"]["prefill_ns"] == 8 and record["shapes"]["verify_1"] == 127
+    assert not meter.totals and not meter.counts and not meter.groups

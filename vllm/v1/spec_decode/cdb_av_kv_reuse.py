@@ -32,6 +32,11 @@ def _page_counts_claim(rid, target, draft, end, target_extra, k, limit, block):
                    (min(end + k, limit) + block - 1) // block)
 
 
+# Scheduler plans have no Worker input buffer. This private marker denotes
+# the length of old_prefix + drafts[:-1] only, never an observed KV lineage.
+_PROJECTED_INPUTS = object()
+
+
 def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate):
     """Return reusable input count, stable fallback reason, and diagnostic detail."""
     if (
@@ -67,6 +72,8 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
 
     # The final predicted candidate has no KV unless separately forwarded.
     # Only inputs actually forwarded by Draft can be reused.
+    if cached_inputs is _PROJECTED_INPUTS:
+        return len(old_prefix) + min(accepted, max(0, len(drafts) - 1)), None, None
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
@@ -987,6 +994,52 @@ class ReuseDraftSession(PersistentDraftSession):
             self.cached.pop(rid, None)
 
         return result
+
+class _CycleService:
+    """Partition elapsed host time between nonempty Target settlements."""
+
+    def __init__(self):
+        self.began = self.scheduled = self.dispatched = None
+        self.totals = Counter()
+        self.counts = Counter()
+        self.groups = Counter()
+
+    def charge(self, key, started):
+        self.totals[key] += time.monotonic_ns() - started
+        self.counts[key] += 1
+
+    def dispatch(self, output):
+        if self.scheduled is None:
+            return
+        self.charge("target_plan", self.scheduled)
+        self.scheduled = None
+        if output.total_num_scheduled_tokens:
+            rows = len(output.scheduled_spec_decode_tokens)
+            self.shape = f"verify_{rows}" if rows == len(output.num_scheduled_tokens) else "prefill"
+            self.dispatched = time.monotonic_ns()
+
+    def settle(self, now):
+        if self.dispatched is None:
+            return
+        duration = now - self.dispatched
+        self.totals["target"] += duration
+        self.dispatched = None
+        self.counts["target"] += 1
+        self.groups[self.shape] += 1
+        self.groups[self.shape + "_ns"] += duration
+        if self.began is None or self.counts["target"] == 128:
+            wall = time.time()
+            if self.began is not None:
+                elapsed = now - self.began
+                logger.info("[CDB_CYCLE_SERVICE] %s", json.dumps(dict(
+                    start=self.wall, end=wall, elapsed_ns=elapsed,
+                    remaining_ns=elapsed - sum(self.totals.values()),
+                    spans_ns=self.totals, counts=self.counts, shapes=self.groups)))
+            self.wall, self.began = wall, now
+            self.totals.clear()
+            self.counts.clear()
+            self.groups.clear()
+
 
 class ReuseDraftQueue(PersistentDraftQueue):
     @property
@@ -2763,6 +2816,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def note_target_pages_available(self, free_before):
         self._target_forward_settled_ns = time.monotonic_ns()
+        if meter := getattr(self, "_cycle_service", None):
+            meter.settle(self._target_forward_settled_ns)
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         # A new finisher or a shorter remaining claim can make an existing
         # page usable without increasing the free count. Retry after settlement
@@ -3129,6 +3184,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin=self._kv_progress_margin()) is not None
 
     def begin_target_schedule(self, token_budget=None):
+        if meter := getattr(self, "_cycle_service", None):
+            meter.scheduled = time.monotonic_ns()
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests
@@ -3828,6 +3885,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_awaiting_verify = set()
             self._first_delivery_moves = {}
             self._continuation_draft = {}
+            if self._coordinate_verify_recovery:
+                self._cycle_service = _CycleService()
             self._verified_depths = {}
             self._verify_order = []
             self._best_delivery_pace = {}
@@ -4190,6 +4249,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 released=released, draft_free=self.draft_pool.get_num_free_blocks())))
 
     def reconcile(self):
+        meter = getattr(self, "_cycle_service", None)
+        measure = meter and meter.scheduled is None and meter.dispatched is None
+        if measure:
+            started = time.monotonic_ns()
         super().reconcile()
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
@@ -4246,6 +4309,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 other = head if quote["verify_first"] else quote["extra"]
                 if other not in self.s.requests:
                     del self._target_orders_pending[head]
+
+        if measure:
+            meter.charge("reconcile", started)
 
     def finish_window(self):
         super().finish_window()
@@ -4382,6 +4448,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     sum(tokens[r] for r in prefill), time.monotonic())
             if ordered:
                 self._record_target_order_dispatch(verify, prefill)
+        if meter := getattr(self, "_cycle_service", None):
+            meter.dispatch(output)
         # The parent just validated a STRICT superset of these same pages,
         # including audit/replay/pending owners, refcounts and null blocks.
         # This is same-call reuse only: the parent still runs on EVERY call.
@@ -4501,6 +4569,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.pending_allocations.append(list(blocks))
 
     def plans(self):
+        meter = getattr(self, "_cycle_service", None)
+        if meter:
+            started = time.monotonic_ns()
+        result = self._plan_rows()
+        if meter:
+            meter.charge("draft_plan" if result else "empty_plan", started)
+        return result
+
+    def _plan_rows(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
         if not requests:
@@ -4591,7 +4668,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if commit is not None:
                 old_prefix, drafts = commit["old_prefix"], commit["drafts"]
                 reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
-                    old_prefix + drafts[:-1], prefix, old_prefix, drafts, commit,
+                    _PROJECTED_INPUTS, prefix, old_prefix, drafts, commit,
                 )
                 reuse_start = min(reuse_start, commit.get('kv_valid_upto', reuse_start))
             else:
@@ -4810,6 +4887,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 candidates.append((rid, position, count))
             else:
                 backed_peer = True
+        if not candidates:
+            return []
         candidates.sort(key=lambda item: item[0] != pin)
         same_window = (backed_peer and getattr(self, "_same_window_ready_funding", False)
                        and bool(self._window_ready_offers()))
@@ -5407,7 +5486,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         priced = getattr(self, "_priced_prefill_draft", False)
         measure_prepare = operation == "prepare" and (priced or getattr(self, "_mixed_prefill_first", None))
         started = time.monotonic() if measure_step or measure_prepare else 0
+        meter = getattr(self, "_cycle_service", None)
+        timed = meter and operation in ("step", "open", "prepare", "boundary")
+        if timed:
+            rpc_start = time.monotonic_ns()
         result=super().rpc(operation,payload)
+        if timed:
+            meter.charge(operation, rpc_start)
         if operation == "step" and priced:
             self._priced_step += 1
         if (operation == "step" and getattr(self, "_prefill_draft_handoff", False)
