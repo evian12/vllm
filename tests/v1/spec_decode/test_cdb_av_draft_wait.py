@@ -422,3 +422,76 @@ def test_draft_step_head_start_gives_no_credit_for_equal_ready_time():
     q.target_epoch = 7
     q._observe_verify_order({"x"})
     assert not q._verify_order
+
+
+@pytest.mark.parametrize("case", [
+    "rescue", "slower", "too_expensive", "deferred", "pinned", "stale", "missed",
+    "no_step", "warmup", "early", "no_room", "cannot_catch", "late_ready",
+    "needs_page", "larger", "wrong_tier", "terminal", "no_output", "busy_peer",
+])
+def test_admission_prices_actual_service_and_queue(case):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.max_k, q.block_size, q.window = 8, 16, 3
+    q._mixed_prefill_budgets = ((.1, .02), (.2, .03), (.3, .04))
+    q._mixed_prefill_first = {"lead": (9.3, .02, [(9.96, 31)]),
+                              "peer": (9.5, .02, [(9.999, 41)])}
+    q._draft_deadline = SimpleNamespace(draft_step_s=.004, target_cycle_s=.05)
+    q._mixed_prefill_awaiting_verify = set()
+    q._verified_depths = {"lead": [2, 3], "peer": [4, 5]}
+    q._delivery_cost = {
+        "lead": dict(output=30, count=10, missed=0, seconds=[.3, .01, .1, .04, .2]),
+        "peer": dict(output=40, count=10, missed=0, seconds=[.1, .01, .25, .04, .2]),
+    }
+    q.s = SimpleNamespace(requests={
+        "lead": SimpleNamespace(num_output_tokens=31, max_tokens=61, num_tokens=62),
+        "peer": SimpleNamespace(num_output_tokens=41, max_tokens=81, num_tokens=62)})
+    q._draft_on_demand = True
+    q.cached_leases = {r: [1, 2, 3, 4] for r in q.s.requests}
+    q.commits = {r: dict(old_prefix=[1]*60, drafts=[2, 3], accepted=1) for r in q.s.requests}
+    if case == "slower":
+        q._delivery_cost["lead"]["seconds"][2] = .15
+    if case == "too_expensive":
+        q._verified_depths["lead"] = [4, 7]
+    if case == "deferred":
+        q._mixed_prefill_awaiting_verify.add("peer")
+    if case == "pinned":
+        q._kv_progress_request_id = "peer"
+    if case == "stale":
+        q.s.requests["lead"].num_output_tokens += 1
+    if case == "missed":
+        q._delivery_cost["lead"]["missed"] = 1
+    if case == "no_step":
+        q._draft_deadline.draft_step_s = None
+    if case == "warmup":
+        q._delivery_cost["lead"]["count"] = 7
+    if case == "early":
+        q._mixed_prefill_first["lead"] = (9.3, .02, [(9.99, 31)])
+    if case == "no_room":
+        q._mixed_prefill_first["peer"] = (9., .02, [(9.999, 41)])
+    if case == "cannot_catch":
+        q._mixed_prefill_first["lead"] = (7., .02, [(9.96, 31)])
+    if case == "late_ready":
+        q._verified_depths["lead"] = [8]
+    if case == "needs_page":
+        q.cached_leases["lead"].pop()
+    if case == "larger":
+        q.commits["lead"]["drafts"] = [2]
+    if case == "wrong_tier":
+        q._mixed_prefill_first["lead"] = (8.7, .03, [(9.96, 31)])
+    if case == "terminal":
+        q.s.requests["peer"].max_tokens = 50
+    if case == "no_output":
+        q._delivery_cost["lead"]["output"] = 0
+    if case == "busy_peer":
+        q._mixed_prefill_first["peer"] = (9.5, .02, [(9.93, 41)])
+    quote = q._admission_exchange(["peer"], ["lead"], 10., .05)
+    assert bool(quote) == (case == "rescue")
+    if quote:
+        assert quote["opportunity"]["allowance"] == pytest.approx(.019)
+        assert quote["opportunity"]["service"] == pytest.approx(.035)
+        assert quote["admission_credit"] == pytest.approx(.0275)
+        assert quote["peer_pace"]["slack"] == pytest.approx(.51)
+        assert quote["output"] < quote["cost"]
+        assert not q._mixed_prefill_awaiting_verify

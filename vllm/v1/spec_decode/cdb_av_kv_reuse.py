@@ -3288,12 +3288,97 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                        window=self.window, side="draft")
         return best[1] if best else None
 
+    def _admission_pace(self, rid, now):
+        """Separate time a Draft slot can recover from the service still owed."""
+        cost = getattr(self, "_delivery_cost", {}).get(rid)
+        state = self._mixed_prefill_first.get(rid)
+        if not cost or not state or cost["missed"] or not cost["output"] or cost["count"] < self.max_k:
+            return None
+        req = self.s.requests[rid]
+        first, earliest, samples = state
+        last, delivered = samples[-1]
+        remaining = req.max_tokens - delivered
+        if (delivered != req.num_output_tokens or cost["output"] != delivered - 1
+                or remaining <= self.max_k + 1 or now < last):
+            return None
+        # Account for the entire measured Prepare-to-commit path, including
+        # CARRY and READY waits. Moving admission cannot erase those costs.
+        visits = max(1., remaining * cost["count"] / cost["output"])
+        operation = sum(cost["seconds"][1:]) / cost["count"]
+        typical = cost["seconds"][0] / cost["count"]
+        for _, budget in self._mixed_prefill_budgets:
+            if budget < earliest:
+                continue
+            room = (req.max_tokens - 1) * budget - (now - first) - visits * operation
+            if room >= 0:
+                # Compare age to the allowance at the previous commit.
+                # For projected slack the current wait is already elapsed.
+                age = now - last
+                return dict(budget=budget, service=operation, wait=typical, age=age,
+                            allowance=(room + age) / visits, slack=room - (visits - 1) * typical)
+        return None
+
+    def _admission_exchange(self, selected, waiting, now, cycle):
+        step = self._draft_deadline.draft_step_s
+        if not step:
+            return None
+        candidates = []
+        for rid in waiting:
+            pace = self._admission_pace(rid, now)
+            if (not pace or pace["age"] < pace["wait"] or pace["slack"] >= cycle
+                    or pace["age"] + step <= pace["allowance"]):
+                continue
+            inputs = self._continuation_inputs(rid)
+            if inputs not in (1, 2):
+                continue
+            candidates.append((rid, pace, inputs))
+        if not candidates:
+            return None
+        best = None
+        for peer in reversed(selected):
+            if (peer == getattr(self, "_kv_progress_request_id", None)
+                    or peer in self._mixed_prefill_awaiting_verify):
+                continue
+            other = self._admission_pace(peer, now)
+            if not other or other["slack"] < cycle or other["age"] >= other["allowance"]:
+                continue
+            available = self._continuation_inputs(peer)
+            if available not in (1, 2):
+                continue
+            for rid, pace, inputs in candidates:
+                if inputs > available or pace["budget"] > other["budget"]:
+                    continue
+                edge = self._draft_ready_edge(rid, peer)
+                if edge is None or edge <= 0:
+                    continue
+                a, b = self._delivery_cost[rid], self._delivery_cost[peer]
+                output, cost = a["output"] / a["count"], b["output"] / b["count"]
+                # Lower output per visit is worthwhile only for a row that
+                # still delivers more per second of observed service.
+                if output * other["service"] < cost * pace["service"]:
+                    continue
+                saved = edge * min(cycle, pace["age"]) - max(0., 1. - output / cost) * cycle
+                if saved <= 0:
+                    continue
+                score = (-pace["budget"], pace["slack"] >= 0, saved, other["slack"])
+                if best is None or score > best[0]:
+                    best = score, dict(id=rid, displaced=peer, opportunity=pace,
+                                       age=pace["age"], slack=pace["slack"], peer_pace=other,
+                                       output=output, cost=cost, admission_credit=saved,
+                                       ready_edge=edge, side="draft", window=self.window,
+                                       excess_visits=None, tail_gain_s=None)
+        return best[1] if best else None
+
     def _continuation_swap(self, selected, waiting, *, ready):
         """One equal-width exchange. Keep the pinned and already deferred rows."""
         cycle = self._draft_deadline.target_cycle_s
         if not cycle:
             return None
         now = time.monotonic()
+        if not ready and getattr(self, "_verified_depths", None) and getattr(self, "_delivery_cost", None):
+            paced = self._admission_exchange(selected, waiting, now, cycle)
+            if paced:
+                return paced
         offers = []
         for rid in waiting:
             if rid not in self._mixed_prefill_first:
