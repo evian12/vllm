@@ -3152,8 +3152,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._host_target_prefill = is_enabled("CDB_AV_HOST_TARGET_PREFILL")
         self._target_verify_host_escape = is_enabled("CDB_AV_TARGET_VERIFY_HOST_ESCAPE")
-        if self._target_verify_host_escape and not (self._host_target_prefill and self._settled_verify_admission):
-            raise ValueError("Target host Verify escape requires deferred Verify settlement and Target host KV")
+        if self._target_verify_host_escape and not (
+                self._host_target_prefill and self._target_verify_deferred_cache and self._exact_reclaim_deficit):
+            raise ValueError("Target host Verify escape requires exact deferred Verify and Target host KV")
         self._physical_only_admission = is_enabled("CDB_AV_PHYSICAL_ONLY_ADMISSION")
         if self._physical_only_admission and not self._target_verify_host_escape:
             raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
