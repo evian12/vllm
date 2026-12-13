@@ -218,3 +218,59 @@ def test_mixed_delivery_never_spends_future_credit():
     slack, cost = q._mixed_delivery_slack(victim, NS(max_tokens=101), 10., 4)
     assert cost == 0.
     assert slack == pytest.approx(-.050)
+
+
+@pytest.mark.parametrize("case", [
+    "advance", "time_left", "terminal", "pending", "pinned", "no_history", "out_of_pages",
+    "out_of_tokens", "late_peer", "ttft_missed", "no_contention",
+])
+def test_first_delivery_order_only_spends_available_slack(monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    rows = [NS(request_id=rid, num_output_tokens=11, num_tokens=30, max_tokens=64)
+            for rid in ("keep", "peer", "next", "head")]
+    head = rows[-1]
+    head.num_output_tokens = 1
+    q.s = NS(running=rows, max_num_running_reqs=4)
+    q.max_k, q.block_size = 8, 16
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 1 if case == "out_of_pages" else 2)
+    q._kv_reservation_policy = "domain_refill"
+    q.draft_wait_enabled = True
+    q._cdb_admit_limit = 4 if case == "no_contention" else 2
+    q._cdb_admit_token_limit = 31 if case == "out_of_tokens" else 32
+    q._deadline_admission_cost = lambda peer: 2
+    q._mixed_prefill_first = {"head": (9.99 if case == "time_left" else 9.90, .02, [])}
+    q._mixed_prefill_awaiting_verify = {"peer"} if case == "pending" else set()
+    q._draft_deadline = NS(target_cycle_s=.030, target_s=.020,
+                           service={} if case == "no_history" else {"peer": (2, 10, 8)})
+    if case == "terminal":
+        rows[1].max_tokens = 20
+    if case == "pinned":
+        q._kv_progress_request_id = "peer"
+    if case == "late_peer":
+        q._mixed_prefill_first["peer"] = (9.82, .02, [])
+    if case == "ttft_missed":
+        q._mixed_prefill_first.clear()
+    expected = [rows[0], head, *rows[1:3]] if case == "advance" else rows
+    result = q._first_delivery_order(rows)
+    assert result == expected
+    assert (result is rows) == (case != "advance")
+
+
+def test_first_delivery_requires_worker_progress(monkeypatch):
+    from unittest.mock import Mock
+
+    info = Mock()
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.logger.info", info)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window = 2
+    q._first_delivery_moves = {"head": "peer"}
+    q._mixed_prefill_first = {"head": (1., .02, [])}
+    q._observe_first_delivery_step({"progress": {"head": 0, "peer": 3}})
+    info.assert_not_called()
+    q._observe_first_delivery_step({"progress": {"head": 1}})
+    q._observe_first_delivery_step({"progress": {"head": 2}})
+    info.assert_called_once()
+    assert not q._first_delivery_moves

@@ -2631,6 +2631,53 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     order[request.request_id]))
         return requests
 
+    def _first_delivery_order(self, requests):
+        """Spend a waiting Draft slot only if another cycle risks the first delivery."""
+        limit = self._cdb_admit_limit
+        if (not getattr(self, "_mixed_prefill_first", None) or not self.draft_wait_enabled
+                or not limit or limit >= len(requests)):
+            return requests
+        for index in range(limit, len(requests)):
+            head = requests[index]
+            if head.num_output_tokens == 1 and head.request_id in self._mixed_prefill_first:
+                break
+        else:
+            return requests
+        history = self._draft_deadline
+        cycle = history.target_cycle_s
+        if not cycle or not history.target_s:
+            return requests
+        now = time.monotonic()
+        started, budget, _ = self._mixed_prefill_first[head.request_id]
+        calls = sum(sample[0] for sample in history.service.values())
+        if not calls:
+            return requests
+        output = sum(sample[2] for sample in history.service.values()) / calls
+        # For an unseen stream use the actual mean committed batch per Verify.
+        if now - started + 2 * cycle <= budget * output:
+            return requests
+        victim = requests[limit - 1]
+        rid = victim.request_id
+        if (rid == getattr(self, "_kv_progress_request_id", None)
+                or rid in self._mixed_prefill_awaiting_verify
+                or victim.num_output_tokens <= 1
+                or victim.max_tokens - victim.num_output_tokens <= self.max_k + 1):
+            return requests
+        slack, _ = self._mixed_delivery_slack(victim, head, now, len(self.s.running))
+        if slack < cycle + history.target_s:
+            return requests
+        # Bound all inputs including previous rows before changing the order.
+        # Never force a split prefill or spend future pages to make this swap.
+        tokens = head.num_tokens
+        for peer in requests[:limit - 1]:
+            charge = self._deadline_admission_cost(peer)
+            tokens += peer.num_tokens if charge is None else charge
+        capacity = self._cdb_admit_token_limit
+        if (tokens > (capacity if capacity is not None else self.s.max_num_scheduled_tokens)
+                or head.num_tokens > self.block_size * self.draft_pool.get_num_free_blocks()):
+            return requests
+        return [*requests[:limit - 1], head, *requests[limit - 1:index], *requests[index + 1:]]
+
     def _deadline_admission_cost(self, request):
         rid = request.request_id
         if (rid in self.leases or rid in self.ready or rid in self.inflight
@@ -2821,6 +2868,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_cost = {}
             self._mixed_prefill_first = {}
             self._mixed_prefill_awaiting_verify = set()
+            self._first_delivery_moves = {}
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3202,6 +3250,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self._draft_deadline.forget(rid)
                     if getattr(self, "_mixed_prefill_budgets", ()):
                         self._mixed_prefill_first.pop(rid, None)
+                        self._first_delivery_moves.pop(rid, None)
                         self._mixed_prefill_awaiting_verify.discard(rid)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
@@ -3430,6 +3479,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             refill_progress = None
         ordered = self._deadline_draft_order(requests, refill_progress)
         swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
+        previous = ordered
+        ordered = self._first_delivery_order(previous)
+        if ordered is not previous:
+            slot = self._cdb_admit_limit - 1
+            moved = ordered[slot].request_id
+            displaced = previous[slot].request_id
         for req in ordered:
             if (self._cdb_admit_limit is not None
                     and len(plans) >= self._cdb_admit_limit):
@@ -3645,7 +3700,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     receiver=rid, position=req.num_tokens, window=self.window,
                     forward_inputs=prefill_cost, growth=extra, cap=cap)))
             planned_prefill_tokens+=prefill_cost
+        if getattr(self, "_mixed_prefill_first", None):
+            for plan in plans:
+                rid = plan["req_id"]
+                if rid in self._mixed_prefill_first and self.s.requests[rid].num_output_tokens == 1:
+                    shifted = (ordered is not previous and rid == moved
+                               and all(row["req_id"] != displaced for row in plans))
+                    self._first_delivery_moves[rid] = displaced if shifted else None
         return plans
+
+    def _observe_first_delivery_step(self, result):
+        for rid in tuple(self._first_delivery_moves):
+            if result["progress"].get(rid, 0) > 0:
+                displaced = self._first_delivery_moves.pop(rid)
+                started = self._mixed_prefill_first[rid][0]
+                logger.info("[CDB_FIRST_DELIVERY_DRAFT] %s", json.dumps(dict(
+                    id=rid, displaced=displaced, window=self.window, elapsed=time.monotonic() - started)))
 
     def _window_ready_offers(self):
         window, step, counts = getattr(self, "_window_ready_counts", (None, None, {}))
@@ -4274,6 +4344,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and self._window_ready_trims):
             self._publish_window_ready_trims(result)
 
+        if operation == "step" and getattr(self, "_first_delivery_moves", None):
+            self._observe_first_delivery_step(result)
         if (measure_step and not result.get("prefill_pending")
                 and (result.get("active_req_ids") or result.get("newly_completed_req_ids"))):
             deadline.observe_step(time.monotonic() - started)
