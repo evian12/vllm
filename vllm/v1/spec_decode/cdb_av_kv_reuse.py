@@ -2517,9 +2517,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return donor, missing, free, False
         return None
 
-    def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
+    def target_ready_query_within_pages(self, request, count):
+        """Verify a real proposal prefix before reclaiming pages for its tail."""
+        rid = request.request_id
+        candidates = self.ready[rid]["tokens"]
+        if (count != len(candidates) + 1 or request.num_output_placeholders
+                or request.num_computed_tokens != request.num_tokens - 1
+                or self.target_rebuild_inputs(rid, self.ready[rid])):
+            return count
+        manager = self.s.kv_cache_manager
+        owned = len(manager.get_block_ids(rid)[0])
+        available = owned + manager.block_pool.get_num_free_blocks()
+        backed = available * self.block_size - request.num_computed_tokens
+        return backed if 2 <= backed < count else count
+
+    def reserve_target_ready(self, request, count, scheduled, scheduled_verify, *,
+                             untrimmed_count=None):
         """An offered row is committed only after its complete query has pages."""
         rid = request.request_id
+        if untrimmed_count is not None and (
+                not getattr(self, "_physical_only_admission", False)
+                or untrimmed_count != len(self.ready[rid]["tokens"]) + 1
+                or not 2 <= count < untrimmed_count):
+            raise RuntimeError("Invalid physical Target proposal reservation")
         manager = self.s.kv_cache_manager
         held = len(manager.get_block_ids(rid)[0])
         needed = (request.num_computed_tokens + count + self.block_size - 1) // self.block_size
@@ -2546,6 +2566,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
         if blocks is None:
             raise RuntimeError("Target READY promise lost before a completed reservation")
+        if untrimmed_count is not None:
+            self.__dict__.setdefault("_target_page_short_verify", {})[rid] = count - 1
+            logger.info("[CDB_TARGET_PAGE_SHORT_VERIFY] %s", json.dumps(dict(
+                id=rid, original=untrimmed_count - 1, verify=count - 1, window=self.window)))
         if handoff:
             previous, target_free, draft_free = handoff
             self._kv_progress_request_id = self._ready_progress_handoff = rid
@@ -3924,7 +3948,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.commits[req.request_id]=dict(
             source_fp=record['fingerprint'],
             old_prefix=list(record['old_prefix']),
-            drafts=list(drafts),
+            drafts=list(record.get("draft_proposal", drafts)),
             generated=list(generated),
             branch='all' if a==len(drafts) else ('zero' if a==0 else 'partial'),
             accepted=a,

@@ -541,3 +541,27 @@ def test_physical_verify_handoff_uses_existing_finisher_until_it_donates(donor, 
     manager.allocate_slots = Mock(side_effect=lambda *args, **kwargs: pool.get_new_blocks(1))
     assert q.reserve_target_ready(row, 8, {}, {})
     assert q._kv_progress_request_id == expected
+
+
+def test_verify_shortens_only_when_a_real_proposal_fits_without_a_new_page():
+    q, row, owned, _, pool = make_queue()
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+    q._physical_only_admission = True
+    assert q.target_ready_query_within_pages(row, 8) == 8
+    withheld = pool.get_new_blocks(pool.get_num_free_blocks())
+    backed = q.target_ready_query_within_pages(row, 8)
+    assert backed == 2
+    q._target_page_wait = {}
+    q.window = 1
+    manager.allocate_slots = Mock(return_value=[])
+    assert q.reserve_target_ready(row, backed, {}, {}, untrimmed_count=8) == []
+    assert q._target_page_short_verify == {"row": 1}
+    assert pool.get_num_free_blocks() == 0
+    row.num_computed_tokens, row.num_tokens = 47, 48
+    assert q.target_ready_query_within_pages(row, 8) == 8
+    row.num_computed_tokens, row.num_tokens = 45, 47
+    q._verify_cache_debt["row"] = 1
+    assert q.target_ready_query_within_pages(row, 8) == 8
+    pool.free_blocks(withheld)
+    assert not q.rpc.called

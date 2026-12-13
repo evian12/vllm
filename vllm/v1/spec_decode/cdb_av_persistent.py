@@ -1197,8 +1197,14 @@ class PersistentDraftQueue:
         self.target_epoch += 1
         for rid, drafts in output.scheduled_spec_decode_tokens.items():
             record = self.ready.pop(rid, None)
-            if record is None or record["tokens"] != drafts:
+            partial = getattr(self, "_target_page_short_verify", {}).pop(rid, None)
+            if (record is None or (record["tokens"] != drafts
+                    and (partial != len(drafts) or record["tokens"][:partial] != drafts))):
                 raise RuntimeError("P2 missing/duplicate Ready handoff")
+            if partial is not None:
+                if not 0 < partial == len(drafts) < len(record["tokens"]):
+                    raise RuntimeError("P2 invalid physical Target proposal prefix")
+                record = record | {"tokens": drafts, "draft_proposal": record["tokens"]}
             if RefillQueue.context(self.s.requests[rid]) != {
                 "context_tokens": record["context_tokens"],
                 "fingerprint": record["fingerprint"],

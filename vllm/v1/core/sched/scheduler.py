@@ -495,10 +495,16 @@ class Scheduler(SchedulerInterface):
             running_lookahead = self.num_lookahead_tokens
             new_blocks = None
             if offered_ready:
+                reservation = {}
+                if getattr(p2, "_physical_only_admission", False) is True:
+                    backed = p2.target_ready_query_within_pages(request, num_new_tokens)
+                    if backed < num_new_tokens:
+                        reservation["untrimmed_count"] = num_new_tokens
+                        num_new_tokens = backed
                 with record_function_or_nullcontext("schedule: reserve complete READY query"):
                     new_blocks = p2.reserve_target_ready(
                         request, num_new_tokens, num_scheduled_tokens,
-                        scheduled_spec_decode_tokens)
+                        scheduled_spec_decode_tokens, **reservation)
                 if new_blocks is None:
                     req_index += 1
                     continue

@@ -111,3 +111,36 @@ def test_invalid_flag_before_engine_state_access(value, monkeypatch):
     monkeypatch.setenv("CDB_AV_KV_CHECK_REUSE", value)
     with pytest.raises(ValueError, match="CDB_AV_KV_CHECK_REUSE"):
         ReuseDraftQueue(object())
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+def test_page_limited_verify_reuses_only_the_target_confirmed_prefix(authorized):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import reuse_span
+    from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
+
+    q = queue(True)
+    rid = "cached"
+    req = q.s.requests[rid]
+    req.request_id = rid
+    req.prompt_token_ids = [1, 2, 3]
+    req.output_token_ids = [4]
+    req.sampling_params = NS(extra_args={})
+    q._target_selected_ready = {rid}
+    old = [1, 2, 3, 4]
+    full = [6, 7, 8, 9]
+    q.ready[rid] = dict(tokens=full, window=1, ready_at=0, **RefillQueue.context(req))
+    if authorized:
+        q._target_page_short_verify = {rid: 2}
+    result = NS(scheduled_spec_decode_tokens={rid: full[:2]},
+                num_scheduled_tokens={rid: 3}, total_num_scheduled_tokens=3)
+    if not authorized:
+        with pytest.raises(RuntimeError, match="missing/duplicate"):
+            q.before_target(result)
+        return
+
+    q.before_target(result)
+    generated = [6, 7, 12]
+    req.output_token_ids.extend(generated)
+    q.committed(req, full[:2], generated)
+    assert q.commits[rid]["drafts"] == full
+    assert reuse_span(old + full[:-1], old + generated, old, full, q.commits[rid]) == (6, None)
