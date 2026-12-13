@@ -897,7 +897,7 @@ class ReuseDraftSession(PersistentDraftSession):
         return result
 
     def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep, *,
-                         window=None, step=None, candidate_count=None):
+                         window=None, step=None, candidate_count=None, host=None, host_store=None):
         """Detach an acknowledged READY cache suffix without changing candidates."""
         same_window = window is not None
         if same_window:
@@ -926,12 +926,24 @@ class ReuseDraftSession(PersistentDraftSession):
             valid_inputs=min(len(member['kv_inputs']), keep * self.block_size))
         if same_window:
             proof.update(window=window, step=step, tokens=list(candidates))
+        if host is not None:
+            from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+
+            if host["valid_inputs"] != len(member['kv_inputs']):
+                raise RuntimeError("CDB host KV Draft lineage changed")
+            proof["host"] = host_trim_metadata(host, self.block_size, keep, len(blocks))
         # A repeated identical request can recover a lost reply.
         previous = member.get('ready_trim')
         if previous == proof and member['blocks'] == proof['kept']:
             return proof
         if previous is not None or member['blocks'] != blocks:
             raise RuntimeError('Stale or repeated Worker READY trim')
+        if host is not None:
+            host_ack = proof["host"]
+            if host_store is None or not host_store.save(
+                    "Draft", request, host_ack["ticket"],
+                    blocks[keep:keep + len(host_ack["positions"])], keep, host["deficit"]):
+                return {"declined": True, "request": request}
         torch.cuda.synchronize(self.p.device)
         member['blocks'] = proof['kept']
         member['kv_valid_upto'] = proof['valid_inputs']

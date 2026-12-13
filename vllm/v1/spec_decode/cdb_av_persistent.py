@@ -359,6 +359,12 @@ def trim_target_suffix_for_prefill(runner, payload):
     if type(keep) is not int or not 0 < keep < len(expected):
         raise RuntimeError("Invalid Target Prefill suffix")
     ack = {"serial": operation, "request": rid, "released": expected[keep:]}
+    host = payload.get("host")
+    if host is not None:
+        from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+
+        ack["host"] = host_trim_metadata(host, runner.kv_cache_config.kv_cache_groups[
+            0].kv_cache_spec.block_size, keep, len(expected))
     last = getattr(runner, "_cdb_last_prefill_trim", None)
     if last == (payload, ack):
         return ack
@@ -370,6 +376,15 @@ def trim_target_suffix_for_prefill(runner, payload):
         table, = runner.input_batch.block_table.block_tables
         if (table.use_hybrid_blocks or table.num_blocks_per_row[index] != len(expected)
                 or table.block_table.np[index, :len(expected)].tolist() != expected):
+            return {"declined": True, "serial": operation}
+    if host is not None:
+        from vllm.v1.spec_decode.cdb_av_host_kv import host_page_store
+
+        store = host_page_store(runner)
+        host_ack = ack["host"]
+        if store is None or not store.save(
+                "Target", rid, host_ack["ticket"], expected[keep:keep + len(host_ack["positions"])],
+                keep, host["deficit"]):
             return {"declined": True, "serial": operation}
     torch.cuda.synchronize()
     if index is not None:
@@ -385,6 +400,38 @@ def trim_target_suffix_for_prefill(runner, payload):
 def worker_rpc(runner, operation, payload):
     if operation == 'p2_trim_target_suffix_for_prefill':
         return trim_target_suffix_for_prefill(runner, payload)
+    if operation == 'p2_restore_host_kv':
+        store = getattr(runner, "_cdb_host_page_store", None)
+        domain, request, ticket = (payload[key] for key in ("domain", "request", "ticket"))
+        positions, destination = (payload[key] for key in ("positions", "destination"))
+        if store is None or not positions:
+            return {"restored": False}
+        if domain == "Target":
+            owner = runner.requests.get(request)
+            if owner is None or len(owner.block_ids[0]) != positions[0]:
+                return {"restored": False}
+            occupied = {page for state in runner.requests.values() for page in state.block_ids[0]}
+        elif domain == "Draft":
+            session = getattr(runner, "_cdb_persistent_session", None)
+            owner = None if session is None else session.cached.get(request) or session.members.get(request)
+            if (owner is None or len(owner["blocks"]) != positions[0]
+                    or request in session.active or request in session.suspended):
+                return {"restored": False}
+            occupied = {
+                page for group in (session.cached, session.members, session.suspended)
+                for state in group.values() for page in state["blocks"]
+            }
+        else:
+            return {"restored": False}
+        if not store.restore(domain, request, ticket, positions, destination, occupied):
+            return {"restored": False}
+        return dict(restored=True, domain=domain, request=request, ticket=ticket,
+                    positions=positions, destination=destination)
+    if operation == 'p2_drop_host_kv':
+        store = getattr(runner, "_cdb_host_page_store", None)
+        if store is not None:
+            store.drop(payload["domain"], payload["request"], payload["ticket"])
+        return {"dropped": True}
     if operation == 'p2_kv_domains':
         from vllm.v1.spec_decode.cdb_av_kv_domains import worker_domain_layout
         return worker_domain_layout(runner)
@@ -414,6 +461,13 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
     if operation == 'p2_trim_ready_pages':
+        if 'host' in payload:
+            from vllm.v1.spec_decode.cdb_av_host_kv import host_page_store
+
+            store = host_page_store(runner)
+            if store is None:
+                return {"declined": True, "request": payload["request"]}
+            return session.trim_ready_pages(**payload, host_store=store)
         return session.trim_ready_pages(**payload)
     if operation == 'p2_drop':
         return session.drop(payload['ids'])
