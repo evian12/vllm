@@ -802,3 +802,55 @@ def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
     else:
         assert q.target_refill_demand_allows() is (case not in ("draft", "target"))
     assert getattr(q, "_late_risk_head", None) == ("head" if case in ("draft", "target", "full") else None)
+
+
+@pytest.mark.parametrize("case", [
+    "carry", "mix", "published", "full", "already_due", "drains_soon", "headroom",
+    "pending", "admitted", "no_service", "no_lengths", "budget", "blocked",
+    "verify_blocked", "chunk", "existing", "next_tier", "ready_due", "preparing",
+])
+def test_arrival_prices_remaining_draft_against_first_token(monkeypatch, case):
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    monkeypatch.setattr("time.time", lambda: 30.)
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    monkeypatch.setattr(PersistentDraftQueue, "online_target_reason",
+                        lambda *args: "ready_wait" if case == "existing" else None)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q._online_ready_wait = 7, .05
+    head = NS(request_id="h", num_prompt_tokens=16, status=RequestStatus.WAITING,
+              num_output_tokens=0, num_computed_tokens=0, has_encoder_inputs=False,
+              lora_request=None, arrival_time=30.-{"headroom": .005, "next_tier": .055,
+                                                  "already_due": .130}.get(case, .025))
+    q._draft_deadline = NS(draft_step_s=.005, target_s=None if case == "no_service" else .020)
+    q._mixed_prefill_budgets = ((.060, .02), (.090, .030), (.120, .040))
+    q._mixed_prefill_cost = {(0, 0): (7, .020), (1, 0): (4, .021)}
+    q._observed_draft_lengths = {} if case == "no_lengths" else {1: 100, 3: 1, 7: 3}
+    fresh = ["b"] if case in ("mix", "ready_due", "verify_blocked") else []
+    q._online_ready_since = {"b": 9.951 if case == "ready_due" else 9.99}
+    q.ready = {"b": {"ready_at": 9.99}} if case == "published" else {}
+    q.s = NS(max_num_running_reqs=4, max_num_scheduled_tokens=15 if case == "budget" else 64,
+             waiting=NS(peek_request=lambda: head),
+             scheduler_config=NS(long_prefill_token_threshold=8 if case == "chunk" else 0),
+             running=[NS(num_output_tokens=int(case != "preparing")) for _ in
+                      range(4 if case == "full" else 1 + len(q.ready) + len(fresh))])
+    q.target_refill_demand_allows = lambda: True
+    q.target_allocation_fits_kv = lambda *a, **kw: case != "blocked"
+    def preview(ready, budget, worker_ready):
+        assert budget == 48 and worker_ready == {k: 2 for k in fresh}
+        return [] if case == "verify_blocked" else ready
+    q._durable_verify_batch = preview
+    status = dict(active_req_ids=["a"], ready_req_ids=fresh, prefill_pending=case == "pending",
+                  progress={"a": 6 if case == "drains_soon" else 2, "b": 2})
+    result = q.online_target_reason(status, ["n"] if case == "admitted" else [])
+    if case in ("carry", "mix", "published", "next_tier"):
+        assert result == "arrival_before_drain"
+        quote = q._arrival_turn
+        assert quote["steps"] == 4
+        assert quote["soon"] <= quote["tier"] < quote["later"]
+        assert quote["tier"] == (.090 if case == "next_tier" else .060)
+        assert quote["planned"] == (("b",) if case in ("mix", "published") else ())
+    else:
+        assert result == ("ready_wait" if case == "existing" else None)
+        assert not hasattr(q, "_arrival_turn")

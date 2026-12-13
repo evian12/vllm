@@ -3489,6 +3489,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Mixed Prefill deadline requires progress KV and increasing TTFT/TPOT tiers")
             self._mixed_prefill_budgets = limits
             self._mixed_prefill_cost = {}
+            self._observed_draft_lengths = {}
             self._mixed_prefill_first = {}
             self._mixed_prefill_awaiting_verify = set()
             self._first_delivery_moves = {}
@@ -3969,7 +3970,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._confirm_continuation(exchange[0])
             quote = self.__dict__.pop("_mixed_prefill_quote", None)
             self.__dict__.pop("_mixed_prefill_observation", None)
-            if len(prefill) == 1 and verify:
+            arrival = self.__dict__.pop("_arrival_turn", None)
+            if arrival and arrival["window"] == self.window:
+                logger.info("[CDB_ARRIVAL_TARGET] %s", json.dumps(dict(
+                    arrival, verify=list(verify), prefill=sorted(prefill),
+                    served=arrival["head"] in prefill)))
+            if len(prefill) == 1:
                 head, = prefill
                 request = self.s.requests[head]
                 if not request.num_output_tokens and tokens[head] == request.num_prompt_tokens:
@@ -4049,6 +4055,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
         if getattr(self, "_mixed_prefill_budgets", ()) and drafts and generated:
+            lengths = self._observed_draft_lengths
+            lengths[len(drafts)] = lengths.get(len(drafts), 0) + 1
             self._mixed_prefill_awaiting_verify.discard(req.request_id)
             stream = self._mixed_prefill_first.get(req.request_id)
             if stream is not None:
@@ -4516,6 +4524,64 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request=rid, page=expected["page"], k_actual=len(tokens), window=self.window,
             step=self._p3_steps + 1, recovery_inputs=1)))
 
+    def _arrival_before_drain(self, status):
+        """Price a spare first-token row at an acknowledged Draft boundary."""
+        s = self.s
+        if (not s.waiting or len(s.running) >= s.max_num_running_reqs
+                or status.get("prefill_pending") or not status["active_req_ids"]
+                or any(not r.num_output_tokens for r in s.running)):
+            return False
+        head = s.waiting.peek_request()
+        age = time.time() - head.arrival_time
+        history = self._draft_deadline
+        step = history.draft_step_s
+        if (age < 0 or age >= self._mixed_prefill_budgets[-1][0] or not step
+                or not history.target_s or not self._observed_draft_lengths
+                or head.status != RequestStatus.WAITING or head.has_encoder_inputs
+                or head.lora_request is not None or head.num_computed_tokens or head.num_output_tokens):
+            return False
+        prompt = head.num_prompt_tokens
+        threshold = s.scheduler_config.long_prefill_token_threshold
+        if prompt <= 0 or (threshold and prompt > threshold):
+            return False
+        progress = status["progress"]
+        fresh = {rid: progress[rid] for rid in status["ready_req_ids"]}
+        ready = (*self.ready, *fresh)
+        # Estimate the longest remaining service, conditioning each row on
+        # having survived its current depth. Never force a Worker stop.
+        steps = 0.
+        for rid in status["active_req_ids"]:
+            depth = progress[rid]
+            total = work = 0
+            for k, n in self._observed_draft_lengths.items():
+                if k > depth:
+                    total += n
+                    work += (k - depth) * n
+            steps = max(steps, work / total if total else 1.)
+        if ready:
+            oldest = min(self._online_ready_since[r] if r in fresh else self.ready[r]["ready_at"]
+                         for r in ready)
+            steps = min(steps, max(0., (oldest + self._online_ready_wait - time.monotonic()) / step))
+        band = (prompt - 1) // 64
+        costs = [(size, value) for (rows, size), (_, value) in self._mixed_prefill_cost.items()
+                 if rows == len(ready) and size >= band]
+        service = min(costs)[1] if costs else history.target_s
+        # Allow one observed step for the boundary and client handoff.
+        soon = age + service + step
+        later = soon + steps * step
+        tier = next((t for t, _ in self._mixed_prefill_budgets if soon <= t < later), None)
+        if tier is None or not self.target_refill_demand_allows():
+            return False
+        budget = s.max_num_scheduled_tokens - prompt
+        if (budget < 0 or (ready and len(self._durable_verify_batch(
+                ready, budget, worker_ready=fresh)) != len(ready))
+                or not self.target_allocation_fits_kv(head, prompt, computed=0, lookahead=0)):
+            return False
+        self._arrival_turn = dict(window=self.window, head=head.request_id, age=age, tier=tier,
+                                  soon=soon, later=later, draft_step=step, steps=steps,
+                                  service=service, planned=ready, active=list(status["active_req_ids"]))
+        return True
+
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
@@ -4553,6 +4619,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
+        if (reason is None and not admitted and getattr(self, "_mixed_prefill_budgets", None)
+                and self._arrival_before_drain(status)):
+            reason = "arrival_before_drain"
         if (getattr(self, "_joint_draft_boundary_shadow", False)
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
