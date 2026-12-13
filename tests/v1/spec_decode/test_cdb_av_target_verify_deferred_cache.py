@@ -796,3 +796,24 @@ def test_backed_supply_preview_keeps_a_complete_ready_batch():
     q.ready.pop("3")
     assert q.online_prefill_fits(("0", "1", "2"), set(), 64)
     assert not q.online_prefill_fits(("0", "1", "2"), set(), 64, replacing_verify=True)
+
+
+def test_backed_prefill_protects_measured_delivery_across_frozen_tiers():
+    q, _, _, _, _ = make_queue()
+    q._composition_tpot = .02
+    q.s.running = [
+        NS(request_id=str(r), num_output_tokens=501, max_tokens=600) for r in range(5)
+    ]
+    q._draft_deadline = NS(target_cycle_s=.04, target_s=.02,
+                           last_delivery={'0': (99.9, 5)}, service={'0': (55, 220, 275)})
+    q._simple_stream = {'0': (90., 500)}
+    assert not q._backed_prefill_preserves_delivery(100.)
+    q._simple_stream['0'] = (89.5, 500)
+    assert q._backed_prefill_preserves_delivery(100.)
+    q._simple_stream['0'] = (90., 500)
+    q._composition_tpot = .02 / 1.5
+    assert not q._backed_prefill_preserves_delivery(100.)
+    q._composition_tpot = .01
+    assert not q._backed_prefill_preserves_delivery(100.)
+    q._draft_deadline.service['0'] = (1, 4, 5)
+    assert q._backed_prefill_preserves_delivery(100.)

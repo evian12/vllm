@@ -1108,7 +1108,43 @@ class ReuseDraftQueue(PersistentDraftQueue):
             and (not request.num_output_tokens or request.request_id in self.draft_wait)
             for request in self.s.running
         )
-        return len(active) + staged < capacity
+        if len(active) + staged >= capacity:
+            return False
+        if not getattr(self, "_price_backed_draft_supply", False):
+            return True
+        allowed = self._backed_prefill_preserves_delivery(time.monotonic())
+        self._backed_supply_delivery_quotes += 1
+        self._backed_supply_delivery_vetoes += not allowed
+        return allowed
+
+    def _backed_prefill_preserves_delivery(self, now):
+        """Compare each established stream's next measured delivery under extra load."""
+        history = self._draft_deadline
+        residents = self.s.running
+        if len(residents) < self.s.max_num_running_reqs or not history.target_cycle_s:
+            return True
+        earliest = now + (history.target_s or history.target_cycle_s)
+        for request in residents:
+            rid = request.request_id
+            interval_start = self._simple_stream.get(rid)
+            service = history.service.get(rid)
+            delivered = history.last_delivery.get(rid)
+            remaining = request.max_tokens - request.num_output_tokens
+            if interval_start is None or service is None or delivered is None or remaining < 1:
+                continue
+            first, output = interval_start
+            calls, _, tokens = service
+            if calls < 2 or tokens < calls:
+                continue
+            last, _ = delivered
+            period = max(history.target_cycle_s, (last - first) / calls)
+            before = max(earliest, last + period)
+            after = max(earliest, last + period * (1 + 1 / len(residents)))
+            projected = output + min(remaining, tokens / calls)
+            if any(before <= first + multiplier * self._composition_tpot * projected < after
+                   for multiplier in (1., 1.5, 2.)):
+                return False
+        return True
 
     def physical_idle_prefill_fits(self, request, computed, count):
         """Use a Target idle row only when both prompt operations have backing."""
@@ -3477,6 +3513,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._backed_draft_supply = is_enabled("CDB_AV_BACKED_DRAFT_SUPPLY")
         if self._backed_draft_supply and not self._physical_only_admission:
             raise ValueError("Backed Draft supply requires physical-only admission")
+        self._price_backed_draft_supply = is_enabled("CDB_AV_PRICE_BACKED_DRAFT_SUPPLY")
+        if self._price_backed_draft_supply and not (self._backed_draft_supply and composition):
+            raise ValueError("Priced Draft supply requires backed Draft supply and delivery budgets")
+        self._backed_supply_delivery_quotes = 0
+        self._backed_supply_delivery_vetoes = 0
         if self._physical_only_admission and not self._target_verify_host_escape:
             raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
