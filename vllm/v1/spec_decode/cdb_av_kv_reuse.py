@@ -2675,6 +2675,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise RuntimeError('Safe KV reservation cannot fit one request')
         return order is not None
 
+    def _draft_refill_progress_witness(self, request, extra, active, planned):
+        """Prove Draft growth from current pages with another executable finisher."""
+        from vllm.v1.spec_decode.cdb_av_kv_progress import (
+            can_refill_with_progress, progress_after_growth,
+        )
+
+        claims = self._safe_kv_claims()
+        pin = self._live_progress_id(claims)
+        free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self.draft_pool.get_num_free_blocks())
+        if pin is None or extra > free[1]:
+            return None
+        owned = set(active) | (self.ready.keys() - self.inflight.keys())
+        ready = (self.s.requests[rid] for rid in owned - {pin, request.request_id})
+        ordered = sorted((r for r in ready if not r.is_finished()),
+                         key=lambda r: r.max_tokens-r.num_output_tokens)
+        for peer in ordered:
+            witness = peer.request_id
+            if (can_refill_with_progress(self.s.max_num_running_reqs, active, planned,
+                                         request.request_id, progress=witness)
+                    and progress_after_growth(*free, claims, request.request_id, draft=extra,
+                                               margin=self._kv_progress_margin(),
+                                               progress=witness) is not None):
+                return witness
+        return None
+
     def draft_allocation_fits_kv(self, request, extra):
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
         if self.progress_kv_enabled:
@@ -2885,6 +2911,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
+        self._draft_refill_progress_transfer = is_enabled("CDB_AV_DRAFT_REFILL_PROGRESS_TRANSFER")
+        if self._draft_refill_progress_transfer and not (
+                self.online_phase_enabled and self.progress_kv_enabled):
+            raise ValueError("Draft progress transfer requires online two-domain progress")
         self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
         if self._simple_carry:
             self._simple_stream: dict[str, tuple[float, int]] = {}
@@ -3776,6 +3806,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             short = ((not packed_recovery or extra > 0)
                      and pool.get_num_free_blocks() < alloc_floor)
             denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
+            witness = None
+            if denied and not short and not audit and getattr(self, "_draft_refill_progress_transfer", False):
+                active = getattr(self, "_draft_admission_active_ids", self.carry)
+                witness = self._draft_refill_progress_witness(
+                    req, extra, active, [plan["req_id"] for plan in plans])
+                denied = witness is None
             funded = False
             if denied:
                 if (getattr(self, '_resident_draft_funding', False) and not audit
@@ -3850,6 +3886,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.admit_draft_wait(rid)
             self.history_pages.update(b.block_id for b in blocks)
             self.contexts[rid]={'context':ctx,'computed':req.num_computed_tokens}
+            if witness is not None:
+                previous = self._kv_progress_request_id
+                self._kv_progress_request_id = refill_progress = witness
+                logger.info("[CDB_DRAFT_REFILL_PROGRESS] %s", json.dumps(dict(
+                    id=rid, previous=previous, witness=witness, pages=extra,
+                    free_after=pool.get_num_free_blocks(), window=self.window)))
             if audit_blocks:
                 self.audit_leases[rid]=audit_blocks
                 self._audit_staged = True

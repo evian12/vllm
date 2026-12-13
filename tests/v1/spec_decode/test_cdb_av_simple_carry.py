@@ -103,3 +103,28 @@ def test_expired_ttft_does_not_terminate_carry_but_drain_still_serves(monkeypatc
 
     request.arrival_time = 999.905
     assert q.online_target_reason(status | {"active_req_ids": []}, []) == "draft_drained"
+
+def test_draft_refill_can_use_physical_pages_with_an_executable_new_witness(monkeypatch):
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    q = make_queue(monkeypatch)
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 2)
+    q._kv_reservation_policy = "domain_refill"
+    q._kv_progress_request_id = "pin"
+    q._exact_reclaim_deficit = True
+    q.s.kv_cache_manager = NS(block_pool=NS(get_num_free_blocks=lambda: 1))
+    q.s.requests = {
+        rid: NS(request_id=rid, num_output_tokens=5, max_tokens=15, is_finished=lambda: False)
+        for rid in ("pin", "peer", "candidate")
+    }
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 1, 1, 2, 3), KVClaim("peer", 1, 3, 2, 3),
+        KVClaim("candidate", 1, 0, 2, 2),
+    ]
+    q.inflight = {}
+    pending = q.s.requests["candidate"]
+    assert not q.draft_allocation_fits_kv(pending, 1)
+    assert q._draft_refill_progress_witness(pending, 1, {"peer"}, []) == "peer"
+    assert q._draft_refill_progress_witness(pending, 3, {"peer"}, []) is None
+    assert q._draft_refill_progress_witness(pending, 1, set(), []) is None
+    assert q._kv_progress_request_id == "pin"
