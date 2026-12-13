@@ -127,7 +127,8 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
 
 
-@pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "pending_verify", "no_kv"])
+@pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "pending_verify", "no_kv",
+                                  "cheaper_peer", "late_peer", "terminal_peer", "progress_peer"])
 def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypatch, case):
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
@@ -156,7 +157,7 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
     q._online_prefill_wait, q._online_ready_wait = .1, .05
     q._kv_progress_request_id = rows[0].request_id
     q._safe_kv_order = lambda: {row.request_id: index for index, row in enumerate(rows)}
-    q._draft_deadline = NS(target_cycle_s=.025, target_s=.015, draft_step_s=.004)
+    q._draft_deadline = NS(target_cycle_s=.025, target_s=.015, draft_step_s=.004, service={})
     q._mixed_prefill_budgets = ((.060, .020), (.100, .030), (.140, .040))
     q._mixed_prefill_cost = {(3, 0): (8, .020)} if case != "no_history" else {}
     q._mixed_prefill_first = {rows[-1].request_id: (9.86, (.020,))} if case == "protect_output" else {}
@@ -164,11 +165,25 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
     q.target_refill_demand_allows = lambda: True
     q.leases, q.inflight, q.draft_wait = {}, {}, {}
     q.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 9.99} for r in rows}
+    if case in ("protect_output", "pending_verify"):
+        q._mixed_prefill_awaiting_verify.update(r.request_id for r in rows[1:-1])
+    if case.endswith("_peer"):
+        peer = rows[0] if case == "progress_peer" else rows[1]
+        q._draft_deadline.service[peer.request_id] = (3, 6, 3)
+        if case == "late_peer":
+            q._mixed_prefill_first[peer.request_id] = (9.80, (.020,))
+        if case == "terminal_peer":
+            peer.max_tokens = peer.num_output_tokens + 3
     q._durable_verify_batch = lambda ids, budget: list(ids)
     q.target_allocation_fits_kv = Mock(side_effect=lambda req, *a, **kw: req is not head or case != "no_kv")
     scheduler._cdb_p2 = q
     batch = scheduler.schedule()
     assert len(batch.num_scheduled_tokens) == 4
     assert rows[0].request_id in batch.scheduled_spec_decode_tokens
-    assert len(batch.scheduled_spec_decode_tokens) == (3 if case == "crossing" else 4)
-    assert (head.request_id in batch.num_scheduled_tokens) is (case == "crossing")
+    should_mix = case == "crossing" or case.endswith("_peer")
+    assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
+    assert (head.request_id in batch.num_scheduled_tokens) is should_mix
+    if should_mix:
+        deferred = rows[1] if case == "cheaper_peer" else rows[-1]
+        assert deferred.request_id not in batch.scheduled_spec_decode_tokens
+        assert q._mixed_prefill_quote["displaced"] == deferred.request_id

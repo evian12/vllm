@@ -1094,11 +1094,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if handoff:
                 return handoff
         if (getattr(self, "_online_mix_waiting_prefill", False)
-                and capacity > 1 and len(selected) == capacity
-                and (self.online_prefill_fits(selected[:-1], occupied, token_budget)
-                     or (getattr(self, "_mixed_prefill_budgets", ())
-                         and self._offer_earlier_mixed_prefill(selected[:-1], selected[-1], occupied, token_budget)))):
-            return selected[:-1]
+                and capacity > 1 and len(selected) == capacity):
+            if self.online_prefill_fits(selected[:-1], occupied, token_budget):
+                return selected[:-1]
+            if getattr(self, "_mixed_prefill_budgets", ()):
+                mixed = self._offer_earlier_mixed_prefill(selected, occupied, token_budget)
+                if mixed:
+                    return mixed
         return selected
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
@@ -1211,21 +1213,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
 
-    def _offer_earlier_mixed_prefill(self, verify, displaced, occupied, token_budget):
+    def _offer_earlier_mixed_prefill(self, selected, occupied, token_budget):
         s, history = self.s, self._draft_deadline
         if not s.waiting or history.target_cycle_s is None or history.target_s is None:
-            return False
+            return ()
         head = s.waiting.peek_request()
         age = time.time() - head.arrival_time
         if age >= self._online_prefill_wait or age <= 0:
-            return False
+            return ()
         prompt = head.num_prompt_tokens
         threshold = s.scheduler_config.long_prefill_token_threshold
         if prompt <= 0 or (threshold and prompt > threshold):
-            return False
-        profile = self._mixed_prefill_cost.get((len(verify), (prompt - 1) // 64))
+            return ()
+        profile = self._mixed_prefill_cost.get((len(selected) - 1, (prompt - 1) // 64))
         if profile is None or profile[0] < 4:
-            return False
+            return ()
         now = time.monotonic()
         # Compare two orders on real costs already observed for this shape.
         # One observed Draft step allows for CPU scheduling and SSE delivery.
@@ -1234,27 +1236,46 @@ class ReuseDraftQueue(PersistentDraftQueue):
         later = max(self._online_prefill_wait, age + history.target_cycle_s) + mixed
         tier = next((ttft for ttft, _ in self._mixed_prefill_budgets if soon <= ttft < later), None)
         if tier is None:
-            return False
-        victim = s.requests[displaced]
-        ready = self.ready[displaced]
-        if (displaced == getattr(self, "_kv_progress_request_id", None)
-                or displaced in self._mixed_prefill_awaiting_verify
-                or victim.max_tokens - victim.num_output_tokens <= len(ready["tokens"]) + 1
-                or now + history.target_cycle_s - ready["ready_at"] > self._online_ready_wait):
-            return False
-        first = self._mixed_prefill_first.get(displaced)
-        if first is not None:
-            first_at, still_possible = first
-            elapsed = now - first_at
-            delayed = elapsed + history.target_cycle_s + history.target_s
-            if any(elapsed <= victim.num_output_tokens * tpot < delayed for tpot in still_possible):
-                return False
-        if (set(self._durable_verify_batch([*verify, displaced], token_budget)) != {*verify, displaced}
-                or not self.online_prefill_fits(verify, occupied, token_budget, replacing_verify=True, earliest=0.)):
-            return False
-        self._mixed_prefill_quote = dict(head=head.request_id, displaced=displaced, verify=list(verify),
-                                         age=age, predicted_now=soon, predicted_after=later, tier=tier)
-        return True
+            return ()
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        # Keep the relative order of the retained rows. Only compare deferrals
+        # within the original executable batch, without touching KV ownership.
+        offers = []
+        delay = history.target_cycle_s + max(history.target_s, profile[1])
+        for rid in reversed(selected):
+            victim, ready = s.requests[rid], self.ready[rid]
+            remaining = victim.max_tokens - victim.num_output_tokens
+            proposed = len(ready["tokens"])
+            if (rid == getattr(self, "_kv_progress_request_id", None)
+                    or rid in self._mixed_prefill_awaiting_verify
+                    or remaining <= proposed + 1
+                    or now + history.target_cycle_s - ready["ready_at"] > self._online_ready_wait):
+                continue
+            first = self._mixed_prefill_first.get(rid)
+            slack = float("inf")
+            if first is not None:
+                first_at, possible = first
+                elapsed = now - first_at
+                slack = min(victim.num_output_tokens * tpot - elapsed for tpot in possible)
+                if slack < delay:
+                    continue
+            expected = projected_tokens(history.service.get(rid), proposed, remaining)
+            # With no history, protect up to the entire proposed output.
+            tokens = expected if expected is not None else proposed + 1
+            offers.append((rid, tokens, slack))
+        if not offers or set(self._durable_verify_batch(selected, token_budget)) != set(selected):
+            return ()
+        displaced, tokens, slack = min(offers, key=lambda row: (row[1], -row[2]))
+        verify = tuple(rid for rid in selected if rid != displaced)
+        if not self.online_prefill_fits(verify, occupied, token_budget, replacing_verify=True, earliest=0.):
+            return ()
+        self._mixed_prefill_quote = dict(
+            head=head.request_id, displaced=displaced, verify=list(verify),
+            age=age, predicted_now=soon, predicted_after=later, tier=tier,
+            original_tail=selected[-1], eligible=len(offers), deferred_tokens=tokens,
+            slack=None if slack == float("inf") else slack, delay=delay)
+        return verify
 
     def _first_draft_fits(self, request, verify=(), *, first_target_pending=False,
                           prioritize=False):
