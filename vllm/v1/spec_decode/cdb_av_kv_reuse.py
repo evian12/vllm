@@ -1047,7 +1047,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=self._complete_domain_reservations_fit())
 
-    def _simple_tpot_deadline(self, rid, now):
+    def _simple_tpot_deadline(self, rid, now, candidate_count=None):
         history = self._draft_deadline
         delivery = history.last_delivery.get(rid)
         if delivery is None:
@@ -1059,17 +1059,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
         stream = self._simple_stream.get(rid)
         if stream is None:
             return at + history.budget_s * tokens
-        ready = self.ready.get(rid)
-        projected = min(tokens, len(ready["tokens"]) + 1) if ready is not None else tokens
+        if candidate_count is None and rid in self.ready:
+            candidate_count = len(self.ready[rid]["tokens"])
+        projected = tokens if candidate_count is None else min(tokens, candidate_count + 1)
         first_at, delivered = stream
         return first_at + history.budget_s * (delivered + projected)
 
-    def _simple_target_due(self, ready_ids, now):
+    def _simple_target_due(self, ready_ids, now, worker_progress=None):
         history = self._draft_deadline
-        next_delivery = now + (history.draft_step_s or 0.) + (history.target_s or 0.)
-        if any(self._simple_tpot_deadline(rid, now) <= next_delivery for rid in ready_ids):
-            return "simple_tpot"
-        cutoff = time.time() + next_delivery - now - self._simple_ttft
+        verify_now = now + (history.target_s or 0.)
+        verify_after_draft = verify_now + (history.draft_step_s or 0.)
+        if len(ready_ids) >= self.s.max_num_running_reqs:
+            return "simple_ready_batch"
+        progress = worker_progress or {}
+        for rid in ready_ids:
+            deadline = self._simple_tpot_deadline(rid, now, progress.get(rid))
+            if verify_now <= deadline <= verify_after_draft:
+                return "simple_tpot"
+        cutoff = time.time() + verify_after_draft - now - self._simple_ttft
         if any(not request.num_output_tokens and request.arrival_time <= cutoff
                for request in self.s.running):
             return "simple_ttft"
@@ -1080,6 +1087,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 count = min(head.num_prompt_tokens, threshold or head.num_prompt_tokens)
                 if self.target_allocation_fits_kv(head, count, computed=0, lookahead=0):
                     return "simple_ttft"
+        # An expired budget cannot justify breaking the batch indefinitely.
+        # Existing READY wait bound guarantees eventual service under load.
+        oldest_allowed = now - self._online_ready_wait
+        for rid in ready_ids:
+            ready = self.ready.get(rid)
+            since = ready["ready_at"] if ready is not None else self._online_ready_since.get(rid, now)
+            if since <= oldest_allowed:
+                return "simple_ready_wait"
         return None
 
     def _simple_target_ready(self, running_ids, ready_ids, token_budget):
@@ -2883,7 +2898,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Simple CARRY priority requires a positive TTFT budget")
             logger.info("[CDB_SIMPLE_CARRY_POLICY] %s", json.dumps(dict(
                 ttft_s=self._simple_ttft, tpot_s=self._draft_deadline.budget_s,
-                tpot_mode="cumulative")))
+                tpot_mode="cumulative_recoverable")))
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3981,7 +3996,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return "draft_drained"
             if (not admitted and not status.get("prefill_pending") and status.get("page_limited_ready")):
                 return "draft_page_limit"
-            return self._simple_target_due(self.ready.keys() | self._online_ready_since.keys(), now)
+            return self._simple_target_due(self.ready.keys() | self._online_ready_since.keys(),
+                                           now, status.get("progress"))
         reason = super().online_target_reason(status, admitted)
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
                 and self.s.waiting and all(req.num_output_tokens for req in self.s.running)):

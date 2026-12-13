@@ -16,6 +16,7 @@ def make_queue(monkeypatch):
              scheduler_config=NS(long_prefill_token_threshold=0))
     q._simple_carry, q._simple_ttft = True, .080
     q._simple_stream = {}
+    q._online_ready_wait = .050
     q._draft_deadline = DraftDeadline("shadow", .010)
     q._draft_deadline.draft_step_s, q._draft_deadline.target_s = .003, .004
     q._draft_deadline.last_delivery = {
@@ -35,7 +36,9 @@ def test_simple_carry_keeps_healthy_continuation_and_yields_for_deadline(monkeyp
     q = make_queue(monkeypatch)
     status = {"active_req_ids": ["carry"], "ready_req_ids": ["slack"]}
     assert q.online_target_reason(status, []) is None
-    assert q.online_target_reason(status | {"ready_req_ids": ["urgent"]}, []) == "simple_tpot"
+    assert q.online_target_reason(status | {"ready_req_ids": ["urgent"]}, []) is None
+    q._online_ready_since["urgent"] = 99.94
+    assert q.online_target_reason(status | {"ready_req_ids": ["urgent"]}, []) == "simple_ready_wait"
     assert q.online_target_reason(status | {"active_req_ids": []}, []) == "draft_drained"
     assert q.online_target_reason(status | {"page_limited_ready": ["other"]}, []) == "draft_page_limit"
     assert [r.request_id for r in q.draft_plan_requests()][:4] == ["carry", "urgent", "middle", "slack"]
@@ -56,7 +59,7 @@ def test_simple_ready_rank_and_due_prefill_share_target_batch(monkeypatch):
     q.target_allocation_fits_kv.return_value = True
     assert q._simple_target_ready(ready, ready, 64) == ("urgent", "middle", "slack")
     status = {"active_req_ids": ["carry"], "ready_req_ids": []}
-    assert q.online_target_reason(status, []) == "simple_tpot"
+    assert q.online_target_reason(status, []) == "simple_ready_batch"
     published, q.ready = q.ready, {}
     assert q.online_target_reason(status, []) == "simple_ttft"
     q.ready = published
@@ -77,6 +80,11 @@ def test_simple_cumulative_tpot_uses_real_deliveries_and_ready_limit(monkeypatch
     assert q.online_target_reason(status, []) is None
 
     q._draft_deadline.last_delivery["slack"] = (99.999, 5)
-    q._simple_stream["slack"] = (99.75, 23)
-    assert abs(q._simple_tpot_deadline("slack", 100.) - 100.) < 1e-9
+    q._simple_stream["slack"] = (99.7545, 23)
+    assert abs(q._simple_tpot_deadline("slack", 100.) - 100.0045) < 1e-9
     assert q.online_target_reason(status, []) == "simple_tpot"
+
+    # Worker READY counts are visible before publication and cap the projection.
+    del q.ready["slack"]
+    assert q.online_target_reason(status | {"progress": {"slack": 1}}, []) == "simple_tpot"
+    assert q.online_target_reason(status | {"progress": {"slack": 4}}, []) is None
