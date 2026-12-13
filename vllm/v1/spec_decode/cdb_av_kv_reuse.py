@@ -2892,10 +2892,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
-        self._draft_extension_refill_gate = is_enabled("CDB_AV_DRAFT_EXTENSION_REFILL_GATE")
-        if self._draft_extension_refill_gate and (
-                not self._draft_extension_enabled or not self.progress_kv_enabled):
-            raise ValueError("Draft Extension refill gate requires online two-domain progress")
         self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
         if self._simple_carry:
             self._simple_stream: dict[str, tuple[float, int]] = {}
@@ -3044,6 +3040,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or os.getenv('CDB_AV_K_POLICY', 'manual').strip().lower() != 'hf_confidence'
                 or self.horizon not in (None, 8) or not self._uses_mixed_prefill):
             raise ValueError('Draft Extension requires split KV and HF refill')
+        self._draft_extension_refill_gate = is_enabled("CDB_AV_DRAFT_EXTENSION_REFILL_GATE")
+        if self._draft_extension_refill_gate and (
+                not self._draft_extension_enabled or not self.online_phase_enabled):
+            raise ValueError("Draft Extension refill gate requires online Draft Extension")
         if self._kv_reservation_policy not in ('complete', 'safe_sequence', 'model_domains', 'domain_sequence', 'domain_refill'):
             raise ValueError('CDB_AV_KV_RESERVATION_POLICY must be complete, safe_sequence, model_domains, domain_sequence or domain_refill')
         if self.online_phase_enabled and not self.progress_kv_enabled:
