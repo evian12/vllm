@@ -61,8 +61,11 @@ def test_simple_ready_rank_and_due_prefill_share_target_batch(monkeypatch):
     status = {"active_req_ids": ["carry"], "ready_req_ids": []}
     assert q.online_target_reason(status, []) == "simple_ready_batch"
     published, q.ready = q.ready, {}
+    assert q.online_target_reason(status, []) is None
+    head.arrival_time = 999.929
     assert q.online_target_reason(status, []) == "simple_ttft"
     q.ready = published
+    head.arrival_time = 999.920
     assert q._simple_target_ready(ready, ready, 32) == ("urgent", "middle", "slack", "late")
 
     q._complete_domain_reservations_fit.return_value = False
@@ -88,3 +91,15 @@ def test_simple_cumulative_tpot_uses_real_deliveries_and_ready_limit(monkeypatch
     del q.ready["slack"]
     assert q.online_target_reason(status | {"progress": {"slack": 1}}, []) == "simple_tpot"
     assert q.online_target_reason(status | {"progress": {"slack": 4}}, []) is None
+
+def test_expired_ttft_does_not_terminate_carry_but_drain_still_serves(monkeypatch):
+    q = make_queue(monkeypatch)
+    request = q.s.running[-1]
+    request.num_output_tokens = 0
+    status = {"active_req_ids": ["carry"], "ready_req_ids": []}
+    for arrival, decision in ((999.905, None), (999.929, "simple_ttft"), (999.973, None)):
+        request.arrival_time = arrival
+        assert q.online_target_reason(status, []) == decision
+
+    request.arrival_time = 999.905
+    assert q.online_target_reason(status | {"active_req_ids": []}, []) == "draft_drained"

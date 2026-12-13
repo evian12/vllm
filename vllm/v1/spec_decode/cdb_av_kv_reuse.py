@@ -1076,19 +1076,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             deadline = self._simple_tpot_deadline(rid, now, progress.get(rid))
             if verify_now <= deadline <= verify_after_draft:
                 return "simple_tpot"
-        cutoff = time.time() + verify_after_draft - now - self._simple_ttft
-        if any(not request.num_output_tokens and request.arrival_time <= cutoff
-               for request in self.s.running):
+        wall = time.time()
+        if any(not request.num_output_tokens and history.prefill_would_miss_from_waiting(
+                wall - request.arrival_time, self._simple_ttft) for request in self.s.running):
             return "simple_ttft"
         if self.s.waiting:
             head = self.s.waiting.peek_request()
-            if head.arrival_time <= cutoff and self.target_refill_demand_allows():
+            if (history.prefill_would_miss_from_waiting(wall - head.arrival_time, self._simple_ttft)
+                    and self.target_refill_demand_allows()):
                 threshold = self.s.scheduler_config.long_prefill_token_threshold
                 count = min(head.num_prompt_tokens, threshold or head.num_prompt_tokens)
                 if self.target_allocation_fits_kv(head, count, computed=0, lookahead=0):
                     return "simple_ttft"
-        # An expired budget cannot justify breaking the batch indefinitely.
-        # Existing READY wait bound guarantees eventual service under load.
+        # Preserve a bounded READY wait when the deadline is already missed.
         oldest_allowed = now - self._online_ready_wait
         for rid in ready_ids:
             ready = self.ready.get(rid)
@@ -2898,7 +2898,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Simple CARRY priority requires a positive TTFT budget")
             logger.info("[CDB_SIMPLE_CARRY_POLICY] %s", json.dumps(dict(
                 ttft_s=self._simple_ttft, tpot_s=self._draft_deadline.budget_s,
-                tpot_mode="cumulative_recoverable")))
+                tpot_mode="cumulative_recoverable", ttft_mode="recoverable")))
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
