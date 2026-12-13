@@ -1065,6 +1065,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         owned = set(self.leases) | set(self.ready) | set(self.inflight)
         staged = {r.request_id for r in self.s.running} - owned
         physical_only = getattr(self, "_physical_only_admission", False)
+        if physical_only:
+            verifying = (self.ready.keys() | self.inflight.keys() | ready_in_worker) - active
+            staged.update(req.request_id for req in self.s.running
+                          if req.request_id in verifying and req.max_tokens - req.num_output_tokens > 1)
         return has_refill_demand(
             self.s.max_num_running_reqs, active, staged,
             progress=None if physical_only else getattr(self, '_kv_progress_request_id', None),
@@ -1989,7 +1993,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Find backing for the next actual Prefill allocation."""
         post_forward = getattr(self, "_post_forward_reclaim", False)
         if (not getattr(self, "_combined_prefill_reclaim", False)
-                or self._physical_prefill_overloaded()
+                or (getattr(self, "_physical_only_admission", False)
+                    and not self.target_refill_demand_allows())
                 or (not post_forward and not scheduled_verify)
                 or request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens

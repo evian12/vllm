@@ -159,7 +159,7 @@ def test_physical_prefill_pressure_preserves_resident_supply_until_slot_opens(mo
     q._combined_prefill_reclaim = q._post_forward_reclaim = True
     q._fund_prefill_after_target_commit = Mock(return_value=True)
     q.leases = q.inflight = {}
-    q.s.running = [NS(request_id=rid) for rid in ("r", "s", "t", "u")]
+    q.s.running = [NS(request_id=rid, max_tokens=8, num_output_tokens=7) for rid in ("r", "s", "t", "u")]
     q.ready = {req.request_id: {} for req in q.s.running}
     head = NS(status=RequestStatus.WAITING, num_computed_tokens=0, num_output_tokens=0,
               has_encoder_inputs=False, lora_request=None, num_prompt_tokens=5)
@@ -177,7 +177,7 @@ def test_physical_prefill_pressure_preserves_resident_supply_until_slot_opens(mo
 
     # The next new request fills the released row, rather than restoring the
     # unbounded admission policy while demand and resident work still exist.
-    q.s.running.append(NS(request_id="new"))
+    q.s.running.append(NS(request_id="new", max_tokens=8, num_output_tokens=7))
     q.ready["new"] = {}
     assert not q.target_refill_demand_allows()
     assert not q.fund_target_prefill(head, 5, {})
@@ -197,3 +197,21 @@ def test_sustained_physical_pressure_keeps_the_closest_known_completion(monkeypa
     q.s.running.remove(second)
     assert list(q._safe_kv_order()) == ["a"]
     assert q._kv_progress_request_id == "a"
+
+
+
+def test_physical_prefill_counts_live_verify_successors_as_draft_supply(monkeypatch):
+    q = make_queue(monkeypatch)
+    del q.target_refill_demand_allows
+    q._physical_only_admission = True
+    q.leases, q.inflight = {}, {}
+    q.s.running = [NS(request_id=rid, num_output_tokens=4, max_tokens=8)
+                   for rid in ("ready_a", "ready_b", "ready_c", "fresh")]
+    q.ready = {req.request_id: {} for req in q.s.running[:3]}
+    assert not q.target_refill_demand_allows()
+    q.s.running[0].num_output_tokens = 7
+    assert q.target_refill_demand_allows()
+    q.ready.pop("ready_b")
+    q.inflight["ready_b"] = {}
+    q.s.running[0].num_output_tokens = 4
+    assert not q.target_refill_demand_allows()
