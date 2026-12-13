@@ -1369,7 +1369,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         head = request.request_id
         if head in self._mixed_price_deferred:
             return False
-        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import (
+            DeliveryImpact, ServicePlan, prefer_service_plan, projected_tokens,
+        )
 
         threshold = self.s.scheduler_config.long_prefill_token_threshold
         prefill = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
@@ -1400,7 +1402,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         protects_ttft = wait+mixed_time <= deadline < wait+mixed_time+alternative
         immediate_tokens = sum(verify[r][1] for r in mixed)+int(prefill == request.num_prompt_tokens)
         pure_tokens = sum(verify[r][1] for r in pure)
-        selected = not protects_ttft and pure_tokens/alternative > immediate_tokens/mixed_time
+        current = ServicePlan(immediate_tokens, mixed_time,
+                              (DeliveryImpact(head, wait + mixed_time, (deadline,)),))
+        proposed = ServicePlan(pure_tokens, alternative,
+                               (DeliveryImpact(head, wait + mixed_time + alternative, (deadline,)),))
+        selected = prefer_service_plan(current, proposed)
         logger.info("[CDB_PRICED_TARGET_MIX] %s", json.dumps(dict(
             id=head, mixed=mixed, pure=pure, carry=sorted(carry), prefill_inputs=prefill,
             pure_inputs=pure_inputs, mixed_inputs=mixed_inputs, mixed_ms=mixed_time*1000,
@@ -2101,6 +2107,87 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
+    def reserve_local_ready_successor(self, verify, token_budget):
+        """Use a spare Target row only if its Verify and next Draft are page-resident."""
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import (
+            DeliveryImpact, ServicePlan, prefer_service_plan, projected_tokens,
+        )
+
+        history = self._draft_deadline
+        width = len(verify)
+        current_s = history.target_seconds_by_rows.get(width)
+        expanded_s = history.target_seconds_by_rows.get(width + 1)
+        if not current_s or not expanded_s or token_budget <= 0:
+            return None
+
+        clock = time.monotonic()
+        limits = self._local_ready_delivery_limits
+        outputs = {}
+        for rid, tokens in verify.items():
+            request = self.s.requests[rid]
+            expected = projected_tokens(history.service.get(rid), len(tokens),
+                                        request.max_tokens-request.num_output_tokens)
+            last = history.last_delivery.get(rid)
+            if expected is None or last is None:
+                return None
+            outputs[rid] = expected, max(0., clock-last[0])
+        committed = sum(expected for expected, _ in outputs.values())
+        current = ServicePlan(committed, current_s, tuple(
+            DeliveryImpact(rid, (age+current_s)/expected, limits)
+            for rid, (expected, age) in outputs.items()))
+        deferred = []
+        manager = self.s.kv_cache_manager
+        block = self.block_size
+        for rid in self.ready.keys() - verify.keys():
+            request = self.s.requests[rid]
+            record = self.ready[rid]
+            tokens = record["tokens"]
+            count = len(tokens) + 1
+            if (request.status != RequestStatus.RUNNING or request.is_finished()
+                    or rid in self.leases or rid in self.inflight
+                    or request.num_output_placeholders or request.has_encoder_inputs
+                    or request.lora_request is not None or not tokens or count > token_budget
+                    or request.num_computed_tokens != request.num_tokens - 1
+                    or request.spec_token_ids != list(tokens)
+                    or self.target_rebuild_inputs(rid, record)):
+                continue
+            target_end = request.num_computed_tokens + count
+            remaining = request.max_tokens-request.num_output_tokens
+            # Charge the first next input after full acceptance and bonus.
+            # At hard output exhaustion the row needs no Draft successor.
+            draft_end = target_end + 1
+            if (target_end > min(len(manager.get_block_ids(rid)[0])*block, self.s.max_model_len-1)
+                    or (remaining > count and (draft_end > len(self.cached_leases.get(rid, ()))*block
+                        or record.get("kv_valid_upto", target_end) < target_end))):
+                continue
+            expected = projected_tokens(history.service.get(rid), len(tokens), remaining)
+            if expected is not None:
+                deferred.append((expected, rid, count, request))
+
+        best = current
+        chosen = None
+        for expected, rid, count, request in sorted(deferred, key=lambda row: row[1]):
+            plan = ServicePlan(committed+expected, expanded_s, tuple(
+                DeliveryImpact(peer, (age+expanded_s)/estimate, limits)
+                for peer, (estimate, age) in outputs.items()))
+            if prefer_service_plan(best, plan):
+                best = plan
+                chosen = request, count
+        if chosen is None:
+            return None
+        request, count = chosen
+        rid = request.request_id
+        free = manager.block_pool.get_num_free_blocks()
+        allocated = manager.allocate_slots(request, count, num_lookahead_tokens=0)
+        if allocated is None or manager.block_pool.get_num_free_blocks() != free:
+            raise RuntimeError("Page-resident READY allocation lost before dispatch")
+        self._target_selected_ready.add(rid)
+        logger.info("[CDB_LOCAL_READY_SUCCESSOR] %s", json.dumps(dict(
+            id=rid, width_before=width, width_after=width+1, draft_next_input_owned=True,
+            output_rate_before=current.rate, output_rate_after=best.rate,
+            at_ns=time.monotonic_ns())))
+        return request, count, allocated
+
     def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
         """An offered row is committed only after its complete query has pages."""
         rid = request.request_id
@@ -2697,6 +2784,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
+        self._local_ready_successor = is_enabled("CDB_AV_LOCAL_READY_SUCCESSOR")
+        if self._local_ready_successor:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (not self._coordinate_verify_recovery or self._draft_deadline is None
+                    or self._draft_deadline.objective == "deadline"):
+                raise ValueError("Local READY successors need coordinated Verify and delivery history")
+            strict = online_wait_seconds("CDB_AV_LOCAL_READY_SUCCESSOR_TPOT_MS", 0)
+            self._local_ready_delivery_limits = strict, 1.5*strict, 2*strict
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
@@ -3159,7 +3255,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             rows = (len(output.scheduled_spec_decode_tokens)
                     if (getattr(self, "_joint_phase_delivery_shadow", False)
-                        or getattr(self, "_priced_prefill_draft", False))
+                        or getattr(self, "_priced_prefill_draft", False)
+                     or getattr(self, "_local_ready_successor", False))
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)

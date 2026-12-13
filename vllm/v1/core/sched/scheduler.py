@@ -971,6 +971,21 @@ class Scheduler(SchedulerInterface):
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
 
+        if (getattr(p2, "_local_ready_successor", False)
+                and not preempted_reqs and not self.use_pp and not self.need_mamba_block_aligned_split
+                and 0 < len(scheduled_spec_decode_tokens) < self.max_num_running_reqs
+                and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
+            extra = p2.reserve_local_ready_successor(scheduled_spec_decode_tokens, token_budget)
+            if extra is not None:
+                request, count, blocks = extra
+                rid = request.request_id
+                scheduled_running_reqs.append(request)
+                req_to_new_blocks[rid] = blocks
+                num_scheduled_tokens[rid] = count
+                scheduled_spec_decode_tokens[rid] = request.spec_token_ids
+                request.spec_token_ids = []
+                token_budget -= count
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens

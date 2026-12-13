@@ -400,3 +400,55 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize(("barrier", "rows"), [(None, 2), ("draft_page", 1),
+                                                  ("peer_tpot", 1), ("forward_cost", 1)])
+def test_local_ready_successor_spends_only_a_proved_profitable_target_row(
+        tmp_path, monkeypatch, barrier, rows):
+    from transformers import OPTConfig
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+
+    OPTConfig(max_position_embeddings=256).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4, max_num_batched_tokens=64,
+                                 max_model_len=256, num_blocks=32, skip_tokenizer_init=True,
+                                 num_speculative_tokens=8)
+    for rid in ("first", "extra"):
+        request, = create_requests(1, num_tokens=12, max_tokens=16, req_ids=[rid])
+        scheduler.add_request(request)
+    assert scheduler.schedule().num_scheduled_tokens == {"first": 12, "extra": 12}
+    for request in scheduler.requests.values():
+        request.append_output_token_ids(42)
+        request.spec_token_ids = [43]
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s, q.window, q.block_size, q.max_k = scheduler, 1, 16, 8
+    q._model_domain_pool = DraftDomainBlockPool(32, False, 16)
+    q._kv_reservation_policy, q._kv_progress_request_id = "domain_refill", "first"
+    q._coordinate_verify_recovery = q._exact_reclaim_deficit = q._local_ready_successor = True
+    q._local_ready_delivery_limits = (.01, .015, .020)
+    q.online_phase_enabled = True
+    q.ready = {rid: {"tokens": [43]} for rid in scheduler.requests}
+    q.leases, q.inflight, q.draft_wait = {}, {}, {}
+    q.cached_leases = {}
+    if barrier != "draft_page":
+        q.cached_leases["extra"] = q.draft_pool.get_new_blocks(1)
+    q._verify_cache_debt, q._verify_temporary, q._target_page_wait = {}, {}, {}
+    q.refresh_draft_wait = lambda: None
+    q.select_target_ready = lambda *args: ("first",)
+    q._draft_deadline = deadline = DraftDeadline("shadow", .04, objective="joint")
+    deadline.service = {"first": (4, 4, 8), "extra": (4, 4, 8)}
+    deadline.target_seconds_by_rows = {1: .006, 2: .014 if barrier == "forward_cost" else .007}
+    deadline.last_delivery["first"] = (.9862 if barrier == "peer_tpot" else .990, 2)
+    monkeypatch.setattr("time.monotonic", lambda: 1.)
+    scheduler._cdb_p2 = q
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks(), q.draft_pool.get_num_free_blocks()
+
+    batch = scheduler.schedule()
+    assert len(batch.scheduled_spec_decode_tokens) == rows
+    assert set(batch.num_scheduled_tokens) == q._target_selected_ready
+    assert not batch.preempted_req_ids
+    assert free == (scheduler.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    q.draft_pool.get_num_free_blocks())

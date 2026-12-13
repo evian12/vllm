@@ -175,6 +175,50 @@ class TargetBatchCost:
 
 
 @dataclass(frozen=True)
+class DeliveryImpact:
+    """When a request crosses a service limit in the alternative plan."""
+
+    request_id: str
+    seconds: float
+    limits: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class ServicePlan:
+    """Estimate equally scoped work that the allocator has already proved."""
+
+    useful_tokens: float
+    seconds: float
+    deliveries: tuple[DeliveryImpact, ...] = ()
+
+    @property
+    def rate(self):
+        return self.useful_tokens / self.seconds
+
+
+def prefer_service_plan(current, candidate):
+    """Increase output rate while protecting affected requests' frozen limits."""
+    if any(not math.isfinite(plan.seconds) or plan.seconds <= 0
+           or not math.isfinite(plan.useful_tokens) or plan.useful_tokens < 0
+           for plan in (current, candidate)):
+        return False
+    if candidate.rate <= current.rate:
+        return False
+    original = {impact.request_id: impact for impact in current.deliveries}
+    updated = {impact.request_id: impact for impact in candidate.deliveries}
+    if (original.keys() != updated.keys() or len(original) != len(current.deliveries)
+            or len(updated) != len(candidate.deliveries)):
+        raise ValueError("Service plans must cover the same affected requests once")
+    for rid, first in original.items():
+        second = updated[rid]
+        if first.limits != second.limits:
+            raise ValueError("Service limits must stay fixed while comparing plans")
+        if any(first.seconds <= threshold < second.seconds for threshold in first.limits):
+            return False
+    return True
+
+
+@dataclass(frozen=True)
 class TargetOrderPrice:
     mixed_seconds: float
     verify_first_seconds: float
@@ -184,7 +228,8 @@ class TargetOrderPrice:
 
     @property
     def prefer_verify_first(self):
-        return not self.protects_ttft and self.verify_first_seconds < self.mixed_seconds
+        return not self.protects_ttft and prefer_service_plan(
+            ServicePlan(1, self.mixed_seconds), ServicePlan(1, self.verify_first_seconds))
 
 
 def price_target_orders(costs, *, second_rows, second_inputs, extra_verify_inputs,
@@ -257,7 +302,7 @@ def prefer_draft(
             or not math.isfinite(immediate_tokens) or immediate_tokens < 0
             or not math.isfinite(waiting_budget_seconds) or waiting_budget_seconds <= 0):
         return None
-    baseline = immediate_tokens / target_seconds
+    best_plan = ServicePlan(immediate_tokens, target_seconds)
     eligible = [row for row in deliveries
                 if 0 < row.ready_after_s <= waiting_budget_seconds
                 and math.isfinite(row.expected_tokens) and row.expected_tokens > 0]
@@ -280,8 +325,9 @@ def prefer_draft(
                 verify_seconds = target_seconds_by_rows.get(current_rows + len(group))
                 if verify_seconds is None or not math.isfinite(verify_seconds) or verify_seconds <= 0:
                     continue
-            throughput = (immediate_tokens + sum(row.expected_tokens for row in group)) / (
-                verify_seconds + wait)
-            if throughput > (baseline if best is None else best.tokens_per_s):
-                best = PhaseChoice(wait, tuple(row.request_id for row in group), throughput)
+            plan = ServicePlan(immediate_tokens + sum(row.expected_tokens for row in group),
+                               verify_seconds + wait)
+            if prefer_service_plan(best_plan, plan):
+                best = PhaseChoice(wait, tuple(row.request_id for row in group), plan.rate)
+                best_plan = plan
     return best
