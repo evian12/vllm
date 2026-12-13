@@ -999,13 +999,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
                       for r in self.s.running),
                 tuple(self.draft_wait), tuple(self.ready), tuple(self.inflight))
 
+    def _draft_extension_yields_to_waiting(self):
+        return bool(self.s.waiting) and (
+            not getattr(self, "_draft_extension_refill_gate", False)
+            or self.target_refill_demand_allows()
+        )
+
     def offer_draft_extension(self, status):
         # The normal in-window planner has already returned no plans.
-        if (self.s.waiting or not status['active_req_ids'] or status['slots'] < 1
+        offers = status.get("draft_extension_offers", ())
+        if (not offers or not status['active_req_ids'] or status['slots'] < 1
                 or len(status['active_req_ids']) >= self.s.max_num_scheduled_tokens
-                or status['remaining_steps'] == 0):
+                or status['remaining_steps'] == 0 or self._draft_extension_yields_to_waiting()):
             return
-        for ticket in status.get('draft_extension_offers', ()):
+        for ticket in offers:
             rid, _, _, progress = ticket
             request = self.s.requests[rid]
             if (request.max_tokens - request.num_output_tokens < progress + 2
@@ -1020,7 +1027,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def take_draft_extension(self):
         pending = self.__dict__.pop('_draft_extension_pending', None)
-        if pending is None or self.s.waiting:
+        if pending is None or self._draft_extension_yields_to_waiting():
             return None
         ticket, snapshot = pending
         rid, window, step, _ = ticket
@@ -2885,6 +2892,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
+        self._draft_extension_refill_gate = is_enabled("CDB_AV_DRAFT_EXTENSION_REFILL_GATE")
+        if self._draft_extension_refill_gate and (
+                not self._draft_extension_enabled or not self.progress_kv_enabled):
+            raise ValueError("Draft Extension refill gate requires online two-domain progress")
         self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
         if self._simple_carry:
             self._simple_stream: dict[str, tuple[float, int]] = {}

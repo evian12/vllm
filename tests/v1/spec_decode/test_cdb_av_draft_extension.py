@@ -104,3 +104,16 @@ def test_queue_respects_existing_kv_safety_check(queue):
     queue.draft_allocation_fits_kv = lambda *_: False
     offer(queue)
     assert queue.take_draft_extension() is None
+
+def test_queue_extension_can_share_when_waiting_cannot_use_current_refill(queue):
+    queue._draft_extension_refill_gate = True
+    queue.s.waiting.append("waiting")
+    queue.target_refill_demand_allows = lambda: False
+    offer(queue)
+    assert queue.take_draft_extension() == TICKET
+
+    offer(queue)
+    queue.target_refill_demand_allows = lambda: True
+    assert queue.take_draft_extension() is None
+    offer(queue)
+    assert queue.take_draft_extension() is None
