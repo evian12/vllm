@@ -196,3 +196,28 @@ def test_physical_ready_ack_uses_only_actual_remaining_draft_deficit(monkeypatch
     assert sync == ["test"]
     assert queue.draft_pool.get_num_free_blocks() == free + 1
     assert worker.cached["r"]["tokens"] == tokens
+
+
+def test_physical_ready_can_donate_again_after_new_shortage(monkeypatch):
+    queue, worker, _, pages, _, tokens, sync = ready_pair(monkeypatch)
+    queue._physical_only_admission = True
+    queue.s.kv_cache_manager.block_pool.get_num_free_blocks = lambda: 0
+    free = queue.draft_pool.get_num_free_blocks()
+    assert queue.trim_ready_draft_pages("r", 1, free + 1)["valid_inputs"] == 16
+    assert queue.trim_ready_draft_pages("r", 0, free + 1) is None
+    used = queue.draft_pool.get_new_blocks(free + 1)
+    assert pages[1] in used
+    monkeypatch.setattr("torch.cuda.synchronize", lambda device: sync.append(device))
+    genuine_rpc = queue.rpc
+
+    def stale(operation, payload):
+        with pytest.raises(RuntimeError, match="Stale or repeated"):
+            genuine_rpc(operation, {**payload, "prior_valid_inputs": 24})
+        return genuine_rpc(operation, payload)
+
+    queue.rpc = stale
+    ack = queue.trim_ready_draft_pages("r", 0, 1)
+    assert ack["released"] == [pages[0].block_id] and ack["valid_inputs"] == 0
+    assert sync == ["test", "test"] and all(page.ref_cnt == 1 for page in used)
+    assert worker.cached["r"]["tokens"] == queue.ready["r"]["tokens"] == tokens
+    assert worker.cached["r"]["blocks"] == [] and queue.cached_leases["r"] == []

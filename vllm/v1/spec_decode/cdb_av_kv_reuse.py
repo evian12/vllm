@@ -897,7 +897,8 @@ class ReuseDraftSession(PersistentDraftSession):
         return result
 
     def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep, *,
-                         window=None, step=None, candidate_count=None, host=None, host_store=None):
+                         window=None, step=None, candidate_count=None, host=None, host_store=None,
+                         prior_valid_inputs=None):
         """Detach an acknowledged READY cache suffix without changing candidates."""
         same_window = window is not None
         if same_window:
@@ -937,7 +938,15 @@ class ReuseDraftSession(PersistentDraftSession):
         previous = member.get('ready_trim')
         if previous == proof and member['blocks'] == proof['kept']:
             return proof
-        if previous is not None or member['blocks'] != blocks:
+        if prior_valid_inputs is None:
+            valid_owner = previous is None
+        else:
+            valid_owner = (not same_window and host is None and previous is not None
+                           and 'host' not in previous and previous['kept'] == blocks
+                           and previous['valid_inputs'] == prior_valid_inputs
+                           and member.get('kv_valid_upto') == prior_valid_inputs
+                           and proof['valid_inputs'] <= prior_valid_inputs)
+        if not valid_owner or member['blocks'] != blocks:
             raise RuntimeError('Stale or repeated Worker READY trim')
         if host is not None:
             host_ack = proof["host"]
@@ -3370,7 +3379,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             pages = (self.leases if fresh else self.cached_leases).get(did)
             if (not pages or did not in owners or req is None or req.is_finished()
                     or (not fresh and did in self.leases) or did in self.inflight
-                    or did == pin or 'kv_valid_upto' in row
+                    or did == pin or ('kv_valid_upto' in row and not physical_only)
                     or any(b.ref_cnt != 1 or b.is_null for b in pages)):
                 continue
             candidates = row["candidate_count"] if fresh else len(row["tokens"])
@@ -3384,10 +3393,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 growth = verify_growth(req, candidates, row)
                 offers.append((did, expendable, growth))
                 if exact:
-                    valid = row["context_tokens"] + candidates - 1
+                    logical_valid = row["context_tokens"] + candidates - 1
+                    resident_valid = row.get("kv_valid_upto", logical_valid)
                     priority = 0. if terminal else self._ready_reclaim_urgency(did, now)
-                    offer = ReadySuffix(did, len(pages), expendable, 0 if terminal else valid, priority)
-                    exact_offers.append((offer, growth, 0 if terminal else valid + 2))
+                    offer = ReadySuffix(
+                        did, len(pages), expendable, 0 if terminal else resident_valid, priority)
+                    exact_offers.append((offer, growth, 0 if terminal else logical_valid + 2))
         if exact:
             receiver_growth = verify_growth(request, 1 if first_draft else cap)
             if physical_only:
@@ -3425,13 +3436,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         and self._fund_draft_from_host_snapshot(request, extra, receiver_growth))
         for did, keep in plan:
             row = window_ready[did] if did in window_ready else self.ready[did]
+            candidates = row['candidate_count'] if did in window_ready else len(row['tokens'])
+            previous_valid = row.get('kv_valid_upto', row['context_tokens'] + candidates - 1)
             ack = self._ack_ready_suffix(
                 did, keep, physical_requirement=extra if physical_only else None,
                 window_ready=window_ready.get(did))
             if ack is None:
                 raise RuntimeError('Prechecked READY Draft funding lost ownership')
             tokens = ack["tokens"] if did in window_ready else row["tokens"]
-            discarded = row['context_tokens'] + len(tokens) - 1 - ack['valid_inputs']
+            discarded = previous_valid - ack['valid_inputs']
             if discarded > 0 and getattr(self, "_packed_ready_recovery", False):
                 row['packed_ready_recovery'] = True
             if did in window_ready:
@@ -3569,7 +3582,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ready = window_ready if fresh else self.ready.get(rid)
         holdings = self.leases if fresh else self.cached_leases
         blocks = holdings.get(rid)
-        if (ready is None or not blocks or 'kv_valid_upto' in ready
+        physical_only = getattr(self, "_physical_only_admission", False)
+        if (ready is None or not blocks
+                or ('kv_valid_upto' in ready and (not physical_only or fresh))
                 or type(keep) is not int or not 0 <= keep < len(blocks)):
             return None
         claims = self._safe_kv_claims()
@@ -3578,7 +3593,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         draft_free = self.draft_pool.get_num_free_blocks()
         released = len(blocks) - keep
-        if getattr(self, "_physical_only_admission", False):
+        if physical_only:
             if physical_requirement is None or released > physical_requirement - draft_free:
                 return None
         else:
@@ -3600,6 +3615,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                              ready['context_tokens'] + count - 1))
         payload = dict(request=rid, fingerprint=ready['fingerprint'], blocks=ids,
                        keep=keep, candidates=None if fresh else ready['tokens'])
+        if 'kv_valid_upto' in ready:
+            payload['prior_valid_inputs'] = ready['kv_valid_upto']
         if fresh:
             payload.update(window=self.window, step=self._p3_steps, candidate_count=count)
             expected.update(window=self.window, step=self._p3_steps)
