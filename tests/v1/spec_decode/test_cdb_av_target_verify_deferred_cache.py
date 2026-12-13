@@ -516,3 +516,26 @@ def test_physical_verify_batch_preview_matches_actual_free_page():
     pool.get_new_blocks(1)
     assert q._durable_verify_batch(["row"], 64) == []
     assert not q.rpc.called
+
+
+@pytest.mark.parametrize("donor, expected", [("peer", "pin"), ("pin", "row")])
+def test_physical_verify_handoff_uses_existing_finisher_until_it_donates(donor, expected):
+    q, row, owned, _, pool = make_queue()
+    q._physical_only_admission = True
+    q.window = 1
+    q._target_page_wait = {}
+    q.s.requests["pin"] = NS(request_id="pin", is_finished=lambda: False)
+    q.s.max_model_len = 128
+    filler = pool.get_new_blocks(pool.get_num_free_blocks())
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+
+    def fund(*args):
+        pool.free_blocks(filler[:1])
+        return donor, 1, 0, True
+
+    q._fund_stalled_verify_from_host = Mock(side_effect=fund)
+    q.reclaim_unwritten_after_verify = Mock(return_value=False)
+    manager.allocate_slots = Mock(side_effect=lambda *args, **kwargs: pool.get_new_blocks(1))
+    assert q.reserve_target_ready(row, 8, {}, {})
+    assert q._kv_progress_request_id == expected

@@ -2444,7 +2444,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         possible = self.ready.keys() - unavailable
         folded = []
         now = time.monotonic()
-        for donor in sorted(possible, key=lambda r: self.s.requests[r].num_computed_tokens):
+        pin = self._live_progress_id(claims.values()) if physical_only else None
+        ranked = sorted(possible, key=lambda r: (
+            r == pin, self._ready_reclaim_urgency(r, now) if physical_only else 0.,
+            self.s.requests[r].num_computed_tokens))
+        for donor in ranked:
             peer = self.s.requests[donor]
             owned, = manager.coordinator.get_blocks(donor)
             keep = len(owned) - missing
@@ -2471,8 +2475,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (physical_only and keep > 0 and logical_end - resident_end == existing_debt
                     and donor not in self._verify_cache_debt):
                 cost = rebuild + self._ready_reclaim_urgency(donor, now)
-                folded.append((cost, donor, keep, owned, rebuild))
-        for _, donor, keep, owned, rebuild in sorted(folded):
+                folded.append((donor == pin, cost, donor, keep, owned, rebuild))
+        for _, _, donor, keep, owned, rebuild in sorted(folded):
             if not self._release_target_suffix(donor, keep, owned):
                 continue
             self._drop_host_kv("Target", donor, self._target_host)
@@ -2519,10 +2523,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 at_ns=time.monotonic_ns())))
         if escape is not None:
             donor, missing, free, host_saved = escape
-            self._kv_progress_request_id = rid
+            pin = None
+            if getattr(self, "_physical_only_admission", False):
+                previous = self.s.requests.get(getattr(self, "_kv_progress_request_id", None))
+                if previous is not None and not previous.is_finished() and previous.request_id != donor:
+                    pin = previous.request_id
+            self._kv_progress_request_id = pin or rid
             event = "CDB_TARGET_VERIFY_HOST_ESCAPE" if host_saved else "CDB_TARGET_VERIFY_FOLDED_ESCAPE"
             logger.info("[%s] %s", event, json.dumps(dict(
-                id=rid, donor=donor, deficit=missing, free_before=free, window=self.window)))
+                id=rid, donor=donor, deficit=missing, free_before=free, window=self.window,
+                progress=self._kv_progress_request_id)))
         if temporary:
             self._verify_temporary[rid] = keep
         self._target_page_wait.pop(rid, None)
