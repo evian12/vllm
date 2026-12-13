@@ -755,6 +755,7 @@ def test_late_refill_competes_only_with_work_in_progress(monkeypatch, case):
 @pytest.mark.parametrize("case", [
     "target", "draft", "full", "full_kv", "room", "already_lost", "no_work",
     "spare", "stale", "no_history", "no_overlap", "ending", "has_tier", "before_first",
+    "late_at_delivery", "still_fits", "late_full", "fits_full", "unknown_service",
 ])
 def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
     from types import SimpleNamespace as NS
@@ -778,6 +779,13 @@ def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
     q._draft_deadline = NS(service={"0": (8, 16, 16)}, target_cycle_s=.04, target_s=.02,
                            target_seconds_by_rows={})
     q._mixed_prefill_cost = {}
+    if case in ("late_at_delivery", "still_fits", "late_full", "fits_full", "unknown_service"):
+        head.arrival_time = 29.895
+        if case == "unknown_service":
+            q._draft_deadline.target_s = None
+        else:
+            price = .010 if case in ("still_fits", "fits_full") else .030
+            q._mixed_prefill_cost = {(1, 0): (2, price), (3, 1): (2, price), (3, 2): (2, .04)}
     q._best_delivery_pace = {"0": .015}
     # 50 remaining at 18 ms each.  Four residents share up to 50 more
     # tokens, costing 225 ms. A peer about to finish costs only 4.5 ms.
@@ -794,14 +802,15 @@ def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
     q.inflight = {}
     q._target_selected_ready = set() if case in ("draft", "no_work") else {"0"}
     q.leases = {"1": [1]} if case == "draft" else {}
-    if case in ("full", "full_kv"):
+    protected = case in ("draft", "target", "full", "late_at_delivery", "late_full")
+    if case in ("full", "full_kv", "late_full", "fits_full"):
         q.ready = {k: {"tokens": [1, 2]} for k in q.s.requests}
-        q._durable_verify_batch = lambda ids, budget: ids if case == "full" else ids[:-1]
-        assert q._retain_delivery_batch(tuple(q.ready), 64) is (case == "full")
+        q._durable_verify_batch = lambda ids, budget: ids[:-1] if case == "full_kv" else ids
+        assert q._retain_delivery_batch(tuple(q.ready), 64) is protected
         assert q.target_refill_demand_allows()  # never undo an offered trade
     else:
-        assert q.target_refill_demand_allows() is (case not in ("draft", "target"))
-    assert getattr(q, "_late_risk_head", None) == ("head" if case in ("draft", "target", "full") else None)
+        assert q.target_refill_demand_allows() is not protected
+    assert getattr(q, "_late_risk_head", None) == ("head" if protected else None)
 
 
 @pytest.mark.parametrize("case", [

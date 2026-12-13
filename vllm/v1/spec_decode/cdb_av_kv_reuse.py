@@ -1068,11 +1068,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         tier = next(((ttft, tpot) for ttft, tpot in self._mixed_prefill_budgets
                      if age + cycle <= ttft), None)
         if tier is None:
-            # The head cannot gain a TTFT tier. Compare useful overlap with
-            # the cost of waiting for a release, even after all timed rows left.
+            # A full cycle can miss while an immediate Prefill can still fit.
+            # Only compare KV overlap after actual expiration.
+            rows = len(getattr(self, "_target_selected_ready", ()))
+            if self._late_delivery_risk(head, cycle, age=age, rows_now=rows):
+                return True
             return (age >= self._mixed_prefill_budgets[-1][0]
-                    and (self._late_delivery_risk(head, cycle)
-                         or self._prefer_release_before_refill(head, cycle)))
+                    and self._prefer_release_before_refill(head, cycle))
         now = time.monotonic()
         capacity = required = 0.
         horizon = float("inf")
@@ -1348,9 +1350,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return dict(before=prior, after=peak, peers=peers, horizon=horizon,
                     serial_tokens=(peak - prior) * block / peers)
 
-    def _late_delivery_risk(self, head, cycle, *, verify=(), token_budget=None):
+    def _first_token_service(self, prompt, verify_rows):
+        """Use the nearest no-shorter observed prompt at this actual width."""
+        band = (prompt - 1) // 64
+        costs = [(size, value) for (rows, size), (_, value) in self._mixed_prefill_cost.items()
+                 if rows == verify_rows and size >= band]
+        return min(costs)[1] if costs else self._draft_deadline.target_s
+
+    def _late_delivery_risk(self, head, cycle, *, age, rows_now, verify=(), token_budget=None):
         """Compare one more stream with the attainable tiers of a full cohort."""
         if not getattr(self, "_delivery_cost", None) or not cycle:
+            return False
+        last = self._mixed_prefill_budgets[-1][0]
+        service = self._first_token_service(head.num_prompt_tokens, rows_now)
+        if age < last and (not service or age + service <= last):
             return False
         rows = self.s.running
         if (len(rows) < self.s.max_num_running_reqs or head.max_tokens <= 1
@@ -1383,7 +1396,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._late_risk_head = head.request_id
                 logger.info("[CDB_LATE_DELIVERY_RISK] %s", json.dumps(dict(
                     head=head.request_id, owner=key, window=self.window, live=len(rows),
-                    overlap=overlap, full=bool(verify), ready=ready,
+                    overlap=overlap, full=bool(verify), ready=ready, age=age,
+                    service=service, verify_rows=rows_now, before_expiry=age < last,
                     drafting=self._p3_window_open, **risk)))
             return True
         return False
@@ -1556,8 +1570,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         history = self._draft_deadline
         cycle = history.target_cycle_s
         age = time.time() - head.arrival_time
-        if (age >= self._mixed_prefill_budgets[-1][0]
-                and self._late_delivery_risk(head, cycle, verify=selected, token_budget=token_budget)):
+        if self._late_delivery_risk(head, cycle, age=age, rows_now=len(selected) - 1,
+                                    verify=selected, token_budget=token_budget):
             return True
         pure = history.target_seconds_by_rows.get(len(selected))
         shape = len(selected) - 1, (head.num_prompt_tokens - 1) // 64
@@ -4562,10 +4576,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             oldest = min(self._online_ready_since[r] if r in fresh else self.ready[r]["ready_at"]
                          for r in ready)
             steps = min(steps, max(0., (oldest + self._online_ready_wait - time.monotonic()) / step))
-        band = (prompt - 1) // 64
-        costs = [(size, value) for (rows, size), (_, value) in self._mixed_prefill_cost.items()
-                 if rows == len(ready) and size >= band]
-        service = min(costs)[1] if costs else history.target_s
+        service = self._first_token_service(prompt, len(ready))
         # Allow one observed step for the boundary and client handoff.
         soon = age + service + step
         later = soon + steps * step
