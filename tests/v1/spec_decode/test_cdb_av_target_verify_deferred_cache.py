@@ -677,3 +677,67 @@ def test_prefill_with_an_idle_target_row_needs_a_complete_prompt_and_free_draft_
     prompt.status = RequestStatus.PREEMPTED
     assert not q.physical_idle_prefill_fits(prompt, 0, 33)
     assert not q.rpc.called
+
+
+def test_target_can_retrim_a_folded_idle_donor_for_the_blocked_ready_owner(monkeypatch):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_persistent import worker_rpc
+    from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
+
+    q, row, _, _, pool = make_queue(other_pages=3)
+    q._target_verify_host_escape = q._physical_only_admission = True
+    q._target_host, q.leases, q.inflight = {}, {}, {}
+    q.cached_leases = {"donor": [object()]}
+    q.commits = {"donor": {"generated": [7]}}
+    q.window = 1
+    q._target_ready_candidates = {"row"}
+    q._kv_progress_request_id = "row"
+    donor = NS(request_id="donor", num_computed_tokens=47, num_tokens=48,
+               status=RequestStatus.RUNNING, num_output_placeholders=0,
+               is_finished=lambda: False, spec_token_ids=[], has_encoder_inputs=False,
+               lora_request=None, prompt_token_ids=list(range(47)), output_token_ids=[99])
+    q.s.requests["donor"] = donor
+    context = RefillQueue.context(donor)
+    q.draft_wait = {"donor": dict(request=donor, context=context, computed=47)}
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 0)
+    q.s.running = [row, donor]
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    cpu_pages, = q.s.kv_cache_manager.coordinator.get_blocks("donor")
+    original = [page.block_id for page in cpu_pages]
+    runner_donor = NS(block_ids=[list(original)])
+    runner = NS(requests={"donor": runner_donor}, input_batch=NS(req_id_to_index={}))
+    syncs = []
+
+    def synchronize():
+        assert pool.get_num_free_blocks() == 0
+        syncs.append(tuple(runner_donor.block_ids[0]))
+
+    def rpc(operation, payload):
+        ack = worker_rpc(runner, "p2_" + operation, payload)
+        assert worker_rpc(runner, "p2_" + operation, payload) == ack
+        return ack
+
+    monkeypatch.setattr("torch.cuda.synchronize", synchronize)
+    q.rpc = rpc
+    assert q._fund_stalled_verify_from_host(row, 4, {}) == ("donor", 1, 0, False)
+    assert pool.get_num_free_blocks() == 1
+    assert q._verify_cache_debt == {"donor": 15}
+    assert donor.num_computed_tokens == q.draft_wait["donor"]["computed"] == 32
+    pool.get_new_blocks(1)
+
+    q._kv_progress_request_id = "pin"
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    q._kv_progress_request_id = "row"
+    q.s.max_num_scheduled_tokens = 39
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    q.s.max_num_scheduled_tokens = 40
+    q.draft_wait["donor"]["computed"] = 47
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    q.draft_wait["donor"]["computed"] = 32
+    assert len(syncs) == 1 and pool.get_num_free_blocks() == 0
+    assert q._fund_stalled_verify_from_host(row, 4, {}) == ("donor", 1, 0, False)
+    assert pool.get_num_free_blocks() == 1
+    assert q._verify_cache_debt == {"donor": 31}
+    assert donor.num_computed_tokens == q.draft_wait["donor"]["computed"] == 16
+    assert [p.block_id for p in cpu_pages] == runner_donor.block_ids[0] == original[:1]
+    assert syncs == [tuple(original), tuple(original[:2])]

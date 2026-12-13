@@ -2577,7 +2577,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if missing <= 0 or needed > receiver.max_target:
             return None
         physical_only = getattr(self, "_physical_only_admission", False)
-        if physical_only and free == 0 and self.draft_pool.get_num_free_blocks() == 0:
+        both_empty = physical_only and free == 0 and self.draft_pool.get_num_free_blocks() == 0
+        if both_empty:
             self._note_physical_refill_pressure("Target")
         if physical_only:
             budget = self.s.max_num_scheduled_tokens
@@ -2607,6 +2608,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         folded = []
         now = time.monotonic()
         pin = self._live_progress_id(claims.values()) if physical_only else None
+        retry_folded_idle = both_empty and pin == rid
         ranked = sorted(possible | idle, key=lambda r: (
             r in idle, r == pin, self._ready_reclaim_urgency(r, now) if physical_only else 0.,
             self.s.requests[r].num_computed_tokens))
@@ -2618,7 +2620,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             logical_end = peer.num_tokens - 1
             record = self.ready.get(donor)
             waiting = getattr(self, "draft_wait", {}).get(donor)
-            if record is None and (peer.spec_token_ids or resident_end != logical_end
+            prior_idle_debt = self._verify_cache_debt.get(donor, 0)
+            repeat = (retry_folded_idle and donor in idle
+                      and 0 < prior_idle_debt == logical_end - resident_end)
+            if record is None and (peer.spec_token_ids or (resident_end != logical_end and not repeat)
                                    or peer.has_encoder_inputs or peer.lora_request is not None):
                 continue
             if waiting is not None and (waiting["request"] is not peer
@@ -2651,12 +2656,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return donor, missing, free, True
             # Fold known inputs into the donor's ordinary Verify when host
             # storage cannot fund this real shortage. Its candidates stay live.
-            existing_debt = record.get("target_rebuild", 0) if record is not None else 0
+            existing_debt = record.get("target_rebuild", 0) if record is not None else prior_idle_debt
             if (physical_only and keep > 0 and logical_end - resident_end == existing_debt
-                    and donor not in self._verify_cache_debt):
+                    and (repeat or donor not in self._verify_cache_debt)):
                 cost = rebuild + self._ready_reclaim_urgency(donor, now)
-                folded.append((donor == pin, cost, donor, keep, owned, rebuild, waiting))
-        for _, _, donor, keep, owned, rebuild, waiting in sorted(folded):
+                folded.append((repeat, donor == pin, cost, donor, keep, owned, rebuild, waiting))
+        for repeat, _, _, donor, keep, owned, rebuild, waiting in sorted(folded):
             if not self._release_target_suffix(donor, keep, owned):
                 continue
             self._drop_host_kv("Target", donor, self._target_host)
@@ -2667,9 +2672,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if donor in self.ready:
                 self.ready[donor]["target_rebuild"] = rebuild
             else:
+                old_debt = self._verify_cache_debt.get(donor, 0)
                 self._verify_cache_debt[donor] = rebuild
                 logger.info("[CDB_TARGET_IDLE_KV_DONOR] %s", json.dumps(dict(
                     donor=donor, receiver=rid, pages=missing, rebuild=rebuild, window=self.window)))
+                if repeat:
+                    logger.info("[CDB_TARGET_REPEAT_IDLE_RECLAIM] %s", json.dumps(dict(
+                        id=rid, donor=donor, pages=missing, free_before=free, old_debt=old_debt,
+                        rebuild=rebuild, window=self.window, at_ns=time.monotonic_ns())))
             return donor, missing, free, False
         return None
 
