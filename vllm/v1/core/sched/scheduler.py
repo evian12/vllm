@@ -677,7 +677,7 @@ class Scheduler(SchedulerInterface):
                 )
                 backed_idle_prefill = can_fill_backed_idle_row and p2.backed_idle_prefill_demand()
                 late_sole_prefill = (
-                    can_fill_backed_idle_row and not backed_idle_prefill
+                    can_fill_backed_idle_row
                     and getattr(p2, "_price_backed_prefill_drain", False) is True
                     and p2.late_sole_prefill_allowed()
                 )
@@ -892,7 +892,8 @@ class Scheduler(SchedulerInterface):
                                          or target_running_count >= self.max_num_running_reqs))
                     if use_idle_row:
                         refill_allowed = (not load_kv_async and p2.physical_idle_prefill_fits(
-                            request, num_computed_tokens, num_new_tokens))
+                            request, num_computed_tokens, num_new_tokens,
+                            allow_initial_chunk=late_sole_prefill))
                     fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
                             and refill_allowed

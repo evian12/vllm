@@ -1157,22 +1157,36 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return (time.time() - head.arrival_time >= 2 * self._composition_ttft
                 and self._backed_prefill_preserves_delivery(time.monotonic()))
 
-    def physical_idle_prefill_fits(self, request, computed, count):
+    def physical_idle_prefill_fits(self, request, computed, count, *, allow_initial_chunk=False):
         """Use a Target idle row only when both prompt operations have backing."""
         if (request.status != RequestStatus.WAITING or request.num_computed_tokens
                 or request.num_output_tokens or request.has_encoder_inputs
-                or request.lora_request is not None or count <= 0
-                or computed + count != request.num_prompt_tokens):
+                or request.lora_request is not None or count <= 0):
             return False
-        # Draft processes the full prompt once Target emits the first token.
-        # This extra resident receives no lease or cross-request reclaim here.
-        draft_pages = (request.num_prompt_tokens + self.block_size - 1) // self.block_size
+        prompt = request.num_prompt_tokens
+        split = computed + count != prompt
+        if split:
+            if not allow_initial_chunk or computed:
+                return False
+            scheduler = self.s
+            budget = scheduler.max_num_scheduled_tokens
+            max_chunk = min(budget, scheduler.scheduler_config.long_prefill_token_threshold or budget)
+            verify_room = (scheduler.max_num_running_reqs - 1) * (self.max_k + 1)
+            second_budget = min(max_chunk, budget - verify_room)
+            # An already chunked prompt may start here if one ordinary mixed
+            # Target batch can still finish it.
+            if not (prompt > max_chunk and count <= max_chunk and 0 < prompt - count <= second_budget):
+                return False
+        # The first Draft must still fit the complete confirmed prefix. For
+        # split Target Prefill, account for its first committed token as well.
+        draft_pages = (prompt + split + self.block_size - 1) // self.block_size
         free = self.draft_pool.get_num_free_blocks()
         if request.max_tokens == 1:
             return True
         backed = (draft_pages <= free
                   and (not getattr(self, "_backed_draft_supply", False)
-                       or self._can_supply_another_first_draft(request, free)))
+                       or self._can_supply_another_first_draft(
+                           request, free, require_single_forward=not split)))
         if not backed or not getattr(self, "_price_backed_draft_kv", False):
             return backed
         target, draft = self._backed_prefill_kv_pressure(request, free)
@@ -1716,7 +1730,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return progress_after_growth(*free, claims, rid, target=target, draft=draft,
                                      margin=self._kv_progress_margin(), progress=pin) is not None
 
-    def _can_supply_another_first_draft(self, request, free):
+    def _can_supply_another_first_draft(self, request, free, *, require_single_forward=True):
         """Allow one pending first Draft, then require real pages for the next cohort."""
         awaiting = getattr(self, "_first_target_commit", {})
         pending = [req for req in self.s.running if req is not request
@@ -1725,7 +1739,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return True
         inputs = [req.num_prompt_tokens + 1 for req in (*pending, request)]
         pages = sum((count + self.block_size - 1) // self.block_size for count in inputs)
-        return pages <= free and sum(inputs) <= self.s.max_num_scheduled_tokens
+        return (pages <= free
+                and (not require_single_forward or sum(inputs) <= self.s.max_num_scheduled_tokens))
 
     def _handoff_first_draft(self):
         """Choose a funded first Draft only after Target and Worker have settled."""

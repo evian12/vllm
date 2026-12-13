@@ -836,3 +836,27 @@ def test_backed_prefill_prices_expected_contention_in_each_physical_pool():
     assert q._backed_prefill_kv_pressure(head, 5) == (1, 0)
     q._draft_deadline.service.clear()
     assert q._backed_prefill_kv_pressure(head, 1) == (0, 0)
+
+
+def test_late_idle_row_starts_only_a_prompt_that_already_needs_two_target_calls():
+    q, _, _, _, _ = make_queue()
+    q._backed_draft_supply = True
+    q.s.running = []
+    q.s.max_num_scheduled_tokens = 1024
+    q.s.scheduler_config = NS(long_prefill_token_threshold=0)
+    free = 77
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: free)
+    prompt = NS(request_id="head", status=RequestStatus.WAITING, num_computed_tokens=0,
+                num_output_tokens=0, has_encoder_inputs=False, lora_request=None,
+                num_prompt_tokens=1216, max_tokens=2048)
+
+    assert not q.physical_idle_prefill_fits(prompt, 0, 1000)
+    assert q.physical_idle_prefill_fits(prompt, 0, 1000, allow_initial_chunk=True)
+    assert not q.physical_idle_prefill_fits(prompt, 0, 218, allow_initial_chunk=True)
+    assert not q.physical_idle_prefill_fits(prompt, 16, 984, allow_initial_chunk=True)
+    free -= 1
+    assert not q.physical_idle_prefill_fits(prompt, 0, 1000, allow_initial_chunk=True)
+    free += 1
+    prompt.num_prompt_tokens = 1014
+    assert not q.physical_idle_prefill_fits(prompt, 0, 1000, allow_initial_chunk=True)
+    assert q.physical_idle_prefill_fits(prompt, 0, 1014)
