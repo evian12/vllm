@@ -572,3 +572,20 @@ def test_next_ready_probability_conditions_on_the_unfinished_prefix():
     assert history.next_ready_probability(1, 8) == pytest.approx(1 / 8)
     assert history.next_ready_probability(3, 8) == 0
     assert history.next_ready_probability(7, 8) == 1
+
+
+@pytest.mark.parametrize("mixed_prefill, expected", [(False, "abce"), (True, "abc")])
+def test_carry_swap_runs_on_progress_picker_and_preserves_mixed_prefill(mixed_prefill, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._kv_reservation_policy = "domain_refill"
+    q._online_mix_waiting_prefill = True
+    q.online_prefill_fits = Mock(return_value=mixed_prefill)
+    q.window, q._carry_ready_swap_ticket = 3, (3, "e", "d")
+    q.s = NS(max_num_running_reqs=4, requests={"e": NS()})
+    q.ready = {rid: {"tokens": [1, 2, 3]} for rid in "abcde"}
+    q._carry_ready_fits_owned_target = Mock(return_value=True)
+    q.target_rebuild_inputs = Mock(return_value=0)
+    q._durable_verify_batch = Mock(side_effect=lambda ids, budget: ids)
+    assert q.select_target_ready(list("abcde"), list("abcde"), (), 100) == tuple(expected)
+    assert getattr(q, "_carry_ready_target_offer", None) == (None if mixed_prefill else ("e", "d"))
+    assert not hasattr(q, "_carry_ready_swap_ticket")

@@ -1104,6 +1104,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
+        if swap is not None and swap[0] == self.window:
+            replacement = self._confirm_carry_ready_swap(selected, ready_ids, running_ids, token_budget, swap[1:])
+            if replacement is not selected:
+                self._carry_ready_target_offer = swap[1:]
+                return tuple(replacement)
         return selected
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
@@ -2713,9 +2718,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if self._carry_ready_swap_enabled:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
-            if (not self._joint_reclaim_batch or self._draft_deadline is None
-                    or self._draft_deadline.objective == "deadline"):
-                raise ValueError("CARRY swap requires joint reclaim and delivery history")
+            if not self.progress_kv_enabled or self._draft_deadline is None or self._draft_deadline.objective == "deadline":
+                raise ValueError("CARRY swap requires progress KV and delivery history")
             self._carry_ready_ttft = online_wait_seconds("CDB_AV_CARRY_READY_TTFT_MS", 0)
             self._carry_ready_tpot = online_wait_seconds("CDB_AV_CARRY_READY_TPOT_MS", 0)
             self._carry_ready_first = {}
@@ -3186,7 +3190,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
             rows = (len(output.scheduled_spec_decode_tokens)
                     if (getattr(self, "_joint_phase_delivery_shadow", False)
-                        or getattr(self, "_priced_prefill_draft", False))
+                        or getattr(self, "_priced_prefill_draft", False)
+                        or getattr(self, "_carry_ready_swap_enabled", False))
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
