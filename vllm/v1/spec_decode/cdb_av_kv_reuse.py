@@ -3222,6 +3222,55 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return lead, excess
         return None
 
+    def _draft_ready_edge(self, rid, peer):
+        """Compare recent verified proposal depths with one Draft step of head start."""
+        depths = getattr(self, "_verified_depths", {})
+        left, right = depths.get(rid), depths.get(peer)
+        if not left or not right:
+            return None
+        # Earliest possible refill for the displaced row is one step later.
+        # Ties receive no credit. A READY lead still needs Target selection.
+        return sum((a <= b) - (a > b + 1) for a in left for b in right) / (len(left) * len(right))
+
+    def _packed_continuation(self, selected, waiting):
+        """Save a mixed launch when one two-input row would break pure Decode."""
+        if not getattr(self, "_verified_depths", None) or not self.s.waiting:
+            return None
+        if (len(selected) + len(getattr(self, "_draft_admission_active_ids", self.carry))
+                != self.s.max_num_running_reqs):
+            return None
+        inputs = [self._continuation_inputs(rid) for rid in selected]
+        if inputs.count(2) != 1 or inputs.count(1) != len(inputs) - 1:
+            return None
+        peer = selected[inputs.index(2)]
+        if (peer == getattr(self, "_kv_progress_request_id", None)
+                or peer in self._mixed_prefill_first or peer in self._mixed_prefill_awaiting_verify):
+            return None
+        history = self._draft_deadline
+        if (peer not in history.service
+                or self.s.requests[peer].max_tokens - self.s.requests[peer].num_output_tokens <= self.max_k + 1):
+            return None
+        visits, steps, tokens = history.service[peer]
+        best = None
+        for rid in waiting:
+            if (rid in self._mixed_prefill_first or rid not in history.service
+                    or self._continuation_inputs(rid) != 1):
+                continue
+            calls, work, output = history.service[rid]
+            if (work * visits > steps * calls or output * visits < tokens * calls
+                    or self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens <= self.max_k + 1):
+                continue
+            edge = self._draft_ready_edge(rid, peer)
+            if edge is None or edge <= 0:
+                continue
+            score = edge * output / calls
+            if best is None or score > best[0]:
+                best = score, dict(id=rid, displaced=peer, output=output / calls,
+                                   cost=tokens / visits, opportunity=None, slack=None,
+                                   excess_visits=None, tail_gain_s=None, ready_edge=edge,
+                                   pack_decode=True, window=self.window, side="draft")
+        return best[1] if best else None
+
     def _continuation_swap(self, selected, waiting, *, ready):
         """One equal-width exchange. Keep the pinned and already deferred rows."""
         cycle = self._draft_deadline.target_cycle_s
@@ -3242,7 +3291,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not offers:
             lead = self._remaining_service(waiting)
             if lead is None:
-                return None
+                return None if ready else self._packed_continuation(selected, waiting)
             rid, excess = lead
             quote = self._continuation_quote(rid, now, ready)
             if quote is None:
@@ -3266,6 +3315,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if room < max(cycle, interval) or (excess is not None and peer in self._mixed_prefill_first):
                 continue
             for rid, output, opportunity, age in offers:
+                edge = None if ready else self._draft_ready_edge(rid, peer)
+                if edge is not None and edge <= 0:
+                    continue
                 tail_gain = None
                 if output < cost:
                     # Only an exposed tail can pay for displacing a more
@@ -3290,7 +3342,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         extra = max(0., steps / calls - work / visits) * step
                     # At most one saved visit. Charge lost immediate output
                     # in peer visits plus all incremental Draft steps.
-                    tail_gain = (min(1., excess) - (cost - output) / cost) * cycle - extra
+                    credit = min(1., excess) * (1. if edge is None else edge)
+                    tail_gain = (credit - (cost - output) / cost) * cycle - extra
                     if tail_gain <= 0:
                         continue
                 if not ready:
@@ -3307,7 +3360,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
                                        opportunity=opportunity, slack=slack,
                                        excess_visits=excess, tail_gain_s=tail_gain,
-                                       age=age, window=self.window,
+                                       ready_edge=edge, age=age, window=self.window,
                                        side="ready" if ready else "draft")
         return best[1] if best else None
 
@@ -3322,9 +3375,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _confirm_continuation(self, quote):
         self._mixed_prefill_awaiting_verify.add(quote["displaced"])
+        if quote["side"] == "draft" and hasattr(self, "_verify_order"):
+            self._verify_order.append([quote["window"], quote["id"], quote["displaced"], None, None])
         logger.info("[CDB_CONTINUATION_EXECUTED] %s", json.dumps(dict(
             **quote, at=time.time(), delivered=self.s.requests[quote["id"]].num_output_tokens,
             peer_delivered=self.s.requests[quote["displaced"]].num_output_tokens)))
+
+    def _observe_verify_order(self, verify):
+        pending = []
+        for pair in self._verify_order:
+            for pos in (1, 2):
+                if pair[pos] in verify and pair[pos+2] is None:
+                    pair[pos+2] = self.target_epoch
+            if None not in pair[3:]:
+                logger.info("[CDB_VERIFY_ORDER] %s", json.dumps(pair))
+            elif all(pair[i+2] is not None or pair[i] in self.s.requests for i in (1, 2)):
+                pending.append(pair)
+        self._verify_order = pending
 
     def _first_delivery_order(self, requests):
         """Spend a waiting Draft slot only if another cycle risks the first delivery."""
@@ -3566,6 +3633,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_awaiting_verify = set()
             self._first_delivery_moves = {}
             self._continuation_draft = {}
+            self._verified_depths = {}
+            self._verify_order = []
             self._best_delivery_pace = {}
             self._delivery_ack = {}
             self._delivery_cost = {}
@@ -3960,6 +4029,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                 peer_targets=cost["peers"], first_ttft=cost["first_ttft"])))
                         self._first_delivery_moves.pop(rid, None)
                         self._continuation_draft.pop(rid, None)
+                        getattr(self, "_verified_depths", {}).pop(rid, None)
                         self._best_delivery_pace.pop(rid, None)
                         self._mixed_prefill_awaiting_verify.discard(rid)
         if getattr(self, "_joint_prefill_delivery", False):
@@ -4024,6 +4094,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_mixed_prefill_budgets", ()):
             tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
             prefill = tokens.keys() - verify.keys()
+            if getattr(self, "_verify_order", None):
+                self._observe_verify_order(verify)
             self._record_retained_verify(verify, prefill)
             retained = self.__dict__.pop("_overlap_offer", None)
             if retained and retained["window"] == self.window:
@@ -4127,6 +4199,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
         if getattr(self, "_mixed_prefill_budgets", ()) and drafts and generated:
+            if hasattr(self, "_verified_depths"):
+                depths = self._verified_depths
+                if req.request_id not in depths:
+                    depths[req.request_id] = deque(maxlen=self.max_k)
+                depths[req.request_id].append(len(drafts))
             lengths = self._observed_draft_lengths
             lengths[len(drafts)] = lengths.get(len(drafts), 0) + 1
             self._mixed_prefill_awaiting_verify.discard(req.request_id)

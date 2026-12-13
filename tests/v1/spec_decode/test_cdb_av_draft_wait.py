@@ -329,3 +329,82 @@ def test_step_cost_uses_observed_packed_output_without_reading_device(monkeypatc
     assert event["shapes"] == [["eager", 4, 5, 4096, 1, 250],
                                 ["long", 4, 0, 4096, 1, 900],
                                 ["packed", 4, 5, 4096, 1, 130]]
+
+
+@pytest.mark.parametrize("case", [
+    "pack", "extra_steps", "fewer_tokens", "edge_lost", "edge_tie", "no_depth",
+    "peer_slo", "peer_deferred", "pinned", "no_queue", "partial", "more_inputs",
+    "trimmed", "page", "terminal", "ready", "first_token", "already_pure",
+])
+def test_continuation_launch_and_verify_order(case):
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    ids = ["one", "two", "lead"]
+    rows = {rid: SimpleNamespace(request_id=rid, num_tokens=30, num_output_tokens=20, max_tokens=60)
+            for rid in ids}
+    q.s = SimpleNamespace(requests=rows, running=list(rows.values()),
+                          waiting=case != "no_queue", max_num_running_reqs=4)
+    q.carry = {"a": {}, "b": {}} if case != "partial" else {"a": {}}
+    q.window, q.block_size, q.max_k, q._draft_on_demand = 2, 16, 8, True
+    q._verified_depths = {"lead": [1, 2], "two": [4, 6]}
+    q._mixed_prefill_budgets = ((.1, .01), (.2, .02), (.3, .03))
+    q._mixed_prefill_awaiting_verify = {"two"} if case == "peer_deferred" else set()
+    q._mixed_prefill_first = {"two": ()} if case == "peer_slo" else {}
+    q._kv_progress_request_id = "two" if case == "pinned" else None
+    q.cached_leases = {rid: [1, 2] for rid in ids}
+    q.commits = {rid: dict(old_prefix=[1]*28, drafts=[2, 3], accepted=1) for rid in ids}
+    q.commits["two"]["drafts"] = [2]
+    service = {"lead": (4, 14, 14), "two": (4, 16, 13)}
+    q._draft_deadline = SimpleNamespace(service=service, target_cycle_s=.04)
+    if case == "extra_steps":
+        service["lead"] = (4, 17, 14)
+    if case == "fewer_tokens":
+        service["lead"] = (4, 14, 12)
+    if case == "edge_lost":
+        q._verified_depths["lead"] = [8]
+    if case == "edge_tie":
+        q._verified_depths["lead"] = [6]
+    if case == "no_depth":
+        del q._verified_depths["lead"]
+    if case == "more_inputs":
+        q.commits["one"]["drafts"] = [2]
+    if case == "trimmed":
+        q.commits["lead"]["kv_valid_upto"] = 28
+    if case == "page":
+        q.cached_leases["lead"].pop()
+    if case == "terminal":
+        rows["two"].max_tokens = 27
+    if case == "first_token":
+        del q.commits["lead"]
+    if case == "already_pure":
+        q.commits["two"]["drafts"] = [2, 3]
+    quote = q._continuation_swap(["one", "two"], ["lead"], ready=case == "ready")
+    assert bool(quote) == (case == "pack")
+    if quote:
+        assert quote["id"] == "lead" and quote["displaced"] == "two"
+        assert quote["pack_decode"] and quote["ready_edge"] == 1.
+        q._verify_order = []
+        q._confirm_continuation(quote)
+        assert q._continuation_swap(["one", "two"], ["lead"], ready=False) is None
+        q.target_epoch = 10
+        q._observe_verify_order({"lead"})
+        assert q._verify_order == [[2, "lead", "two", 10, None]]
+        del rows["lead"]
+        q.target_epoch = 11
+        q._observe_verify_order({"two"})
+        assert q._verify_order == []
+
+
+def test_draft_step_head_start_gives_no_credit_for_equal_ready_time():
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._verified_depths = {"x": [1, 2, 3, 4], "y": [2]}
+    assert q._draft_ready_edge("x", "y") == .25
+    assert q._draft_ready_edge("x", "missing") is None
+    q._verify_order = [[3, "x", "missing", None, None]]
+    q.s = SimpleNamespace(requests={"x": object()})
+    q.target_epoch = 7
+    q._observe_verify_order({"x"})
+    assert not q._verify_order
