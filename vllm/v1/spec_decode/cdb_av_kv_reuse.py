@@ -1093,6 +1093,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=None if physical_only else getattr(self, '_kv_progress_request_id', None),
             fully_reserved=physical_only or self._complete_domain_reservations_fit())
 
+    def backed_idle_prefill_demand(self):
+        """Use an idle Target row to supply a vacant next Draft row."""
+        if not getattr(self, "_backed_draft_supply", False):
+            return False
+        capacity = self.s.max_num_running_reqs
+        if len(self.s.running) >= 2 * capacity or self._physical_prefill_overloaded():
+            return False
+        worker_ready = getattr(self, "_worker_step_ready_ids", ())
+        active = self.leases.keys() - set(worker_ready)
+        occupied = self.leases.keys() | self.ready.keys() | self.inflight.keys()
+        staged = sum(
+            request.request_id not in occupied and request.max_tokens > 1
+            and (not request.num_output_tokens or request.request_id in self.draft_wait)
+            for request in self.s.running
+        )
+        return len(active) + staged < capacity
+
     def physical_idle_prefill_fits(self, request, computed, count):
         """Use a Target idle row only when both prompt operations have backing."""
         if (request.status != RequestStatus.WAITING or request.num_computed_tokens
@@ -1103,7 +1120,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Draft processes the full prompt once Target emits the first token.
         # This extra resident receives no lease or cross-request reclaim here.
         draft_pages = (request.num_prompt_tokens + self.block_size - 1) // self.block_size
-        return request.max_tokens == 1 or draft_pages <= self.draft_pool.get_num_free_blocks()
+        free = self.draft_pool.get_num_free_blocks()
+        if request.max_tokens == 1:
+            return True
+        return (draft_pages <= free
+                and (not getattr(self, "_backed_draft_supply", False)
+                     or self._can_supply_another_first_draft(request, free)))
 
     def _simple_tpot_deadline(self, rid, now, candidate_count=None):
         history = self._draft_deadline
@@ -1521,8 +1543,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             for rid in verify)
         threshold = self.s.scheduler_config.long_prefill_token_threshold
         prompt_tokens = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
-        if (prompt_tokens <= 0 or prompt_tokens > available
-                or not self.target_refill_demand_allows()):
+        if prompt_tokens <= 0 or prompt_tokens > available:
+            return False
+        if (not replacing_verify and verify and self.backed_idle_prefill_demand()
+                and len(verify) < self.s.max_num_running_reqs
+                and self.physical_idle_prefill_fits(request, 0, prompt_tokens)):
+            return self.target_allocation_fits_kv(request, prompt_tokens, computed=0, lookahead=0)
+        if not self.target_refill_demand_allows():
             return False
         # The scheduler repeats the safety test against the actual live allocation.
         if not self.target_allocation_fits_kv(
@@ -3447,6 +3474,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._host_target_prefill and self._target_verify_deferred_cache and self._exact_reclaim_deficit):
             raise ValueError("Target host Verify escape requires exact deferred Verify and Target host KV")
         self._physical_only_admission = is_enabled("CDB_AV_PHYSICAL_ONLY_ADMISSION")
+        self._backed_draft_supply = is_enabled("CDB_AV_BACKED_DRAFT_SUPPLY")
+        if self._backed_draft_supply and not self._physical_only_admission:
+            raise ValueError("Backed Draft supply requires physical-only admission")
         if self._physical_only_admission and not self._target_verify_host_escape:
             raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")

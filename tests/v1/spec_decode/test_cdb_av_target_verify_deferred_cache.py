@@ -741,3 +741,37 @@ def test_target_can_retrim_a_folded_idle_donor_for_the_blocked_ready_owner(monke
     assert donor.num_computed_tokens == q.draft_wait["donor"]["computed"] == 16
     assert [p.block_id for p in cpu_pages] == runner_donor.block_ids[0] == original[:1]
     assert syncs == [tuple(original), tuple(original[:2])]
+
+
+def test_backed_idle_prefill_counts_next_draft_supply_not_verifying_residents():
+    q, _, _, _, pool = make_queue()
+    q._backed_draft_supply = True
+    q._model_domain_pool = pool
+    q.leases = {'active': [], 'worker-ready': []}
+    q._worker_step_ready_ids = {'worker-ready'}
+    q.ready = {'verify-a': {}, 'verify-b': {}}
+    q.inflight = {'inflight': {}}
+    q.draft_wait = {}
+    q.s.running = [NS(request_id=rid, max_tokens=40, num_output_tokens=4)
+                   for rid in ('active', 'worker-ready', 'verify-a', 'verify-b', 'inflight')]
+    assert q.backed_idle_prefill_demand()
+
+    prompt = NS(request_id='head', status=RequestStatus.WAITING, num_computed_tokens=0,
+                num_output_tokens=0, num_prompt_tokens=31, max_tokens=40,
+                has_encoder_inputs=False, lora_request=None)
+    staged = NS(request_id='staged', num_output_tokens=0, num_prompt_tokens=31, max_tokens=40)
+    q.s.running.append(staged)
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    assert q.backed_idle_prefill_demand()
+    assert not q.physical_idle_prefill_fits(prompt, 0, 31)
+    pool.free_blocks(held[:1])
+    assert q.physical_idle_prefill_fits(prompt, 0, 31)
+
+    q.s.running.append(NS(request_id='next-draft', max_tokens=40, num_output_tokens=4))
+    q.draft_wait['next-draft'] = {}
+    assert q.backed_idle_prefill_demand()
+    q._worker_step_ready_ids.clear()
+    assert not q.backed_idle_prefill_demand()
+    q._worker_step_ready_ids = {'worker-ready'}
+    q._physical_refill_pressure = True
+    assert not q.backed_idle_prefill_demand()
