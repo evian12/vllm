@@ -332,3 +332,38 @@ def test_tpot_phase_dispatch_prices_actual_draft_peer_and_owned_verify(
         q._durable_verify_batch.assert_called_once_with({"due": 2}, 1024, worker_ready={"due": 2})
     if fires:
         assert q._stream_tpot_ticket["due"] == pytest.approx(.002)
+
+
+@pytest.mark.parametrize(("funded_width", "peer_pages", "fires"), [
+    (1, 0, False), (2, 0, True), (2, 3, False),
+])
+def test_tpot_cohort_admits_overdue_flow_in_wide_batch_and_protects_funded_peer(
+        monkeypatch, funded_width, peer_pages, fires):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    due = NS(request_id="due", num_output_tokens=14, max_tokens=30)
+    other = NS(request_id="other", num_output_tokens=15, max_tokens=30)
+    peer = NS(request_id="peer", num_output_tokens=14, num_tokens=22, max_tokens=30)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(running=[due, other, peer], requests={r.request_id: r for r in (due, other, peer)},
+             waiting=[], max_num_running_reqs=4, max_num_scheduled_tokens=1024)
+    q.ready = {}
+    q.leases = {"peer": list(range(peer_pages))}
+    q.block_size, q.max_k = 16, 8
+    q._stream_tpot_phase = .012
+    q._stream_tpot_cohort = True
+    q._stream_first_commit = {"due": .80, "other": .90, "peer": .80}
+    q._draft_deadline = deadline = DraftDeadline("shadow", .04, objective="joint")
+    deadline.service = {"due": (4, 8, 12), "other": (4, 8, 12)}
+    deadline.last_commit["peer"] = (.99, 2)
+    deadline.target_s, deadline.draft_step_s = .010, .004
+    q._durable_verify_batch = Mock(return_value=["due", "other"][:funded_width])
+    status = {"active_req_ids": ["peer"], "ready_req_ids": ["due", "other"],
+              "progress": {"due": 2, "other": 2, "peer": 1}}
+    monkeypatch.setattr("time.monotonic", lambda: 1.)
+    assert q._stream_tpot_due(status, []) is fires
+    if fires:
+        assert q._stream_tpot_ticket == {"due": pytest.approx(-.018)}

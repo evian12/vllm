@@ -2770,6 +2770,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
         self._stream_tpot_phase = None
+        self._stream_tpot_cohort = is_enabled("CDB_AV_STREAM_TPOT_COHORT")
         if os.getenv("CDB_AV_STREAM_TPOT_PHASE_MS") is not None:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
@@ -3834,6 +3835,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         immediate = now + history.target_s
         worker_ready = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
         candidates = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | worker_ready
+        cohort = getattr(self, "_stream_tpot_cohort", False)
+        if cohort and len(candidates) < 2:
+            return False
         due = {}
         for rid, count in candidates.items():
             first = self._stream_first_commit.get(rid)
@@ -3845,16 +3849,38 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if expected is None:
                 continue
             due_at = first + (request.num_output_tokens + int(expected) - 1) * budget
-            if immediate <= due_at < immediate + history.draft_step_s:
+            if (cohort or immediate <= due_at) and due_at < immediate + history.draft_step_s:
                 due[rid] = due_at - immediate
         if not due:
             return False
         planned = self._durable_verify_batch(candidates, self.s.max_num_scheduled_tokens,
                                             worker_ready=worker_ready)
+        if cohort and (len(planned) < 2
+                       or self._stream_tpot_peer_near_ready(status, history)):
+            return False
         due = {rid: slack for rid, slack in due.items() if rid in planned}
         if due:
             self._stream_tpot_ticket = due
         return bool(due)
+
+    def _stream_tpot_peer_near_ready(self, status, history):
+        """Let an already funded Draft peer finish the batch when it is one step away."""
+        for rid in status["active_req_ids"]:
+            progress = status["progress"][rid]
+            prior = history.last_commit.get(rid)
+            request = self.s.requests[rid]
+            first = self._stream_first_commit.get(rid)
+            blocks = self.leases.get(rid)
+            if (first is None or prior is None or blocks is None
+                    or not 0 < progress < self.max_k or prior[1] != progress + 1
+                    or request.num_tokens - 1 + progress >= len(blocks) * self.block_size):
+                continue
+            # At this point the extra input is physically available. Make
+            # room for a peer that has also consumed its current TPOT share.
+            if (time.monotonic() + history.target_s >=
+                    first + max(0, request.num_output_tokens - 1) * self._stream_tpot_phase):
+                return True
+        return False
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
