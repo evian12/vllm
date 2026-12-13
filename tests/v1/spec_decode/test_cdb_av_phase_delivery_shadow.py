@@ -515,3 +515,60 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     queue._can_continue_after_empty_target = Mock(return_value=True)
     assert queue.online_target_reason({}, []) == expected
     assert queue._can_continue_after_empty_target.called == (expected is None)
+
+
+@pytest.mark.parametrize("pages, can_wait, offered", [(2, True, True), (1, True, False), (2, False, False)])
+def test_full_ready_batch_waits_once_only_for_an_owned_strict_delivery(
+    monkeypatch, pages, can_wait, offered,
+):
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.block_size, q.max_k = 3, 16, 8
+    q._online_ready_wait, q._carry_ready_ttft, q._carry_ready_tpot = .05, .06, .018
+    q._online_ready_since = dict.fromkeys("abcd", 9.995)
+    q._carry_ready_first = {"e": 10.024 - .018 * 43}
+    if not can_wait:
+        q._carry_ready_first.update(dict.fromkeys("abcd", 10.020 - .018 * 42))
+    q.ready, q.leases = {}, {"e": [0] * pages}
+    q.s = NS(max_num_running_reqs=4, max_num_scheduled_tokens=64,
+             max_model_len=100, waiting=[],
+             requests={rid: NS(request_id=rid, num_tokens=20, num_output_tokens=40,
+                               max_tokens=100) for rid in "abcde"},
+             kv_cache_manager=NS(get_block_ids=lambda rid: ([0, 1],)))
+    history = q._draft_deadline = DraftDeadline("shadow", .04, objective="joint")
+    history.target_seconds_by_rows[4] = .010
+    history.draft_step_s, history.target_cycle_s = .002, .028
+    history.ready_lengths = [0, 0, 0, 16, 8, 0, 0, 0, 0]
+    history.service = dict.fromkeys("abcd", (4, 8, 8))
+    history.service["e"] = (4, 8, 12)
+    q._durable_verify_batch = Mock(return_value=list("abcd"))
+    status = {"delivery_active": {"e": (8, 16)}, "ready_req_ids": list("abcd"),
+              "remaining_steps": None, "progress": dict.fromkeys("abcd", 4) | {"e": 2}}
+    assert q._offer_carry_ready_swap(status) is offered
+    if offered:
+        assert q._carry_ready_swap_ticket == (3, "e", "d")
+        assert q.leases == {"e": [0, 0]} and q.ready == {}
+
+
+@pytest.mark.parametrize("acknowledged, rebuilt, expected", [
+    (True, 0, list("abce")), (False, 0, list("abcd")), (True, 1, list("abcd")),
+])
+def test_full_ready_swap_requires_publication_and_same_width(acknowledged, rebuilt, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(max_num_running_reqs=4, requests={"e": NS()})
+    q.ready = {rid: {"tokens": [1, 2, 3]} for rid in "abcde"}
+    q._carry_ready_fits_owned_target = Mock(return_value=True)
+    q.target_rebuild_inputs = Mock(return_value=rebuilt)
+    q._durable_verify_batch = Mock(side_effect=lambda ids, budget: ids)
+    ready = list("abcde" if acknowledged else "abcd")
+    assert q._confirm_carry_ready_swap(list("abcd"), ready, list("abcde"), 100, ("e", "d")) == expected
+
+
+def test_next_ready_probability_conditions_on_the_unfinished_prefix():
+    history = DraftDeadline("shadow", .04, ready_lengths=[0] * 9)
+    for k in (1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 4, 8):
+        history.observe_commit("r", 1., k, 1)
+    assert history.next_ready_probability(0, 8) == pytest.approx(4 / 12)
+    assert history.next_ready_probability(1, 8) == pytest.approx(1 / 8)
+    assert history.next_ready_probability(3, 8) == 0
+    assert history.next_ready_probability(7, 8) == 1

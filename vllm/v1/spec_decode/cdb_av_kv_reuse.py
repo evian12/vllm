@@ -86,7 +86,8 @@ class ReuseDraftSession(PersistentDraftSession):
             self.policy == 'hf_confidence'
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
-        self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._draft_boundary_delivery = (os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+                                         or os.getenv("CDB_AV_CARRY_READY_SWAP") == "1")
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
@@ -1041,6 +1042,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         progress = getattr(self, '_kv_progress_request_id', None)
+        swap = self.__dict__.pop("_carry_ready_swap_ticket", None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
             offered, priority, released_at = handoff
@@ -1055,6 +1057,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # transfer. This preview never reserves or relinquishes a page.
             planned = self._durable_verify_batch(
                 [rid for rid in ready_ids if rid in running_ids], token_budget)
+            original = planned
+            if swap is not None and swap[0] == self.window:
+                planned = self._confirm_carry_ready_swap(planned, ready_ids, running_ids, token_budget, swap[1:])
             planned_ids = set(planned)
             candidates = [*planned, *(rid for rid in ready_ids if rid not in planned_ids)]
             if (getattr(self, "_online_mix_waiting_prefill", False)
@@ -1069,6 +1074,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self._defer_prefill_for(incumbent, "durable_verify")
             rank = {rid: index for index, rid in enumerate(candidates)}
             self.s.running.sort(key=lambda req: rank.get(req.request_id, len(rank)))
+            if swap is not None and planned is not original:
+                self._carry_ready_target_offer = swap[1:]
             return tuple(candidates)
         if (getattr(self, '_reclaim_ready_rows', False)
                 and len(ready_ids) > 1
@@ -2702,6 +2709,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
+        self._carry_ready_swap_enabled = is_enabled("CDB_AV_CARRY_READY_SWAP")
+        if self._carry_ready_swap_enabled:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (not self._joint_reclaim_batch or self._draft_deadline is None
+                    or self._draft_deadline.objective == "deadline"):
+                raise ValueError("CARRY swap requires joint reclaim and delivery history")
+            self._carry_ready_ttft = online_wait_seconds("CDB_AV_CARRY_READY_TTFT_MS", 0)
+            self._carry_ready_tpot = online_wait_seconds("CDB_AV_CARRY_READY_TPOT_MS", 0)
+            self._carry_ready_first = {}
+            self._draft_deadline.ready_lengths = [0] * (self.max_k + 1)
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
         self._balanced_prefill_draft = is_enabled("CDB_AV_PREFILL_DRAFT_BALANCED")
@@ -3078,6 +3096,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                    if getattr(self, "_carry_ready_swap_enabled", False):
+                        self._carry_ready_first.pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3113,6 +3133,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_draft_delivery_boundary", None)
 
     def before_target(self,output):
+        offered = self.__dict__.pop("_carry_ready_target_offer", None)
+        if offered is not None:
+            promoted, displaced = offered
+            verify = output.scheduled_spec_decode_tokens
+            if promoted in verify and displaced not in verify and len(verify) == self.s.max_num_running_reqs:
+                logger.info("[CDB_CARRY_READY_SWAP_TARGET] %s", json.dumps(dict(
+                    promoted=promoted, displaced=displaced, window=self.window, verify=list(verify))))
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
         if priced_target is not None:
@@ -3207,8 +3234,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            now = time.monotonic()
+            if (getattr(self, "_carry_ready_swap_enabled", False) and not drafts
+                    and not req.num_output_tokens
+                    and time.time() - req.arrival_time <= self._carry_ready_ttft):
+                self._carry_ready_first[req.request_id] = now
             self._draft_deadline.observe_commit(
-                req.request_id, time.monotonic(), len(drafts or ()), len(generated),
+                req.request_id, now, len(drafts or ()), len(generated),
             )
             if drafts and getattr(self, "_priced_prefill_draft", False):
                 first = self._first_draft_ready.pop(req.request_id, None)
@@ -3610,6 +3642,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
+        if getattr(self, "_carry_ready_swap_enabled", False):
+            ticket = getattr(self, "_carry_ready_swap_ticket", None)
+            if ticket is not None and ticket[0] == self.window:
+                if self.ready or status["ready_req_ids"]:
+                    return reason or "carry_ready_swap_step"
+            elif reason == "ready_batch" and not admitted and self._offer_carry_ready_swap(status):
+                return None
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
                 and self.s.waiting and all(req.num_output_tokens for req in self.s.running)):
             waiting = self.s.waiting.peek_request()
@@ -3650,6 +3689,101 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def _carry_ready_due_at(self, request, expected):
+        first = self._carry_ready_first.get(request.request_id)
+        if first is None:
+            return None
+        output = request.num_output_tokens + int(expected)
+        return first + (output - 1) * self._carry_ready_tpot
+
+    def _offer_carry_ready_swap(self, status):
+        """Quote one owned Draft step against one full, already feasible Verify."""
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        active = status.get("delivery_active")
+        if (not active or status.get("prefill_pending") or status["remaining_steps"] == 0
+                or getattr(self, "_draft_extension_pending", None) is not None
+                or not self._carry_ready_first.keys() & active.keys()
+                or any(rid not in self.leases or position >= len(self.leases[rid]) * self.block_size
+                       for rid, (_, position) in active.items())):
+            return False
+        s, history = self.s, self._draft_deadline
+        width = s.max_num_running_reqs
+        target = history.target_seconds_by_rows.get(width)
+        step, cycle = history.draft_step_s, history.target_cycle_s
+        if not target or not step or not cycle:
+            return False
+        if s.waiting and history.prefill_would_miss_from_waiting(
+                max(0., time.time() - s.waiting.peek_request().arrival_time), self._carry_ready_ttft):
+            return False
+
+        now = time.monotonic()
+        fresh = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
+        ready = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | fresh
+        planned = self._durable_verify_batch(ready, s.max_num_scheduled_tokens, worker_ready=fresh)
+        if len(planned) != width:
+            return False
+        ready_at = {rid: record["ready_at"] for rid, record in self.ready.items()} | self._online_ready_since
+        if any(now + step - ready_at.get(rid, now) >= self._online_ready_wait for rid in planned):
+            return False
+
+        eta = now + step + target
+        later = eta + cycle
+        pin = getattr(self, "_kv_progress_request_id", None)
+        for incoming, (cap, _) in active.items():
+            if incoming not in self._carry_ready_first or incoming in ready:
+                continue
+            progress = status["progress"][incoming]
+            if not 0 <= progress < cap or history.next_ready_probability(progress, cap) * cycle <= step:
+                continue
+            request = s.requests[incoming]
+            count = progress + 1
+            if not self._carry_ready_fits_owned_target(request, count):
+                continue
+            incoming_output = projected_tokens(history.service.get(incoming), count,
+                                               request.max_tokens - request.num_output_tokens)
+            if incoming_output is None or not eta <= self._carry_ready_due_at(request, incoming_output) < later:
+                continue
+            for outgoing in reversed(planned):
+                if (outgoing == pin or count > ready[outgoing]
+                        or now + step + cycle - ready_at.get(outgoing, now) >= self._online_ready_wait):
+                    continue
+                other = s.requests[outgoing]
+                if other.max_tokens - other.num_output_tokens <= ready[outgoing] + 1:
+                    continue
+                output = projected_tokens(history.service.get(outgoing), ready[outgoing],
+                                          other.max_tokens - other.num_output_tokens)
+                if output is None or output > incoming_output:
+                    continue
+                due = self._carry_ready_due_at(other, output)
+                if due is not None and due < later:
+                    continue
+                self._carry_ready_swap_ticket = self.window, incoming, outgoing
+                logger.info("[CDB_CARRY_READY_SWAP_QUOTE] %s", json.dumps(dict(
+                    promoted=incoming, displaced=outgoing, window=self.window, progress=progress,
+                    draft_ms=step * 1000, cycle_ms=cycle * 1000)))
+                return True
+        return False
+
+    def _carry_ready_fits_owned_target(self, request, count):
+        end = request.num_tokens + count
+        blocks = self.s.kv_cache_manager.get_block_ids(request.request_id)[0]
+        return end <= min(self.s.max_model_len - 1, len(blocks) * self.block_size)
+
+    def _confirm_carry_ready_swap(self, planned, ready_ids, running_ids, token_budget, pair):
+        incoming, outgoing = pair
+        if (len(planned) != self.s.max_num_running_reqs or outgoing not in planned
+                or incoming in planned or incoming not in ready_ids or incoming not in running_ids):
+            return planned
+        record = self.ready[incoming]
+        count = len(record["tokens"])
+        if (count > len(self.ready[outgoing]["tokens"]) or self.target_rebuild_inputs(incoming, record)
+                or not self._carry_ready_fits_owned_target(self.s.requests[incoming], count)):
+            return planned
+        replacement = [incoming if rid == outgoing else rid for rid in planned]
+        confirmed = self._durable_verify_batch(replacement, token_budget)
+        return confirmed if set(confirmed) == set(replacement) else planned
 
     def _empty_target_state(self, worker_ready):
         """Compare a real empty schedule against a later state without reserving pages."""

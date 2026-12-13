@@ -23,6 +23,7 @@ class DraftDeadline:
     service: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     last_delivery: dict[str, tuple[float, int]] = field(default_factory=dict)
     first_draft_service: dict[int, tuple[int, float, float, float, float]] = field(default_factory=dict)
+    ready_lengths: list[int] | None = None
 
     @staticmethod
     def from_env():
@@ -82,6 +83,8 @@ class DraftDeadline:
         if self.objective != "deadline" and proposed and generated:
             calls, steps, tokens = self.service.get(rid, (0, 0, 0))
             self.service[rid] = (calls + 1, steps + proposed, tokens + generated)
+        if self.ready_lengths is not None and 0 < proposed < len(self.ready_lengths) and generated:
+            self.ready_lengths[proposed] += 1
         self.last_commit[rid] = (at, proposed)
         if generated:
             self.last_delivery[rid] = (at, generated)
@@ -97,6 +100,15 @@ class DraftDeadline:
             if self._last_verified is not None:
                 self.target_cycle_s = self._mean(self.target_cycle_s, at - self._last_verified)
             self._last_verified = at
+
+    def next_ready_probability(self, progress, cap):
+        if progress + 1 == cap:
+            return 1.0
+        if self.ready_lengths is None:
+            return 0.0
+        lengths = self.ready_lengths[progress + 1:]
+        samples = sum(lengths)
+        return lengths[0] / samples if samples >= 8 else 0.0
 
     def delivery_age(self, rid, now):
         """Seconds per token of the last committed delivery, aged to this decision."""
