@@ -10,6 +10,7 @@ import json
 import time
 from vllm.logger import init_logger
 from collections import Counter, deque
+from functools import lru_cache
 import torch
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
@@ -19,6 +20,16 @@ from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint, BATCH_ENAB
 from vllm.v1.spec_decode.cdb_av_kv_metrics import kv_segment_errors
 
 logger = init_logger(__name__)
+
+
+@lru_cache(maxsize=128, typed=True)
+def _page_counts_claim(rid, target, draft, end, target_extra, k, limit, block):
+    """Intern immutable values only. Never retain requests, pages or proof results."""
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    return KVClaim(rid, target, draft,
+                   (min(end + target_extra, limit) + block - 1) // block,
+                   (min(end + k, limit) + block - 1) // block)
 
 
 def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate):
@@ -1646,8 +1657,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                'no prefix cache/connector/audit, and full Ready token capacity')
 
     def _safe_kv_claims(self, candidate=None):
-        from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+        from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinatorNoPrefixCache
+        from vllm.v1.core.kv_cache_manager import KVCacheManager
+
         manager = self.s.kv_cache_manager
+        owners = None
+        if (type(manager) is KVCacheManager
+                and type(manager.coordinator) is KVCacheCoordinatorNoPrefixCache
+                and len(manager.coordinator.single_type_managers) == 1):
+            # Same live mapping as coordinator.get_blocks, without wrapping
+            # every row in a KVCacheBlocks object just to count the pages.
+            owners = manager.coordinator.single_type_managers[0].req_to_blocks
         requests = list(self.s.running)
         if candidate is not None and all(r is not candidate for r in requests):
             if any(r.request_id == candidate.request_id for r in requests):
@@ -1662,13 +1682,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
-            def pages(tokens):
-                return (min(tokens, self.s.max_model_len) + self.block_size - 1) // self.block_size
-            target_blocks, = manager.get_blocks(rid).blocks
+            if owners is None:
+                target_blocks, = manager.get_blocks(rid).blocks
+            else:
+                target_blocks = owners.get(rid) or ()
             draft_blocks = self.leases.get(rid) or self.cached_leases.get(rid, ())
-            claims.append(KVClaim(rid, len(target_blocks), len(draft_blocks),
-                                  pages(end + target_extra),
-                                  pages(end+self.max_k)))
+            claims.append(_page_counts_claim(
+                rid, len(target_blocks), len(draft_blocks), end, target_extra,
+                self.max_k, self.s.max_model_len, self.block_size))
         return claims
 
     def _prefer_natural_finisher(self, free, claims, order, margin):
@@ -3399,6 +3420,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
+        if not requests:
+            return plans
         refill_progress = getattr(self, '_kv_progress_request_id', None)
         if self.progress_kv_enabled and self._complete_domain_reservations_fit():
             # For a fixed resident set, actual growth decreases free and total
