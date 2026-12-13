@@ -67,6 +67,26 @@ def choose_ready_suffixes(offers, deficit, block, feasible):
     return {}
 
 
+def physical_draft_funding_plan(offers, deficit, block, budget, capacity):
+    """Select the real Draft deficit and keep the donor's recovery in budget."""
+    holdings = {offer.request_id: (offer, restore) for offer, _, restore in offers}
+
+    def fits(taken):
+        if len(taken) > capacity:
+            return False
+        inputs = capacity
+        for rid, pages in taken.items():
+            offer, restore = holdings[rid]
+            if restore:
+                keep = offer.held - pages
+                inputs += max(0, restore - keep*block) - 1
+        return inputs <= budget
+
+    chosen = choose_ready_suffixes(tuple(record[0] for record in holdings.values()),
+                                  deficit, block, fits)
+    return tuple((rid, holdings[rid][0].held-pages) for rid, pages in chosen.items())
+
+
 def exact_draft_funding_plan(free, claims, receiver, draft_growth, offers, *,
                              block, progress, target_growth, budget, capacity,
                              packed_decode=False):

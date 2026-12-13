@@ -230,3 +230,13 @@ def test_exact_target_claim_does_not_add_prefill_lookahead_to_verify_suffix():
     actual = queue._safe_kv_claims()
     assert actual[0] == KVClaim("pin", 163, 163, 163, 163)
     assert exact_draft_funding_plan((2, 0), actual, "next", 1, offers, **args) == (("donor", 8),)
+
+def test_physical_draft_reclaim_does_not_require_future_target_growth():
+    from vllm.v1.spec_decode.cdb_av_staged_prefill import ReadySuffix, physical_draft_funding_plan
+
+    offer = (ReadySuffix("ready", 3, 2, 32), 2, 34)
+    assert physical_draft_funding_plan([offer], 1, 16, 64, 4) == (("ready", 2),)
+    assert physical_draft_funding_plan([offer], 2, 16, 64, 4) == (("ready", 1),)
+    assert physical_draft_funding_plan([offer], 3, 16, 64, 4) == ()
+    assert physical_draft_funding_plan([offer], 1, 16, 4, 4) == ()
+    assert physical_draft_funding_plan([offer], 0, 16, 64, 4) == ()

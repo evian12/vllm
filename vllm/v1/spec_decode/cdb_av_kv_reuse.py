@@ -2425,10 +2425,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
         receiver = claims[rid]
         missing = needed - receiver.target - free
-        # A rescue must leave the recipient enough real pages to finish, not
-        # merely shift a new deficit to the next Verify.
-        if (missing <= 0 or needed != receiver.max_target
-                or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks()):
+        # Physical-only Verify consumes the observed deficit. Other modes
+        # keep the existing completion requirement for emergency transfers.
+        if missing <= 0 or needed > receiver.max_target:
+            return None
+        if (not getattr(self, "_physical_only_admission", False)
+                and (needed != receiver.max_target
+                     or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
             return None
         unavailable = self.leases.keys() | self.inflight.keys() | self._target_host.keys() | {rid}
         possible = self.ready.keys() - unavailable
@@ -3386,10 +3389,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     exact_offers.append((offer, growth, 0 if terminal else valid + 2))
         if exact:
             receiver_growth = verify_growth(request, 1 if first_draft else cap)
-            plan = exact_draft_funding_plan(
-                free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
-                target_growth=receiver_growth, budget=self.s.max_num_scheduled_tokens,
-                capacity=self.s.max_num_running_reqs, packed_decode=packed_decode)
+            if getattr(self, "_physical_only_admission", False):
+                from vllm.v1.spec_decode.cdb_av_staged_prefill import physical_draft_funding_plan
+
+                plan = physical_draft_funding_plan(
+                    exact_offers, extra-free[1], self.block_size,
+                    self.s.max_num_scheduled_tokens, self.s.max_num_running_reqs)
+            else:
+                plan = exact_draft_funding_plan(
+                    free, claims, rid, extra, exact_offers, block=self.block_size, progress=pin,
+                    target_growth=receiver_growth, budget=self.s.max_num_scheduled_tokens,
+                    capacity=self.s.max_num_running_reqs, packed_decode=packed_decode)
         else:
             plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                       progress=pin, target_growth=verify_growth(request,cap))
