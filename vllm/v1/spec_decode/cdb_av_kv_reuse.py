@@ -3064,7 +3064,32 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return True, float("inf")
 
             self.s.running.sort(key=priority)
+        elif getattr(self, "_physical_refill_pressure", False):
+            self._prefer_lower_target_deficit()
         return result
+
+    def _prefer_lower_target_deficit(self):
+        candidates = getattr(self, "_target_ready_candidates", set())
+        if len(candidates) < 2:
+            return
+        manager = self.s.kv_cache_manager
+        free = manager.block_pool.get_num_free_blocks()
+        order = [request for request in self.s.running if request.request_id in candidates]
+        deficits = {}
+        for request in order:
+            rid = request.request_id
+            record = self.ready[rid]
+            work = len(record["tokens"]) + 1 + self.target_rebuild_inputs(rid, record)
+            work = self.target_ready_query_within_pages(request, work)
+            end = request.num_computed_tokens + work
+            needed = (end + self.block_size - 1) // self.block_size
+            deficits[rid] = max(0, needed - len(manager.get_block_ids(rid)[0]) - free)
+        self.s.running.sort(key=lambda request: (
+            request.request_id not in candidates, deficits.get(request.request_id, 0)))
+        first, selected = order[0].request_id, self.s.running[0].request_id
+        if first != selected:
+            emit("p2_target_physical_cost_order", window=self.window, previous=first,
+                 selected=selected, previous_deficit=deficits[first], selected_deficit=deficits[selected])
 
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()

@@ -639,3 +639,22 @@ def test_physical_verify_defers_loan_when_an_offered_peer_is_already_backed():
     assert q._fund_stalled_verify_from_host(row, 4, {}) is None
     q.rpc.assert_not_called()
     assert pool.get_num_free_blocks() == 0
+
+
+def test_pressure_orders_verified_ready_rows_by_real_physical_deficit():
+    q, row, _, _, pool = make_queue(other_pages=3)
+    q.window = 1
+    q._target_ready_candidates = {"row", "donor"}
+    q.ready["row"]["target_rebuild"] = 20
+    q.ready["donor"] = {"tokens": [1, 2]}
+    donor = NS(request_id="donor", num_computed_tokens=47, num_tokens=48,
+               num_output_placeholders=0)
+    q.s.running = [row, donor, NS(request_id="prefill")]
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda rid: tuple(
+        [p.block_id for p in group] for group in manager.coordinator.get_blocks(rid))
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    q._prefer_lower_target_deficit()
+    assert [req.request_id for req in q.s.running] == ["donor", "row", "prefill"]
+    assert pool.get_num_free_blocks() == 0
+    q.rpc.assert_not_called()
