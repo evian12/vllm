@@ -299,3 +299,36 @@ def test_isolated_probe_only_follows_a_real_expensive_verify_rejection(
     assert q._recent_solo_waste_cap(request, 8, "dynamic") == 8
     q.s.waiting = [object()]
     assert q._recent_solo_waste_cap(request, 8, "configured") == 8
+
+
+@pytest.mark.parametrize(("first_commit", "allocates", "pending", "fires"), [
+    (.82, True, False, True), (.80, True, False, False), (.85, True, False, False),
+    (.82, False, False, False), (.82, True, True, False),
+])
+def test_tpot_phase_dispatch_prices_actual_draft_peer_and_owned_verify(
+        monkeypatch, first_commit, allocates, pending, fires):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    due = NS(request_id="due", num_output_tokens=14, max_tokens=30)
+    peer = NS(request_id="peer")
+    q.s = NS(running=[due, peer], requests={"due": due, "peer": peer},
+             waiting=[], max_num_running_reqs=4, max_num_scheduled_tokens=1024)
+    q.ready = {}
+    q._stream_tpot_phase = .012
+    q._stream_first_commit = {"due": first_commit}
+    q._draft_deadline = deadline = DraftDeadline("shadow", .04, objective="joint")
+    deadline.service = {"due": (4, 8, 12)}
+    deadline.target_s, deadline.draft_step_s = .010, .004
+    q._durable_verify_batch = Mock(return_value=["due"] if allocates else [])
+    status = {"prefill_pending": pending, "active_req_ids": ["peer"],
+              "ready_req_ids": ["due"], "progress": {"due": 2, "peer": 1}}
+    monkeypatch.setattr("time.monotonic", lambda: 1.)
+    assert q._stream_tpot_due(status, []) is fires
+    if first_commit == .82 and not pending:
+        q._durable_verify_batch.assert_called_once_with({"due": 2}, 1024, worker_ready={"due": 2})
+    if fires:
+        assert q._stream_tpot_ticket["due"] == pytest.approx(.002)

@@ -2769,6 +2769,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
+        self._stream_tpot_phase = None
+        if os.getenv("CDB_AV_STREAM_TPOT_PHASE_MS") is not None:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if self._draft_deadline is None or not self.online_phase_enabled:
+                raise ValueError("Stream TPOT phase timing requires settled Draft and Target service")
+            self._stream_tpot_phase = online_wait_seconds("CDB_AV_STREAM_TPOT_PHASE_MS", 0)
+            self._stream_first_commit = {}
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3226,6 +3234,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                    if getattr(self, "_stream_tpot_phase", None) is not None:
+                        self._stream_first_commit.pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3329,6 +3339,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
+        due = self.__dict__.pop("_stream_tpot_ticket", {})
+        for rid in due.keys() & output.scheduled_spec_decode_tokens.keys():
+            logger.info("[CDB_STREAM_TPOT_PHASE] %s", json.dumps(dict(
+                id=rid, slack_s=due[rid], verify_rows=len(output.scheduled_spec_decode_tokens),
+                at_ns=time.monotonic_ns())))
         if getattr(self, "_target_batch_cost", None) is not None:
             from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchObservation
 
@@ -3389,8 +3404,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            now = time.monotonic()
+            if (getattr(self, "_stream_tpot_phase", None) is not None and not req.num_output_tokens):
+                self._stream_first_commit[req.request_id] = now
             self._draft_deadline.observe_commit(
-                req.request_id, time.monotonic(), len(drafts or ()), len(generated),
+                req.request_id, now, len(drafts or ()), len(generated),
             )
             if drafts and getattr(self, "_priced_prefill_draft", False):
                 first = self._first_draft_ready.pop(req.request_id, None)
@@ -3800,6 +3818,44 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request=rid, page=expected["page"], k_actual=len(tokens), window=self.window,
             step=self._p3_steps + 1, recovery_inputs=1)))
 
+    def _stream_tpot_due(self, status, admitted):
+        """Verify an acknowledged READY row if one more Draft step would miss its TPOT."""
+        budget = getattr(self, "_stream_tpot_phase", None)
+        if (budget is None or admitted or status.get("prefill_pending")
+                or self.s.waiting or not 1 < len(self.s.running) < self.s.max_num_running_reqs):
+            return False
+        history = self._draft_deadline
+        if not history.target_s or not history.draft_step_s or not status["active_req_ids"]:
+            return False
+
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        now = time.monotonic()
+        immediate = now + history.target_s
+        worker_ready = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
+        candidates = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | worker_ready
+        due = {}
+        for rid, count in candidates.items():
+            first = self._stream_first_commit.get(rid)
+            if first is None:
+                continue
+            request = self.s.requests[rid]
+            remaining = request.max_tokens - request.num_output_tokens
+            expected = projected_tokens(history.service.get(rid), count, remaining)
+            if expected is None:
+                continue
+            due_at = first + (request.num_output_tokens + int(expected) - 1) * budget
+            if immediate <= due_at < immediate + history.draft_step_s:
+                due[rid] = due_at - immediate
+        if not due:
+            return False
+        planned = self._durable_verify_batch(candidates, self.s.max_num_scheduled_tokens,
+                                            worker_ready=worker_ready)
+        due = {rid: slack for rid, slack in due.items() if rid in planned}
+        if due:
+            self._stream_tpot_ticket = due
+        return bool(due)
+
     def online_target_reason(self, status, admitted):
         reason = super().online_target_reason(status, admitted)
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
@@ -3841,6 +3897,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not admitted and not status.get('prefill_pending')
                 and self._light_prefill_can_run(status)):
             reason = 'light_prefill'
+        if reason is None and self._stream_tpot_due(status, admitted):
+            reason = "stream_tpot"
         if (getattr(self, "_joint_draft_boundary_shadow", False)
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
