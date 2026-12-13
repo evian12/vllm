@@ -2561,13 +2561,34 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                       margin=self._kv_progress_margin(), progress=rid)
         return (previous, free, draft_free) if order else None
 
+    def _packed_target_loan_debt(self, rid, scheduled, free, now):
+        """Price a real missing-page loan only behind already backed Verify work."""
+        history = getattr(self, "_draft_deadline", None)
+        budget = getattr(self, "_composition_tpot", None)
+        waits = getattr(self, "_target_page_wait", {})
+        if (free or not getattr(self, "_physical_only_admission", False)
+                or getattr(self, "_packed_target_loan_used", False)
+                or getattr(self, "_verify_temporary", None)
+                or getattr(self, "_target_forward_settled_ns", None) is None
+                or len(scheduled) >= self.s.max_num_running_reqs or not scheduled.keys() <= self.ready.keys()
+                or history is None or history.target_cycle_s is None or history.target_s is None
+                or budget is None or rid not in waits or rid not in history.last_delivery
+                or now - waits[rid] / 1e9 < history.target_cycle_s):
+            return 0.
+        delivered_at, tokens = history.last_delivery[rid]
+        return max(0., now - delivered_at - budget * tokens)
+
     def _fund_stalled_verify_from_host(self, request, needed, scheduled):
         """Fund an otherwise blocked Verify after current work has settled."""
-        if not getattr(self, "_target_verify_host_escape", False) or scheduled:
+        if not getattr(self, "_target_verify_host_escape", False):
             return None
         rid = request.request_id
         manager = self.s.kv_cache_manager
         free = manager.block_pool.get_num_free_blocks()
+        now = time.monotonic()
+        packed_debt = self._packed_target_loan_debt(rid, scheduled, free, now) if scheduled else 0.
+        if scheduled and not packed_debt:
+            return None
         claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
         receiver = claims[rid]
         missing = needed - receiver.target - free
@@ -2576,7 +2597,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         physical_only = getattr(self, "_physical_only_admission", False)
         if physical_only and free == 0 and self.draft_pool.get_num_free_blocks() == 0:
             self._note_physical_refill_pressure("Target")
-        if physical_only:
+        if physical_only and not scheduled:
             budget = self.s.max_num_scheduled_tokens
             for other in getattr(self, "_target_ready_candidates", set()) - {rid}:
                 peer = self.s.requests[other]
@@ -2595,15 +2616,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (not physical_only and (needed != receiver.max_target
                 or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
             return None
-        unavailable = self.leases.keys() | self.inflight.keys() | {rid}
-        possible = self.ready.keys() - unavailable
+        unavailable = self.leases.keys() | self.inflight.keys() | scheduled.keys() | {rid}
+        possible = set() if scheduled else self.ready.keys() - unavailable
         idle = set()
         if physical_only:
             idle = ((self.cached_leases.keys() & self.commits.keys() & claims.keys())
                     - unavailable - self.ready.keys() - self._target_host.keys())
         folded = []
-        now = time.monotonic()
         pin = self._live_progress_id(claims.values()) if physical_only else None
+        if scheduled:
+            idle.discard(pin)
         ranked = sorted(possible | idle, key=lambda r: (
             r in idle, r == pin, self._ready_reclaim_urgency(r, now) if physical_only else 0.,
             self.s.requests[r].num_computed_tokens))
@@ -2631,6 +2653,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             rebuild = logical_end - keep*self.block_size
             if rebuild + cap > self.s.max_num_scheduled_tokens:
                 continue
+            if scheduled:
+                history = self._draft_deadline
+                delivered = history.last_delivery.get(donor)
+                if delivered is None:
+                    continue
+                at, tokens = delivered
+                donor_debt = max(0., now - at - self._composition_tpot * tokens)
+                if donor_debt + history.target_s >= packed_debt:
+                    continue
             snapshot = self._target_host.get(donor)
             can_extend = (physical_only and snapshot is not None
                           and snapshot["valid_inputs"] == logical_end
@@ -2667,6 +2698,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._verify_cache_debt[donor] = rebuild
                 logger.info("[CDB_TARGET_IDLE_KV_DONOR] %s", json.dumps(dict(
                     donor=donor, receiver=rid, pages=missing, rebuild=rebuild, window=self.window)))
+            if scheduled:
+                self._packed_target_loan_used = True
+                logger.info("[CDB_TARGET_PACKED_IDLE_LOAN] %s", json.dumps(dict(
+                    id=rid, donor=donor, pages=missing, free_before=free, peers=sorted(scheduled),
+                    window=self.window, delivery_debt_s=packed_debt, at_ns=time.monotonic_ns())))
             return donor, missing, free, False
         return None
 
@@ -3151,6 +3187,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def begin_target_schedule(self, token_budget=None):
         self.__dict__.pop("_physical_prefill_quote", None)
+        self._packed_target_loan_used = False
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests

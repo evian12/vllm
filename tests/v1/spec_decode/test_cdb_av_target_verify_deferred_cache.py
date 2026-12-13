@@ -677,3 +677,52 @@ def test_prefill_with_an_idle_target_row_needs_a_complete_prompt_and_free_draft_
     prompt.status = RequestStatus.PREEMPTED
     assert not q.physical_idle_prefill_fits(prompt, 0, 33)
     assert not q.rpc.called
+
+
+def test_urgent_verify_can_join_backed_peer_using_only_idle_target_pages(monkeypatch):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode import cdb_av_kv_reuse
+
+    q, row, owned, _, pool = make_queue(other_pages=3)
+    q._target_verify_host_escape = q._physical_only_admission = True
+    q._target_host, q.leases, q.inflight = {}, {}, {}
+    q.window = 1
+    q._target_forward_settled_ns = 99_999_000_000
+    q._composition_tpot = .020
+    q._target_page_wait = {"row": 99_990_000_000}
+    q._draft_deadline = NS(target_s=.025, target_cycle_s=.070,
+                           last_delivery={"row": (99.5, 4), "donor": (99.99, 4)},
+                           budget_s=.040, delivery_age=lambda *_: None)
+    q.cached_leases = {"donor": [object()]}
+    q.commits = {"donor": {"generated": [7]}}
+    q.ready["peer"] = {"tokens": [1, 2]}
+    q._target_ready_candidates = {"row", "peer"}
+    q.s.requests["donor"] = NS(
+        request_id="donor", num_computed_tokens=47, num_tokens=48,
+        status=RequestStatus.RUNNING, num_output_placeholders=0,
+        is_finished=lambda: False, spec_token_ids=[], has_encoder_inputs=False,
+        lora_request=None)
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    peer = {"peer": 3}
+    monkeypatch.setattr(cdb_av_kv_reuse.time, "monotonic", lambda: 100.)
+
+    assert q._fund_stalled_verify_from_host(row, 4, peer) is None
+    q._target_page_wait["row"] = 99_500_000_000
+    assert q._fund_stalled_verify_from_host(row, 4, {"prefill": 3}) is None
+    q._draft_deadline.last_delivery["donor"] = (99.4, 4)
+    assert q._fund_stalled_verify_from_host(row, 4, peer) is None
+    q._draft_deadline.last_delivery["donor"] = (99.99, 4)
+    q._kv_progress_request_id = "donor"
+    assert q._fund_stalled_verify_from_host(row, 4, peer) is None
+    q._kv_progress_request_id = "pin"
+    q._packed_target_loan_used = True
+    assert q._fund_stalled_verify_from_host(row, 4, peer) is None
+    q._packed_target_loan_used = False
+    assert pool.get_num_free_blocks() == 0 and not q.rpc.called
+
+    assert q._fund_stalled_verify_from_host(row, 4, peer) == ("donor", 1, 0, False)
+    assert q._packed_target_loan_used and pool.get_num_free_blocks() == 1
+    assert q.ready["peer"] == {"tokens": [1, 2]} and len(owned) == 3
+    assert q.s.requests["donor"].num_computed_tokens == 32
+    assert q._verify_cache_debt == {"donor": 15}
+    assert q.rpc.call_args.args[1]["request"] == "donor"
