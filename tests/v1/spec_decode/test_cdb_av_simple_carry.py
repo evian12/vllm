@@ -1,0 +1,66 @@
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+from vllm.v1.request import RequestStatus
+from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+
+def make_queue(monkeypatch):
+    monkeypatch.setattr('time.monotonic', lambda: 100.)
+    monkeypatch.setattr('time.time', lambda: 1000.)
+    requests = [NS(request_id=rid, arrival_time=999.9, num_output_tokens=4)
+                for rid in ('carry', 'slack', 'urgent', 'middle', 'late')]
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(running=requests, waiting=[], max_num_running_reqs=4,
+             scheduler_config=NS(long_prefill_token_threshold=0))
+    q._simple_carry, q._simple_ttft = True, .080
+    q._draft_deadline = DraftDeadline("shadow", .010)
+    q._draft_deadline.draft_step_s, q._draft_deadline.target_s = .003, .004
+    q._draft_deadline.last_delivery = {
+        "carry": (99.995, 3), "slack": (99.998, 2), "urgent": (99.985, 1),
+        "middle": (99.995, 2), "late": (99.997, 3),
+    }
+    q.carry = {"carry": {"progress": 1}}
+    q.ready, q._online_ready_since = {}, {}
+    q._kv_progress_request_id = None
+    q._complete_domain_reservations_fit = Mock(return_value=True)
+    q.refresh_draft_wait = Mock()
+    q.target_refill_demand_allows = Mock(return_value=True)
+    return q
+
+
+def test_simple_carry_keeps_healthy_continuation_and_yields_for_deadline(monkeypatch):
+    q = make_queue(monkeypatch)
+    status = {"active_req_ids": ["carry"], "ready_req_ids": ["slack"]}
+    assert q.online_target_reason(status, []) is None
+    assert q.online_target_reason(status | {"ready_req_ids": ["urgent"]}, []) == "simple_tpot"
+    assert q.online_target_reason(status | {"active_req_ids": []}, []) == "draft_drained"
+    assert q.online_target_reason(status | {"page_limited_ready": ["other"]}, []) == "draft_page_limit"
+    assert [r.request_id for r in q.draft_plan_requests()][:4] == ["carry", "urgent", "middle", "slack"]
+
+
+def test_simple_ready_rank_and_due_prefill_share_target_batch(monkeypatch):
+    q = make_queue(monkeypatch)
+    ready = ["slack", "late", "urgent", "middle"]
+    q.ready = {rid: {"tokens": [1], "ready_at": 99.} for rid in ready}
+    assert q._simple_target_ready(ready, ready, 64) == ("urgent", "middle", "slack", "late")
+
+    head = NS(request_id="head", arrival_time=999.920, num_prompt_tokens=32, num_computed_tokens=0,
+              num_output_tokens=0, has_encoder_inputs=False, lora_request=None,
+              status=RequestStatus.WAITING)
+    q.s.waiting = NS(peek_request=lambda: head)
+    q.target_allocation_fits_kv = Mock(return_value=False)
+    assert q._simple_target_ready(ready, ready, 64) == ("urgent", "middle", "slack", "late")
+    q.target_allocation_fits_kv.return_value = True
+    assert q._simple_target_ready(ready, ready, 64) == ("urgent", "middle", "slack")
+    status = {"active_req_ids": ["carry"], "ready_req_ids": []}
+    assert q.online_target_reason(status, []) == "simple_tpot"
+    published, q.ready = q.ready, {}
+    assert q.online_target_reason(status, []) == "simple_ttft"
+    q.ready = published
+    assert q._simple_target_ready(ready, ready, 32) == ("urgent", "middle", "slack", "late")
+
+    q._complete_domain_reservations_fit.return_value = False
+    q._kv_progress_request_id = "late"
+    assert q._simple_target_ready(ready, ready, 64) == ("late", "urgent", "middle")

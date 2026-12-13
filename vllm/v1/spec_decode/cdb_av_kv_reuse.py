@@ -1047,6 +1047,63 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=self._complete_domain_reservations_fit())
 
+    def _simple_tpot_deadline(self, rid, now):
+        history = self._draft_deadline
+        delivery = history.last_delivery.get(rid)
+        if delivery is None:
+            ready = self.ready.get(rid)
+            since = (ready["ready_at"] if ready is not None else
+                     self._online_ready_since.get(rid, now))
+            delivery = since, 1
+        at, tokens = delivery
+        return at + history.budget_s * tokens
+
+    def _simple_target_due(self, ready_ids, now):
+        history = self._draft_deadline
+        next_delivery = now + (history.draft_step_s or 0.) + (history.target_s or 0.)
+        if any(self._simple_tpot_deadline(rid, now) <= next_delivery for rid in ready_ids):
+            return "simple_tpot"
+        cutoff = time.time() + next_delivery - now - self._simple_ttft
+        if any(not request.num_output_tokens and request.arrival_time <= cutoff
+               for request in self.s.running):
+            return "simple_ttft"
+        if self.s.waiting:
+            head = self.s.waiting.peek_request()
+            if head.arrival_time <= cutoff and self.target_refill_demand_allows():
+                threshold = self.s.scheduler_config.long_prefill_token_threshold
+                count = min(head.num_prompt_tokens, threshold or head.num_prompt_tokens)
+                if self.target_allocation_fits_kv(head, count, computed=0, lookahead=0):
+                    return "simple_ttft"
+        return None
+
+    def _simple_target_ready(self, running_ids, ready_ids, token_budget):
+        now = time.monotonic()
+        pin = None if self._complete_domain_reservations_fit() else self._kv_progress_request_id
+        self._simple_target_finisher = pin
+        live = set(running_ids)
+        candidates = sorted((rid for rid in ready_ids if rid in live),
+                            key=lambda rid: (rid != pin, self._simple_tpot_deadline(rid, now)))
+        capacity = self.s.max_num_running_reqs
+        if len(candidates) >= capacity and self.s.waiting and self.target_refill_demand_allows():
+            head = self.s.waiting.peek_request()
+            slack = head.arrival_time + self._simple_ttft - time.time()
+            target_time = self._draft_deadline.target_s or 0.
+            if slack <= target_time and now + slack < self._simple_tpot_deadline(candidates[capacity-1], now):
+                threshold = self.s.scheduler_config.long_prefill_token_threshold
+                count = min(head.num_prompt_tokens, threshold or head.num_prompt_tokens)
+                verify = candidates[:capacity-1]
+                work = sum(len(self.ready[rid]["tokens"]) + 1 + self.target_rebuild_inputs(rid, self.ready[rid])
+                           for rid in verify)
+                if (head.status == RequestStatus.WAITING and not head.num_computed_tokens
+                        and not head.num_output_tokens and not head.has_encoder_inputs
+                        and head.lora_request is None and count > 0
+                        and (token_budget is None or work + count <= token_budget)
+                        and self.target_allocation_fits_kv(head, count, computed=0, lookahead=0)):
+                    candidates = verify
+        rank = {rid: index for index, rid in enumerate(candidates)}
+        self.s.running.sort(key=lambda req: (rank.get(req.request_id, len(rank)), req.arrival_time))
+        return tuple(candidates)
+
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
             return super().select_target_ready(running_ids, ready_ids, occupied, token_budget)
@@ -1062,6 +1119,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self.s.running.sort(key=lambda req: rank.get(req.request_id, capacity))
                 self._target_release_ticket = priority, released_at
                 return offered
+        if getattr(self, "_simple_carry", False):
+            return self._simple_target_ready(running_ids, ready_ids, token_budget)
         if getattr(self, "_joint_reclaim_batch", False) and ready_ids:
             # Finalize the durable rows before evaluating a temporary loan.
             # The live allocator still validates each row and acknowledges each
@@ -2624,10 +2683,30 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # cannot occupy every Ready slot ahead of the progress request.
             order = self._safe_kv_order()
             self.s.running.sort(key=lambda request: order[request.request_id])
-        return super().begin_target_schedule(token_budget)
+        result = super().begin_target_schedule(token_budget)
+        if getattr(self, "_simple_carry", False):
+            now = time.monotonic()
+            wall = time.time()
+            cutoff = wall + (self._draft_deadline.target_s or 0.)
+            pin = getattr(self, "_simple_target_finisher", None)
+
+            def priority(request):
+                rid = request.request_id
+                if rid in self._target_ready_candidates:
+                    return (rid != pin, self._simple_tpot_deadline(rid, now) - now)
+                if not request.num_output_tokens and request.arrival_time + self._simple_ttft <= cutoff:
+                    return True, request.arrival_time + self._simple_ttft - wall
+                return True, float("inf")
+
+            self.s.running.sort(key=priority)
+        return result
 
     def draft_plan_requests(self):
         requests = super().draft_plan_requests()
+        if getattr(self, "_simple_carry", False):
+            now = time.monotonic()
+            return sorted(requests, key=lambda req: (
+                req.request_id not in self.carry, self._simple_tpot_deadline(req.request_id, now)))
         if self.safe_kv_enabled:
             order = self._safe_kv_order()
             first = self.__dict__.pop("_prefill_draft_priority", None)
@@ -2785,6 +2864,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._kv_reservation_policy = os.getenv('CDB_AV_KV_RESERVATION_POLICY', 'complete')
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
+        self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
+        if self._simple_carry:
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if (self._draft_deadline is None or not self.online_phase_enabled
+                    or not self.progress_kv_enabled):
+                raise ValueError("Simple CARRY priority requires online exact delivery history")
+            self._simple_ttft = online_wait_seconds("CDB_AV_SIMPLE_CARRY_TTFT_MS", 0)
+            if self._simple_ttft <= 0:
+                raise ValueError("Simple CARRY priority requires a positive TTFT budget")
+            logger.info("[CDB_SIMPLE_CARRY_POLICY] %s", json.dumps(dict(
+                ttft_s=self._simple_ttft, tpot_s=self._draft_deadline.budget_s)))
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3515,7 +3606,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
             refill_progress = None
-        ordered = self._deadline_draft_order(requests, refill_progress)
+        ordered = (requests if getattr(self, "_simple_carry", False)
+                   else self._deadline_draft_order(requests, refill_progress))
         swapped_id = ordered[self._cdb_admit_limit - 1].request_id if ordered is not requests else None
         for req in ordered:
             if (self._cdb_admit_limit is not None
@@ -3864,6 +3956,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             step=self._p3_steps + 1, recovery_inputs=1)))
 
     def online_target_reason(self, status, admitted):
+        if getattr(self, "_simple_carry", False):
+            now = time.monotonic()
+            self._online_ready_since = {
+                rid: self._online_ready_since.get(rid, now) for rid in status["ready_req_ids"]}
+            if not status["active_req_ids"] and not admitted:
+                return "draft_drained"
+            if (not admitted and not status.get("prefill_pending") and status.get("page_limited_ready")):
+                return "draft_page_limit"
+            return self._simple_target_due(self.ready.keys() | self._online_ready_since.keys(), now)
         reason = super().online_target_reason(status, admitted)
         if (reason == "prefill_wait" and getattr(self, "_settled_verify_admission", False)
                 and self.s.waiting and all(req.num_output_tokens for req in self.s.running)):
@@ -4037,6 +4138,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return planned
 
     def online_continue_target(self):
+        if getattr(self, "_simple_carry", False) and self.carry:
+            return self._simple_target_due(self.ready, time.monotonic()) is not None
         joint = getattr(self, "_joint_reclaim_batch", False)
         normal = False if joint else super().online_continue_target()
         if not getattr(self, "_coordinate_verify_recovery", False):
