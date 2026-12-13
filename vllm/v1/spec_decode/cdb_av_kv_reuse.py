@@ -898,7 +898,7 @@ class ReuseDraftSession(PersistentDraftSession):
 
     def trim_ready_pages(self, request, fingerprint, candidates, blocks, keep, *,
                          window=None, step=None, candidate_count=None, host=None, host_store=None,
-                         prior_valid_inputs=None):
+                         prior_valid_inputs=None, prior_host=None):
         """Detach an acknowledged READY cache suffix without changing candidates."""
         same_window = window is not None
         if same_window:
@@ -927,13 +927,26 @@ class ReuseDraftSession(PersistentDraftSession):
             valid_inputs=min(len(member['kv_inputs']), keep * self.block_size))
         if same_window:
             proof.update(window=window, step=step, tokens=list(candidates))
+        if prior_host is not None and (same_window or prior_valid_inputs is None or host_store is None):
+            raise RuntimeError("CDB Draft host suffix requires an acknowledged predecessor")
         if host is not None:
             from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
 
             valid, old_valid = host["valid_inputs"], len(member['kv_inputs'])
             if valid > old_valid or (same_window and valid != old_valid):
                 raise RuntimeError("CDB host KV Draft lineage changed")
-            proof["host"] = host_trim_metadata(host, self.block_size, keep, len(blocks))
+            incoming = host_trim_metadata(host, self.block_size, keep, len(blocks))
+            proof["host"] = incoming
+            if prior_host is not None:
+                if (incoming["ticket"] != prior_host["ticket"]
+                        or incoming["valid_inputs"] != prior_valid_inputs
+                        or incoming["positions"][-1] + 1 != prior_host["positions"][0]):
+                    raise RuntimeError("CDB Draft host suffix is no longer contiguous")
+                proof["host"] = dict(ticket=incoming["ticket"],
+                                     positions=incoming["positions"] + prior_host["positions"],
+                                     valid_inputs=prior_host["valid_inputs"])
+        elif prior_host is not None:
+            proof["discarded_host_ticket"] = prior_host["ticket"]
         # A repeated identical request can recover a lost reply.
         previous = member.get('ready_trim')
         if previous == proof and member['blocks'] == proof['kept']:
@@ -941,20 +954,23 @@ class ReuseDraftSession(PersistentDraftSession):
         if prior_valid_inputs is None:
             valid_owner = previous is None
         else:
-            valid_owner = (not same_window and host is None and previous is not None
-                           and 'host' not in previous and previous['kept'] == blocks
+            valid_owner = (not same_window and (host is None or prior_host is not None)
+                           and previous is not None and previous.get('host') == prior_host
+                           and previous['kept'] == blocks
                            and previous['valid_inputs'] == prior_valid_inputs
                            and member.get('kv_valid_upto') == prior_valid_inputs
                            and proof['valid_inputs'] <= prior_valid_inputs)
         if not valid_owner or member['blocks'] != blocks:
             raise RuntimeError('Stale or repeated Worker READY trim')
         if host is not None:
-            host_ack = proof["host"]
             if host_store is None or not host_store.save(
-                    "Draft", request, host_ack["ticket"],
-                    blocks[keep:keep + len(host_ack["positions"])], keep, host["deficit"]):
+                    "Draft", request, incoming["ticket"],
+                    blocks[keep:keep + len(incoming["positions"])], keep, host["deficit"],
+                    previous_positions=None if prior_host is None else prior_host["positions"]):
                 return {"declined": True, "request": request}
         torch.cuda.synchronize(self.p.device)
+        if prior_host is not None and host is None:
+            host_store.drop("Draft", request, prior_host["ticket"])
         member['blocks'] = proof['kept']
         member['kv_valid_upto'] = proof['valid_inputs']
         member['ready_trim'] = proof
@@ -3731,9 +3747,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
         elif target_growth > target_free or target_growth + receiver_claim.target > receiver_claim.max_target:
             return False
+        retry_staged = (physical_only and rid == pin and not self.ready
+                        and target_free == available == 0)
         idle = ((self.cached_leases.keys() & self.commits.keys() & claims.keys())
-                - self._draft_host.keys() - self.ready.keys() - self.inflight.keys()
-                - self.leases.keys() - {rid, pin})
+                - self.ready.keys() - self.inflight.keys() - self.leases.keys() - {rid, pin})
+        if not retry_staged:
+            idle -= self._draft_host.keys()
         offers = []
         now = time.monotonic()
         for donor in idle:
@@ -3753,7 +3772,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             retained = keep * self.block_size
             if valid <= retained:
                 continue
-            host_candidate = keep > 0 and previous_valid is None
+            staged = self._draft_host.get(donor)
+            extend = (staged is not None and keep > 0 and previous_valid == valid
+                      and valid == staged["positions"][0] * self.block_size)
+            host_candidate = keep > 0 and (previous_valid is None or extend)
             recoverable = (physical_only and len(prefix) - retained
                            <= self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs + 1)
             if not (host_candidate or recoverable):
@@ -3764,9 +3786,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if progress_after_growth(target_free, available + deficit, revised.values(), rid,
                                          target=target_growth, draft=extra, margin=0, progress=pin) is None:
                     continue
-            offers.append((self._ready_reclaim_urgency(donor, now), valid - retained,
-                           donor, keep, valid, host_candidate, recoverable))
-        for _, _, donor, keep, valid, host_candidate, recoverable in sorted(offers):
+            rebuild = max(valid, staged["valid_inputs"] if staged else 0) - retained
+            urgency = self._ready_reclaim_urgency(donor, now)
+            rank = (True, rebuild, urgency) if staged else (False, urgency, rebuild)
+            offers.append((*rank, donor, keep, valid, host_candidate, recoverable))
+        for _, _, _, donor, keep, valid, host_candidate, recoverable in sorted(offers):
             owned = self.cached_leases[donor]
             self.draft_pool.validate_owned(owned)
             commit = self.commits[donor]
@@ -3776,16 +3800,25 @@ class ReuseDraftQueue(PersistentDraftQueue):
                            keep=keep, candidates=commit["drafts"])
             expected = dict(request=donor, fingerprint=commit["source_fp"], kept=ids[:keep],
                             released=ids[keep:], valid_inputs=min(keep * self.block_size, old_inputs))
+            previous = self._draft_host.get(donor)
+            if "kv_valid_upto" in commit:
+                payload["prior_valid_inputs"] = commit["kv_valid_upto"]
+            if previous is not None:
+                payload["prior_host"] = previous
             attempts = []
             if host_candidate:
-                self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
-                host = dict(ticket=self._draft_host_serial, deficit=deficit, valid_inputs=valid)
+                if previous is None:
+                    self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
+                ticket = previous["ticket"] if previous else self._draft_host_serial
+                host = dict(ticket=ticket, deficit=deficit, valid_inputs=valid)
                 metadata = host_trim_metadata(host, self.block_size, keep, len(owned))
+                if previous is not None:
+                    metadata["positions"] += previous["positions"]
+                    metadata["valid_inputs"] = previous["valid_inputs"]
                 attempts.append((payload | {"host": host}, expected | {"host": metadata}))
             if recoverable:
-                if "kv_valid_upto" in commit:
-                    payload["prior_valid_inputs"] = commit["kv_valid_upto"]
-                attempts.append((payload, expected))
+                folded = expected if previous is None else expected | {"discarded_host_ticket": previous["ticket"]}
+                attempts.append((payload, folded))
             for quote, proof in attempts:
                 try:
                     ack = self.rpc('trim_ready_pages', quote)
@@ -3799,6 +3832,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if snapshot is not None:
                     self._draft_host[donor] = snapshot
                 else:
+                    if previous is not None:
+                        del self._draft_host[donor]
                     commit["packed_ready_recovery"] = True
                 self.draft_pool.free_blocks(owned[keep:])
                 del owned[keep:]
@@ -3806,8 +3841,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 event = "CDB_DRAFT_HOST_KV_SAVED" if snapshot is not None else "CDB_DRAFT_IDLE_KV_FOLDED"
                 logger.info("[%s] %s", event, json.dumps(dict(
                     receiver=rid, donor=donor, deficit=deficit,
-                    pages=len(snapshot["positions"]) if snapshot is not None else deficit,
+                    pages=(len(snapshot["positions"]) if snapshot is not None and previous is None
+                           else deficit),
                     free_before=available, target_growth=target_growth, at_ns=time.monotonic_ns())))
+                if previous is not None:
+                    logger.info("[CDB_DRAFT_REPEAT_IDLE_RECLAIM] %s", json.dumps(dict(
+                        id=rid, donor=donor, deficit=deficit, free_before=available,
+                        host_extended=snapshot is not None, at_ns=time.monotonic_ns())))
                 return True
         return False
 

@@ -484,7 +484,7 @@ def worker_rpc(runner, operation, payload):
     if operation == 'p2_replay':
         return session.replay(payload['mapping'])
     if operation == 'p2_trim_ready_pages':
-        if 'host' in payload:
+        if 'host' in payload or 'prior_host' in payload:
             from vllm.v1.spec_decode.cdb_av_host_kv import host_page_store
 
             store = host_page_store(runner)

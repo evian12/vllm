@@ -268,3 +268,65 @@ def test_physical_ready_save_keeps_only_confirmed_draft_inputs(monkeypatch, decl
     assert not queue._draft_host and not store.snapshots
     assert worker.cached["r"]["kv_valid_upto"] == len(prefix)
     assert worker.cached["r"]["tokens"] == tokens
+
+
+@pytest.mark.parametrize("capacity", [3, 4])
+def test_staged_idle_donor_funds_pinned_draft_at_zero_free_pages(monkeypatch, capacity):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_host_kv import HostKVPageStore
+
+    queue, worker, runner, pages, prefix, tokens, _ = ready_pair(monkeypatch, prefix_length=65)
+    queue._physical_only_admission = queue._host_draft_cached = True
+    queue._draft_host = {}
+    store = HostKVPageStore.__new__(HostKVPageStore)
+    store.capacity, store.layout = capacity, {"num_blocks": 24}
+    store.handlers = {"Draft": SimpleNamespace(
+        gpu_to_cpu_handler=object(), cpu_to_gpu_handler=object())}
+    store.free = {"Draft": set(range(capacity))}
+    store.snapshots = {}
+    store._transfer = Mock()
+    runner._cdb_host_page_store = store
+
+    pool = queue.draft_pool
+    original = queue.trim_ready_draft_pages("r", 2, pool.get_num_free_blocks() + 3)
+    assert original["host"] == dict(ticket=1, positions=[2, 3, 4], valid_inputs=65)
+    queue.inflight["r"] = {**queue.ready.pop("r"), "old_prefix": prefix}
+    generated = [tokens[0], 90]
+    donor = SimpleNamespace(request_id="r", is_finished=lambda: False,
+                            sampling_params=SimpleNamespace(extra_args={}),
+                            status=RequestStatus.RUNNING, prompt_token_ids=prefix,
+                            output_token_ids=generated, spec_token_ids=[])
+    queue.committed(donor, tokens, generated)
+
+    pin = SimpleNamespace(request_id="pin")
+    queue.s.requests = {"r": donor, "pin": pin}
+    queue.s.max_num_scheduled_tokens = 128
+    queue.s.kv_cache_manager.block_pool.get_num_free_blocks = lambda: 0
+    queue._live_progress_id = lambda _: "pin"
+    queue._ready_reclaim_urgency = lambda *_: 0.
+    pool.get_new_blocks(pool.get_num_free_blocks())
+
+    real_rpc = queue.rpc
+    def check_ack(operation, payload):
+        assert pool.get_num_free_blocks() == 0
+        ack = real_rpc(operation, payload)
+        if not ack.get("declined", False):
+            assert real_rpc(operation, payload) == ack
+        assert pool.get_num_free_blocks() == 0
+        return ack
+
+    queue.rpc = check_ack
+    monkeypatch.setattr("torch.cuda.synchronize", lambda _: None)
+    assert queue._fund_draft_from_host_snapshot(pin, 1, 1)
+    assert pool.get_num_free_blocks() == 1
+    assert queue.cached_leases["r"] == pages[:1]
+    assert worker.cached["r"]["blocks"] == [pages[0].block_id]
+    assert queue.commits["r"]["kv_valid_upto"] == worker.cached["r"]["kv_valid_upto"] == 16
+    if capacity == 4:
+        assert queue._draft_host["r"] == dict(ticket=1, positions=[1, 2, 3, 4], valid_inputs=65)
+        assert store.snapshots["Draft", "r", 1].positions == (1, 2, 3, 4)
+        assert store._transfer.call_count == 2
+    else:
+        assert not queue._draft_host and not store.snapshots
+        assert store._transfer.call_count == 1
+        assert queue.commits["r"]["packed_ready_recovery"]

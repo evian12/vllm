@@ -78,7 +78,7 @@ class HostKVPageStore:
                 return True
         else:
             prior = tuple(previous_positions)
-            if domain != "Target" or previous is None or not prior or positions[-1] + 1 != prior[0]:
+            if previous is None or not prior or positions[-1] + 1 != prior[0]:
                 raise RuntimeError("Invalid CDB host KV extension")
             if previous.positions == positions + prior and previous.sources[:len(sources)] == sources:
                 return True
