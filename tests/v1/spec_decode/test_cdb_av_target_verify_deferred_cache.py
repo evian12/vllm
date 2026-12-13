@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
@@ -150,6 +151,57 @@ def test_ready_row_commits_only_after_it_gets_all_pages():
     assert q.reserve_target_ready(row, 8, {}, {}) is reserved
     manager.allocate_slots.assert_called_once_with(row, 8, num_lookahead_tokens=0)
     assert "row" not in q._target_page_wait
+
+
+@pytest.mark.parametrize(
+    ("state", "reserved", "new_progress"),
+    [("ordinary", True, "pin"), ("handoff", True, "row"),
+     ("disabled", False, "pin"), ("no_physical_room", False, "pin"),
+     ("no_draft_completion", False, "pin"), ("prior_handoff", False, "pin"),
+     ("outstanding_loan", False, "pin")],
+)
+def test_physical_ready_growth_hands_off_only_to_a_live_two_pool_finisher(
+    state, reserved, new_progress,
+):
+    q, row, owned, _, pool = make_queue()
+    row.status = RequestStatus.RUNNING
+    q._physical_ready_handoff = state != "disabled"
+    q._kv_reservation_policy = "domain_refill"
+    q._exact_reclaim_deficit = True
+    q.s.max_model_len = 256
+    q.s.running = [row]
+    q._target_page_wait = {}
+    if state == "prior_handoff":
+        q._ready_progress_handoff = "pin"
+    if state == "outstanding_loan":
+        q._verify_temporary["peer"] = 1
+    free = 2 if state == "ordinary" else int(state != "no_physical_room")
+    pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    draft_max = 18 if state == "no_draft_completion" else 1
+    q._safe_kv_claims = lambda request=None: [
+        KVClaim("pin", 12, 1, 13, 1), KVClaim("row", len(owned), 1, 4, draft_max),
+    ]
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+
+    def allocate_slots(request, count, *, num_lookahead_tokens):
+        assert (request, count, num_lookahead_tokens) == (row, 8, 0)
+        assert q._kv_progress_request_id == "pin"
+        allocated = pool.get_new_blocks(1)
+        owned.extend(allocated)
+        return allocated
+
+    manager.allocate_slots = allocate_slots
+    q.reclaim_unwritten_after_verify = Mock(return_value=False)
+    q.admit_temporary_verify_page = Mock(return_value=False)
+    assert bool(q.reserve_target_ready(row, 8, {}, {})) is reserved
+    assert pool.get_num_free_blocks() == free - int(reserved)
+    assert q._kv_progress_request_id == new_progress
+    assert q.reclaim_unwritten_after_verify.called is not reserved
+    assert q.admit_temporary_verify_page.called is not reserved
+    q.rpc.assert_not_called()
+    if reserved:
+        assert q._safe_kv_order()[new_progress] == 0
 
 
 def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):

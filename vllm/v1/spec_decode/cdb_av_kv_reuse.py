@@ -2101,6 +2101,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def target_rebuild_inputs(self, rid, record):
         return record.get("target_rebuild", 0) + getattr(self, "_verify_cache_debt", {}).get(rid, 0)
 
+    def _physical_ready_progress_handoff(self, request, growth):
+        """Let a ready recipient itself witness progress after using free pages."""
+        if (not getattr(self, "_physical_ready_handoff", False)
+                or self._verify_temporary
+                or request.request_id not in self.ready
+                or request.status != RequestStatus.RUNNING):
+            return None
+        free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        if growth > free:
+            return None
+
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        claims = self._safe_kv_claims()
+        rid = request.request_id
+        previous = self._live_progress_id(claims)
+        if (previous is None or previous == rid
+                or getattr(self, "_ready_progress_handoff", None) == previous):
+            return None
+        claim = next(c for c in claims if c.request_id == rid)
+        if claim.target + growth > claim.max_target:
+            return None
+        draft_free = self.draft_pool.get_num_free_blocks()
+        order = progress_after_growth(free, draft_free, claims, rid, target=growth,
+                                      margin=self._kv_progress_margin(), progress=rid)
+        return (previous, free, draft_free) if order else None
+
     def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
         """An offered row is committed only after its complete query has pages."""
         rid = request.request_id
@@ -2114,10 +2141,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             request, count, held, keep, manager.block_pool.get_num_free_blocks())
         if temporary and keep > held:
             temporary = self.target_allocation_fits_kv(request, rebuild, lookahead=0)
+        durable = (temporary or needed <= held
+                   or self.target_allocation_fits_kv(request, count, lookahead=0))
+        handoff = None if durable else self._physical_ready_progress_handoff(request, needed - held)
         if not (
-            temporary
-            or needed <= held
-            or self.target_allocation_fits_kv(request, count, lookahead=0)
+            durable
+            or handoff
             or self.reclaim_unwritten_after_verify(request, count, scheduled)
             or (not settle and self.admit_temporary_verify_page(request, count, scheduled_verify))
         ):
@@ -2130,6 +2159,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         blocks = manager.allocate_slots(request, count, num_lookahead_tokens=0)
         if blocks is None:
             raise RuntimeError("Target READY promise lost before a completed reservation")
+        if handoff:
+            previous, target_free, draft_free = handoff
+            self._kv_progress_request_id = self._ready_progress_handoff = rid
+            logger.info("[CDB_PHYSICAL_READY_HANDOFF] %s", json.dumps(dict(
+                id=rid, previous=previous, growth=needed - held, target_free=target_free,
+                draft_free=draft_free, query=count, peer_rows=len(scheduled_verify),
+                at_ns=time.monotonic_ns())))
         if temporary:
             self._verify_temporary[rid] = keep
         self._target_page_wait.pop(rid, None)
@@ -2693,6 +2729,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_committed_slots = {}
         self._target_verify_deferred_cache = is_enabled("CDB_AV_TARGET_VERIFY_DEFERRED_CACHE")
         self._exact_reclaim_deficit = is_enabled("CDB_AV_EXACT_RECLAIM_DEFICIT")
+        self._physical_ready_handoff = is_enabled("CDB_AV_PHYSICAL_READY_HANDOFF")
+        if self._physical_ready_handoff and (
+                not self.progress_kv_enabled or not self._exact_reclaim_deficit):
+            raise ValueError("Physical READY handoff requires exact two-pool progress")
         self._settled_verify_admission = is_enabled("CDB_AV_SETTLED_VERIFY_ADMISSION")
         if self._settled_verify_admission and not self._target_verify_deferred_cache:
             raise ValueError("Settled Verify admission requires deferred cache")
