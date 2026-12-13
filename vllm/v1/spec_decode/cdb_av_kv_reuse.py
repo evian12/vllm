@@ -1835,7 +1835,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _safe_kv_order(self):
         if getattr(self, "_physical_only_admission", False):
-            progress = self._kv_progress_request_id
+            progress = getattr(self, "_kv_progress_request_id", None)
+            self._kv_progress_request_id = progress
             running = sorted(self.s.running, key=lambda req: req.request_id != progress)
             return {req.request_id: i for i, req in enumerate(running)}
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence

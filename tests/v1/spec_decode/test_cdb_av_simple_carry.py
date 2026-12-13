@@ -146,4 +146,6 @@ def test_physical_admission_has_no_future_completion_gate(monkeypatch):
     assert not q.target_allocation_fits_kv(request, 17, lookahead=0)
     assert q.draft_allocation_fits_kv(request, 2)
     assert not q.draft_allocation_fits_kv(request, 3)
+    del q._kv_progress_request_id
     assert list(q._safe_kv_order()) == [req.request_id for req in q.s.running]
+    assert q._kv_progress_request_id is None
