@@ -3347,6 +3347,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         free = (self.s.kv_cache_manager.block_pool.get_num_free_blocks(),
                 self.draft_pool.get_num_free_blocks())
         exact = getattr(self, "_exact_reclaim_deficit", False)
+        physical_only = getattr(self, "_physical_only_admission", False)
         if exact and extra <= free[1]:
             return False
         margin = self._kv_progress_margin()
@@ -3389,7 +3390,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     exact_offers.append((offer, growth, 0 if terminal else valid + 2))
         if exact:
             receiver_growth = verify_growth(request, 1 if first_draft else cap)
-            if getattr(self, "_physical_only_admission", False):
+            if physical_only:
                 from vllm.v1.spec_decode.cdb_av_staged_prefill import physical_draft_funding_plan
 
                 plan = physical_draft_funding_plan(
@@ -3425,7 +3426,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for did, keep in plan:
             row = window_ready[did] if did in window_ready else self.ready[did]
             ack = self._ack_ready_suffix(
-                did, keep, physical_requirement=None, window_ready=window_ready.get(did))
+                did, keep, physical_requirement=extra if physical_only else None,
+                window_ready=window_ready.get(did))
             if ack is None:
                 raise RuntimeError('Prechecked READY Draft funding lost ownership')
             tokens = ack["tokens"] if did in window_ready else row["tokens"]
@@ -3574,16 +3576,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pin = self._live_progress_id(claims)
         if rid == pin or not any(c.request_id == rid and c.draft == len(blocks) for c in claims):
             return None
-        target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
         draft_free = self.draft_pool.get_num_free_blocks()
         released = len(blocks) - keep
-        if physical_requirement is not None and not draft_free < physical_requirement <= draft_free + released:
-            return None
-        revised = [replace(c, draft=keep) if c.request_id == rid else c for c in claims]
-        if progress_sequence(
-                target_free, draft_free + released, revised,
-                margin=self._kv_progress_margin(), progress=pin) is None:
-            return None
+        if getattr(self, "_physical_only_admission", False):
+            if physical_requirement is None or released > physical_requirement - draft_free:
+                return None
+        else:
+            if physical_requirement is not None and not draft_free < physical_requirement <= draft_free + released:
+                return None
+            target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+            revised = [replace(c, draft=keep) if c.request_id == rid else c for c in claims]
+            if progress_sequence(
+                    target_free, draft_free + released, revised,
+                    margin=self._kv_progress_margin(), progress=pin) is None:
+                return None
         self.draft_pool.validate_owned(blocks)
         ids = [page.block_id for page in blocks]
         count = ready['candidate_count'] if fresh else len(ready['tokens'])

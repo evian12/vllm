@@ -179,3 +179,20 @@ def test_ready_trim_skips_absent_shortage_or_protected_owner(monkeypatch):
     assert sync == []
     assert queue.cached_leases["r"] == pages
     assert worker.cached["r"]["blocks"] == [page.block_id for page in pages]
+
+
+def test_physical_ready_ack_uses_only_actual_remaining_draft_deficit(monkeypatch):
+    queue, worker, _, pages, _, tokens, sync = ready_pair(monkeypatch)
+    free = queue.draft_pool.get_num_free_blocks()
+    queue.s.kv_cache_manager.block_pool.get_num_free_blocks = lambda: 0
+    assert queue.trim_ready_draft_pages("r", 1, free + 1) is None
+
+    queue._physical_only_admission = True
+    assert queue.trim_ready_draft_pages("r", 1, free) is None
+    assert queue.trim_ready_draft_pages("r", 0, free + 1) is None
+    assert sync == []
+    # One donor may contribute only part of the receiver's shortfall.
+    assert queue.trim_ready_draft_pages("r", 1, free + 2)["released"] == [pages[1].block_id]
+    assert sync == ["test"]
+    assert queue.draft_pool.get_num_free_blocks() == free + 1
+    assert worker.cached["r"]["tokens"] == tokens
