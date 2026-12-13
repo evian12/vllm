@@ -2425,7 +2425,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return (previous, free, draft_free) if order else None
 
     def _fund_stalled_verify_from_host(self, request, needed, scheduled):
-        """Release the exact deficit when a physically backed Verify can complete."""
+        """Fund an otherwise blocked Verify after current work has settled."""
         if not getattr(self, "_target_verify_host_escape", False) or scheduled:
             return None
         rid = request.request_id
@@ -2434,34 +2434,51 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
         receiver = claims[rid]
         missing = needed - receiver.target - free
-        # Physical-only Verify consumes the observed deficit. Other modes
-        # keep the existing completion requirement for emergency transfers.
         if missing <= 0 or needed > receiver.max_target:
             return None
-        if (not getattr(self, "_physical_only_admission", False)
-                and (needed != receiver.max_target
-                     or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
+        physical_only = getattr(self, "_physical_only_admission", False)
+        if (not physical_only and (needed != receiver.max_target
+                or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
             return None
-        unavailable = self.leases.keys() | self.inflight.keys() | self._target_host.keys() | {rid}
+        unavailable = self.leases.keys() | self.inflight.keys() | {rid}
         possible = self.ready.keys() - unavailable
+        folded = []
+        now = time.monotonic()
         for donor in sorted(possible, key=lambda r: self.s.requests[r].num_computed_tokens):
             peer = self.s.requests[donor]
             owned, = manager.coordinator.get_blocks(donor)
             keep = len(owned) - missing
-            valid = peer.num_computed_tokens
+            resident_end = peer.num_computed_tokens
+            logical_end = peer.num_tokens - 1
             cap = len(self.ready[donor]["tokens"]) + 1
             if (keep < 0 or len(owned) != claims[donor].target or peer.is_finished()
                     or peer.status != RequestStatus.RUNNING or peer.num_output_placeholders
-                    or valid != peer.num_tokens-1 or not keep*self.block_size < valid <= len(owned)*self.block_size
-                    or valid-keep*self.block_size+cap > self.s.max_num_scheduled_tokens
+                    or not keep*self.block_size < resident_end <= len(owned)*self.block_size
                     or any(b.ref_cnt != 1 or b.is_null for b in owned[keep:])):
                 continue
-            if not self._release_target_suffix(donor, keep, owned, host_deficit=missing,
-                                               valid_inputs=valid, verify_escape=True):
+            rebuild = logical_end - keep*self.block_size
+            if rebuild + cap > self.s.max_num_scheduled_tokens:
                 continue
-            peer.num_computed_tokens = keep*self.block_size
-            self.ready[donor]["target_rebuild"] = valid-peer.num_computed_tokens
-            return donor, missing, free
+            if donor not in self._target_host and resident_end == logical_end:
+                if self._release_target_suffix(donor, keep, owned, host_deficit=missing,
+                                               valid_inputs=resident_end, verify_escape=True):
+                    peer.num_computed_tokens = keep*self.block_size
+                    self.ready[donor]["target_rebuild"] = rebuild
+                    return donor, missing, free, True
+            # Fold known inputs into the donor's ordinary Verify when host
+            # storage cannot fund this real shortage. Its candidates stay live.
+            existing_debt = self.ready[donor].get("target_rebuild", 0)
+            if (physical_only and keep > 0 and logical_end - resident_end == existing_debt
+                    and donor not in self._verify_cache_debt):
+                cost = rebuild + self._ready_reclaim_urgency(donor, now)
+                folded.append((cost, donor, keep, owned, rebuild))
+        for _, donor, keep, owned, rebuild in sorted(folded):
+            if not self._release_target_suffix(donor, keep, owned):
+                continue
+            self._drop_host_kv("Target", donor, self._target_host)
+            self.s.requests[donor].num_computed_tokens = keep*self.block_size
+            self.ready[donor]["target_rebuild"] = rebuild
+            return donor, missing, free, False
         return None
 
     def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
@@ -2501,9 +2518,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 draft_free=draft_free, query=count, peer_rows=len(scheduled_verify),
                 at_ns=time.monotonic_ns())))
         if escape is not None:
-            donor, missing, free = escape
+            donor, missing, free, host_saved = escape
             self._kv_progress_request_id = rid
-            logger.info("[CDB_TARGET_VERIFY_HOST_ESCAPE] %s", json.dumps(dict(
+            event = "CDB_TARGET_VERIFY_HOST_ESCAPE" if host_saved else "CDB_TARGET_VERIFY_FOLDED_ESCAPE"
+            logger.info("[%s] %s", event, json.dumps(dict(
                 id=rid, donor=donor, deficit=missing, free_before=free, window=self.window)))
         if temporary:
             self._verify_temporary[rid] = keep

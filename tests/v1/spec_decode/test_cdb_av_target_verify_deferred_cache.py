@@ -469,3 +469,36 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+def test_physical_verify_can_fold_another_ready_donors_host_debt():
+    q, row, _, _, pool = make_queue(other_pages=3)
+    q._target_verify_host_escape = q._physical_only_admission = True
+    q.leases, q.inflight = {}, {}
+    q._target_host = {"donor": {"ticket": 1, "positions": [3], "valid_inputs": 62}}
+    q.ready["donor"] = {"tokens": [4, 5], "target_rebuild": 14}
+    donor = NS(num_computed_tokens=48, num_tokens=63, status=RequestStatus.RUNNING,
+               num_output_placeholders=0, is_finished=lambda: False)
+    q.s.requests["donor"] = donor
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    trim = q.rpc.side_effect
+
+    def acknowledge(operation, payload):
+        if operation == "drop_host_kv":
+            assert pool.get_num_free_blocks() == 1
+            return {"dropped": True}
+        assert pool.get_num_free_blocks() == 0
+        return trim(operation, payload)
+
+    q.rpc.side_effect = acknowledge
+    assert q._fund_stalled_verify_from_host(row, 3, {}) is None
+    assert q._fund_stalled_verify_from_host(row, 4, {"already_scheduled": 2}) is None
+    q.s.max_num_scheduled_tokens = 32
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    assert not q.rpc.called
+
+    q.s.max_num_scheduled_tokens = 33
+    assert q._fund_stalled_verify_from_host(row, 4, {}) == ("donor", 1, 0, False)
+    assert donor.num_computed_tokens == 32 and not q._target_host
+    assert q.ready["donor"] == {"tokens": [4, 5], "target_rebuild": 30}
+    assert pool.get_num_free_blocks() == 1
