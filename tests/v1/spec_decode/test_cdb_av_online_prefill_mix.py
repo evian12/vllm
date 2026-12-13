@@ -675,3 +675,32 @@ def test_refill_prices_live_demand_only_when_another_step_can_run(monkeypatch, c
         rows[0].num_output_tokens = 52
     assert q.target_refill_demand_allows() is (case not in ("tight", "draft"))
     assert head.num_output_tokens == 0 and not q.inflight
+
+
+@pytest.mark.parametrize("target,draft,expected", [
+    (32, 32, None), (25, 32, (0, 5)), (32, 25, (0, 5)), (22, 22, (2, 8)),
+])
+def test_overlap_prices_marginal_pressure_after_first_completion(target, draft, expected):
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = 16
+    # The first resident ends after one token. Four peers will still be
+    # active and all reach page six together after another 79 tokens.
+    rows = [NS(request_id=str(i), num_prompt_tokens=15, num_output_tokens=1,
+               max_tokens=2 if i == 0 else 81) for i in range(5)]
+    q.s = NS(max_num_running_reqs=4, running=rows)
+    claims = [KVClaim(r.request_id, 1, 1, 6, 6) for r in rows]
+    claims.append(KVClaim("head", 0, 0, 9, 9))
+    head = NS(num_prompt_tokens=16, max_tokens=128)
+    out = q._mixed_overlap_pressure(head, target - 5, draft - 5, claims)
+    if expected is None:
+        assert out is None
+    else:
+        assert (out["before"], out["after"]) == expected
+        assert out["horizon"] == 80 and out["peers"] == 4
+        assert out["serial_tokens"] == (expected[1] - expected[0]) * 4
+    head.max_tokens = 4
+    assert q._mixed_overlap_pressure(head, target - 5, draft - 5, claims) is None
+    assert sum(c.target for c in claims) == sum(c.draft for c in claims) == 5

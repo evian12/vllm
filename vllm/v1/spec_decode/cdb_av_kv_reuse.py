@@ -1114,6 +1114,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.__dict__.pop("_continuation_target", None)
         self.__dict__.pop("_retained_verify", None)
         self.__dict__.pop("_cohort_offer", None)
+        self.__dict__.pop("_overlap_offer", None)
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
@@ -1307,6 +1308,42 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
 
+    def _mixed_overlap_pressure(self, head, free, draft, claims):
+        """Estimate the extra serial progress at the busiest completion point.
+
+        Equal token growth is a service estimate only. Subtract all current
+        holdings from each pool separately. No predicted release is allocated.
+        """
+        block = self.block_size
+        current = {c.request_id: c for c in claims}
+        rows = [(r.max_tokens - r.num_output_tokens, r.num_prompt_tokens + r.num_output_tokens,
+                 current[r.request_id]) for r in self.s.running]
+        target_cap = free + sum(c.target for c in claims)
+        draft_cap = draft + sum(c.draft for c in claims)
+        prior = peak = peers = horizon = 0
+        for h in {left for left, _, _ in rows if 0 < left < head.max_tokens}:
+            target = used = live = 0
+            for left, length, claim in rows:
+                if left < h:
+                    continue
+                pages = (length + h + block - 1) // block
+                target += max(claim.target, pages)
+                used += max(claim.draft, pages)
+                live += 1
+            if live < self.s.max_num_running_reqs:
+                continue
+            gap = max(target - target_cap, used - draft_cap)
+            prior = max(prior, gap)
+            extra = (head.num_prompt_tokens + h + block - 1) // block
+            if gap + extra > peak:
+                peak, peers, horizon = gap + extra, live, h
+        if peak <= prior:
+            return None
+        # If one stream progresses alone, each other row avoids growing
+        # for that interval. Convert the marginal pressure back to tokens.
+        return dict(before=prior, after=peak, peers=peers, horizon=horizon,
+                    serial_tokens=(peak - prior) * block / peers)
+
     def _offer_cohort_prefill(self, head, verify, displaced):
         """Compare serving now with waiting for the next resident to finish."""
         from dataclasses import replace
@@ -1381,6 +1418,24 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                  margin=self._kv_progress_margin(),
                                  progress=self._live_progress_id(claims)) is None:
             return False
+        # A spare slot can still serve this head later. Price only the
+        # contested trade of an executable Verify for an earlier Prefill.
+        pressure = self._mixed_overlap_pressure(head, free - growth, draft, claims)
+        if pressure:
+            rates = [tokens / calls for req in self.s.running
+                     for calls, _, tokens in [history.service.get(req.request_id, (0, 0, 0))]
+                     if calls and tokens]
+            if rates:
+                delay = pressure["serial_tokens"] * cycle / (sum(rates) / len(rates))
+                if delay > later - soon and len(self._durable_verify_batch(
+                        (*verify, displaced), self.s.max_num_scheduled_tokens)) == len(verify) + 1:
+                    if getattr(self, "_pressure_head", None) != head.request_id:
+                        self._pressure_head = head.request_id
+                        self._overlap_offer = dict(
+                            head=head.request_id, verify=list(verify), retained=displaced,
+                            tier=tier, first_saving=later - soon, delay=delay,
+                            window=self.window, **pressure)
+                    return False
         self._cohort_offer = dict(head=head.request_id, displaced=displaced, verify=list(verify),
                                   tier=tier, predicted_now=soon, predicted_after=later,
                                   target_free=free, draft_free=draft, verify_growth=growth,
@@ -3808,6 +3863,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
             prefill = tokens.keys() - verify.keys()
             self._record_retained_verify(verify, prefill)
+            retained = self.__dict__.pop("_overlap_offer", None)
+            if retained and retained["window"] == self.window:
+                proposed = {*retained["verify"], retained["retained"]}
+                logger.info("[CDB_MIXED_OVERLAP] %s", json.dumps(dict(
+                    retained, actual=list(verify), prefill=sorted(prefill),
+                    matched=proposed == set(verify) and not prefill)))
             offer = self.__dict__.pop("_cohort_offer", None)
             if offer and offer["window"] == self.window:
                 matched = set(offer["verify"]) == set(verify) and prefill == {offer["head"]}
