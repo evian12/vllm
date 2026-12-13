@@ -1095,7 +1095,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return handoff
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
-                and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
+                and (self.online_prefill_fits(selected[:-1], occupied, token_budget)
+                     or (getattr(self, "_mixed_prefill_budgets", ())
+                         and self._offer_earlier_mixed_prefill(selected[:-1], selected[-1], occupied, token_budget)))):
             return selected[:-1]
         return selected
 
@@ -1160,7 +1162,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
              winner=winner, selected=handoff)
         return handoff
 
-    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False):
+    def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False, earliest=None):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
         if not self.s.waiting or token_budget is None:
             return False
@@ -1168,7 +1170,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens
                 or request.has_encoder_inputs or request.lora_request is not None
-                or time.time() - request.arrival_time < self._online_prefill_wait):
+                or time.time() - request.arrival_time < (
+                    self._online_prefill_wait if earliest is None else earliest)):
             return False
         # Continued Prefill and recompute already claim the next Target row.
         if any(req.request_id not in self.ready and req.request_id not in occupied
@@ -1207,6 +1210,50 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=request.request_id, verify=len(verify), supplied=supplied,
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
+
+    def _offer_earlier_mixed_prefill(self, verify, displaced, occupied, token_budget):
+        s, history = self.s, self._draft_deadline
+        if not s.waiting or history.target_cycle_s is None or history.target_s is None:
+            return False
+        head = s.waiting.peek_request()
+        age = time.time() - head.arrival_time
+        if age >= self._online_prefill_wait or age <= 0:
+            return False
+        prompt = head.num_prompt_tokens
+        threshold = s.scheduler_config.long_prefill_token_threshold
+        if prompt <= 0 or (threshold and prompt > threshold):
+            return False
+        profile = self._mixed_prefill_cost.get((len(verify), (prompt - 1) // 64))
+        if profile is None or profile[0] < 4:
+            return False
+        now = time.monotonic()
+        # Compare two orders on real costs already observed for this shape.
+        # One observed Draft step allows for CPU scheduling and SSE delivery.
+        mixed = profile[1] + (history.draft_step_s or 0.)
+        soon = age + mixed
+        later = max(self._online_prefill_wait, age + history.target_cycle_s) + mixed
+        tier = next((ttft for ttft, _ in self._mixed_prefill_budgets if soon <= ttft < later), None)
+        if tier is None:
+            return False
+        victim = s.requests[displaced]
+        ready = self.ready[displaced]
+        if (displaced == getattr(self, "_kv_progress_request_id", None)
+                or victim.max_tokens - victim.num_output_tokens <= len(ready["tokens"]) + 1
+                or now + history.target_cycle_s - ready["ready_at"] > self._online_ready_wait):
+            return False
+        first = self._mixed_prefill_first.get(displaced)
+        if first is not None:
+            first_at, still_possible = first
+            elapsed = now - first_at
+            delayed = elapsed + history.target_cycle_s + history.target_s
+            if any(elapsed <= victim.num_output_tokens * tpot < delayed for tpot in still_possible):
+                return False
+        if (set(self._durable_verify_batch([*verify, displaced], token_budget)) != {*verify, displaced}
+                or not self.online_prefill_fits(verify, occupied, token_budget, replacing_verify=True, earliest=0.)):
+            return False
+        self._mixed_prefill_quote = dict(head=head.request_id, displaced=displaced, verify=list(verify),
+                                         age=age, predicted_now=soon, predicted_after=later, tier=tier)
+        return True
 
     def _first_draft_fits(self, request, verify=(), *, first_target_pending=False,
                           prioritize=False):
@@ -2699,6 +2746,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
+        if budgets := os.getenv("CDB_AV_PREFILL_MIX_FROZEN_BUDGETS"):
+            import math
+
+            limits = [tuple(map(float, pair.split(","))) for pair in budgets.split(";")]
+            if (not self.progress_kv_enabled or not self._online_mix_waiting_prefill
+                    or self._draft_deadline is None or len(limits) != 3
+                    or any(len(pair) != 2 or any(not math.isfinite(n) or n <= 0 for n in pair) for pair in limits)
+                    or any(a[0] >= b[0] or a[1] >= b[1] for a, b in zip(limits, limits[1:]))):
+                raise ValueError("Mixed Prefill deadline requires progress KV and increasing TTFT/TPOT tiers")
+            self._mixed_prefill_budgets = limits
+            self._mixed_prefill_cost = {}
+            self._mixed_prefill_first = {}
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3078,6 +3137,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                    if getattr(self, "_mixed_prefill_budgets", ()):
+                        self._mixed_prefill_first.pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3127,6 +3188,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        if getattr(self, "_mixed_prefill_budgets", ()):
+            tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
+            prefill = tokens.keys() - verify.keys()
+            quote = self.__dict__.pop("_mixed_prefill_quote", None)
+            self.__dict__.pop("_mixed_prefill_observation", None)
+            if len(prefill) == 1 and verify:
+                head, = prefill
+                request = self.s.requests[head]
+                if not request.num_output_tokens and tokens[head] == request.num_prompt_tokens:
+                    shape = len(verify), (tokens[head] - 1) // 64
+                    self._mixed_prefill_observation = head, shape, time.monotonic()
+                    if quote and quote["head"] == head and set(quote["verify"]) == set(verify):
+                        logger.info("[CDB_MIXED_PREFILL_DEADLINE_EXECUTED] %s", json.dumps(quote))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
@@ -3203,6 +3277,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if getattr(self, "_mixed_prefill_budgets", ()) and generated and not drafts and not req.num_output_tokens:
+            now = time.monotonic()
+            elapsed = time.time() - req.arrival_time
+            possible = tuple(tpot for ttft, tpot in self._mixed_prefill_budgets if elapsed <= ttft)
+            if possible:
+                self._mixed_prefill_first[req.request_id] = now, possible
+            sample = getattr(self, "_mixed_prefill_observation", None)
+            if sample is not None and sample[0] == req.request_id:
+                _, shape, started = self.__dict__.pop("_mixed_prefill_observation")
+                observed = now - started
+                if observed > 0:
+                    count, previous = self._mixed_prefill_cost.get(shape, (0, observed))
+                    self._mixed_prefill_cost[shape] = count + 1, self._draft_deadline._mean(previous, observed)
         if (getattr(self, "_prefill_draft_handoff", False)
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
