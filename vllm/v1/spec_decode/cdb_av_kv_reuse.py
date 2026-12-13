@@ -54,7 +54,9 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     certified_prefix = old_prefix + generated
     if len(prefix) < len(certified_prefix):
         return 0, 'commit_prefix', 'target_prefix_shorter_than_certificate'
-    if prefix[:len(certified_prefix)] != certified_prefix:
+    current = (prefix if type(prefix) is list and len(prefix) == len(certified_prefix)
+               else prefix[:len(certified_prefix)])
+    if current != certified_prefix:
         mismatch = next(
             (i for i, (actual, expected) in enumerate(
                 zip(prefix, certified_prefix)
@@ -68,15 +70,10 @@ def reuse_span_diagnostic(cached_inputs, prefix, old_prefix, drafts, certificate
     if cached_inputs != old_prefix + drafts[:-1]:
         return 0, 'cached_input_lineage', 'forwarded_input_sequence_mismatch'
 
-    common = 0
-    for cached_token, current_token in zip(cached_inputs, prefix[:-1]):
-        if cached_token != current_token:
-            break
-        common += 1
-
-    # The final candidate and Target bonus token are not cached Draft inputs.
-    bound = len(old_prefix) + accepted
-    return min(common, bound), None, None
+    # Both exact comparisons above include the old prefix. Beyond that,
+    # accepted drafts match the commit, but the last prediction has no KV.
+    # Physical trims are applied by each owner after this logical bound.
+    return min(len(cached_inputs), len(old_prefix) + accepted), None, None
 
 
 def reuse_span(cached_inputs, prefix, old_prefix, drafts, certificate):
@@ -640,7 +637,7 @@ class ReuseDraftSession(PersistentDraftSession):
                 progress=0, tokens=[], blocks=blocks,
                 next_position=end - 1, next_token=prefix[-1],
                 ready=False, ready_at=None, origin_window=self.window,
-                prefix=prefix, kv_inputs=list(prefix[:start]),
+                prefix=prefix, kv_inputs=prefix[:start],
                 stale_kv_end=old_valid,
                 packed_ready_recovery=bool((plan.get('commit') or {}).get('packed_ready_recovery')),
                 draft_on_demand=bool(plan.get('draft_on_demand')))
@@ -849,7 +846,9 @@ class ReuseDraftSession(PersistentDraftSession):
             old_valid = member.pop('stale_kv_end', 0)
             if old_valid > end:
                 self.invalidate(blocks, end, old_valid)
-            member['kv_inputs'] = list(prefix[:end])
+            # The private list already contains the verified inputs up to
+            # start, including any chunks completed before this Forward.
+            member['kv_inputs'].extend(prefix[start:end])
             member.pop('prefill_cursor', None)
 
         if getattr(self, '_draft_extension_enabled', False):
@@ -3892,15 +3891,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             reuse_start=0
             reuse_reason="no_cached_lease"
             if commit is not None:
-                expected_cached_inputs = (
-                    list(commit["old_prefix"]) + list(commit["drafts"][:-1])
-                )
+                old_prefix, drafts = commit["old_prefix"], commit["drafts"]
                 reuse_start, reuse_reason, reuse_detail = reuse_span_diagnostic(
-                    expected_cached_inputs,
-                    prefix,
-                    list(commit["old_prefix"]),
-                    list(commit["drafts"]),
-                    commit,
+                    old_prefix + drafts[:-1], prefix, old_prefix, drafts, commit,
                 )
                 reuse_start = min(reuse_start, commit.get('kv_valid_upto', reuse_start))
             else:

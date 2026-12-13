@@ -167,3 +167,43 @@ def test_reuse_diagnostic_identifies_commit_prefix_failure(
     assert reuse_span(
         cached_inputs, prefix, old_prefix, drafts, certificate
     ) == (0, "commit_prefix")
+
+
+@pytest.mark.parametrize("length", [0, 1, 15, 16, 17, 255, 256, 2048, 4096])
+def test_certified_reuse_matches_materialized_input_scan(length):
+    old = list(range(257, 257 + length))
+    for k in range(9):
+        drafts = list(range(5001, 5001 + k))
+        cached = old + drafts[:-1]
+        for accepted in range(k + 1):
+            # The correction can itself equal the next prediction. It must
+            # never extend the accepted input count.
+            generated = drafts[:accepted] + [5001 + accepted]
+            certificate = make_certificate(old, drafts, generated)
+            for suffix in ([], [55, 66]):
+                prefix = old + generated + suffix
+                common = 0
+                for left, right in zip(cached, prefix[:-1]):
+                    if left != right:
+                        break
+                    common += 1
+                expected = min(common, len(old) + accepted)
+                assert reuse_span_diagnostic(
+                    cached, prefix, old, drafts, certificate
+                ) == (expected, None, None)
+
+
+@pytest.mark.parametrize("where", ["cached", "now", "draft", "old"])
+def test_certified_reuse_rejects_same_length_mutation(where):
+    old = list(range(4096))
+    drafts = list(range(4500, 4508))
+    cached = old + drafts[:-1]
+    generated = drafts[:3] + [5500]
+    prefix = old + generated
+    certificate = make_certificate(old, drafts, generated)
+    target = {"cached": cached, "now": prefix, "draft": drafts, "old": old}[where]
+    target[len(target) // 2] += 1
+    count, reason, _ = reuse_span_diagnostic(cached, prefix, old, drafts, certificate)
+    assert count == 0
+    assert reason == {"cached": "cached_input_lineage", "now": "commit_prefix",
+                      "draft": "provenance", "old": "provenance"}[where]
