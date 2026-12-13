@@ -86,7 +86,10 @@ class ReuseDraftSession(PersistentDraftSession):
             self.policy == 'hf_confidence'
             and os.getenv('CDB_AV_DRAFT_EXTENSION', '0') == '1'
         )
-        self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+        self._draft_boundary_delivery = (
+            os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
+            or (os.getenv("CDB_AV_PHYSICAL_ONLY_ADMISSION") == "1"
+                and os.getenv("CDB_AV_TARGET_COMPOSITION") == "1"))
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
 
@@ -4095,6 +4098,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
         verify = output.scheduled_spec_decode_tokens
+        paced = self.__dict__.pop("_last_priced_draft_step", None)
+        if paced is not None:
+            window, peer, planned = paced
+            logger.info("[CDB_PHYSICAL_LAST_DRAFT_STEP_VERIFY] %s", json.dumps(dict(
+                id=peer, window=window, matched=window == self.window and set(planned) <= verify.keys(),
+                verify_rows=len(verify), at_ns=time.monotonic_ns())))
         followup = self.__dict__.pop("_physical_prefill_followup", None)
         if followup is not None:
             head, deferred, started = followup
@@ -4681,6 +4690,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and self._can_continue_after_empty_target(status, admitted)):
             emit("p2_repeat_empty_target_skipped", window=self.window, reason=reason)
             reason = None
+        if (reason == "ready_wait" and not admitted and not status.get("prefill_pending")
+                and self._price_last_backed_draft_step(status)):
+            reason = None
         if (reason is None and not admitted and not status.get("prefill_pending")
                 and status.get("page_limited_ready")):
             reason = "draft_page_limit"
@@ -4689,6 +4701,68 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
         return reason
+
+    def _price_last_backed_draft_step(self, status):
+        """Spend one settled Draft step if it can combine two known Verify batches."""
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
+
+        costs = getattr(self, "_composition_costs", None)
+        if (costs is None or not getattr(self, "_physical_only_admission", False)
+                or getattr(self, "_last_priced_draft_step_window", None) == self.window
+                or status.get("page_limited_ready") or not status.get("delivery_active")
+                or status.get("remaining_steps") == 0
+                or (self.s.waiting and self.target_refill_demand_allows())):
+            return False
+        history = self._draft_deadline
+        step = history.draft_step_s
+        if step is None:
+            return False
+        progress = status["progress"]
+        fresh = {rid: progress[rid] for rid in status["ready_req_ids"] if progress[rid] > 0}
+        counts = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | fresh
+        if not 0 < len(counts) < self.s.max_num_running_reqs:
+            return False
+        if any(self.target_rebuild_inputs(rid, self.ready.get(rid, {})) for rid in counts):
+            return False
+        work = tuple(count + 1 for count in counts.values())
+        immediate = costs.estimate(work, ())
+        if immediate is None:
+            return False
+
+        now = time.monotonic()
+        limits = []
+        for rid, count in counts.items():
+            request = self.s.requests[rid]
+            stream = self._simple_stream.get(rid)
+            expected = projected_tokens(history.service.get(rid), count,
+                                        request.max_tokens - request.num_output_tokens)
+            if stream is None or expected is None:
+                return False
+            started, delivered = stream
+            limits.extend(started - now + scale * self._composition_tpot * (delivered + expected)
+                          for scale in (1., 1.5, 2.))
+        for peer, (cap, position) in status["delivery_active"].items():
+            if (peer in counts or not 0 < progress[peer] == cap - 1
+                    or position >= len(self.leases.get(peer, ())) * self.block_size
+                    or self.target_rebuild_inputs(peer, {})):
+                continue
+            single = costs.estimate((cap + 1,), ())
+            combined = costs.estimate((*work, cap + 1), ())
+            if (single is None or combined is None or step + combined >= immediate + single
+                    or any(immediate <= slack < step + combined for slack in limits)):
+                continue
+            planned = (*counts, peer)
+            backed = self._durable_verify_batch(planned, None, worker_ready=fresh | {peer: cap})
+            if set(backed) != set(planned):
+                continue
+            self._last_priced_draft_step_window = self.window
+            self._last_priced_draft_step = self.window, peer, planned
+            logger.info("[CDB_PHYSICAL_LAST_DRAFT_STEP] %s", json.dumps(dict(
+                id=peer, planned=planned, window=self.window, draft_s=step,
+                target_now_s=immediate, target_solo_s=single, target_combined_s=combined,
+                at_ns=time.monotonic_ns())))
+            return True
+        return False
 
     def _empty_target_state(self, worker_ready):
         """Compare a real empty schedule against a later state without reserving pages."""

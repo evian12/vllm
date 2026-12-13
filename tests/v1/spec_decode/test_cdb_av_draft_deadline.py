@@ -264,3 +264,49 @@ def test_physical_prefill_prices_one_row_with_current_pages(monkeypatch):
     assert q._physical_prefill_quote[:3] == ("head", tuple("bcd"), "a")
     free = 35
     assert q._price_physical_early_prefill(tuple("abcd"), 1024) is None
+
+
+def test_measured_last_draft_step_needs_cost_slo_and_owned_pages(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetCompositionCosts
+
+    monkeypatch.setattr(cdb_av_kv_reuse.time, "monotonic", lambda: 100.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._physical_only_admission = True
+    q._composition_tpot = .02
+    q.window, q.block_size = 3, 16
+    q.ready = {"ready": {"tokens": [1, 2, 3]}}
+    q.leases = {"peer": [object()] * 4}
+    q.s = SimpleNamespace(waiting=[], max_num_running_reqs=4, requests={
+        "ready": SimpleNamespace(max_tokens=200, num_output_tokens=50),
+    })
+    q._simple_stream = {"ready": (99.2, 50)}
+    history = DraftDeadline("shadow", .04, objective="joint")
+    history.draft_step_s = .004
+    history.service = {"ready": (10, 30, 30)}
+    q._draft_deadline = history
+    costs = TargetCompositionCosts()
+    for _ in range(4):
+        costs.observe(1, 0, 4, 0, .022)
+        costs.observe(2, 0, 10, 0, .024)
+    q._composition_costs = costs
+    q._durable_verify_batch = Mock(return_value=["ready"])
+    status = dict(ready_req_ids=[], progress={"peer": 4}, delivery_active={"peer": (5, 63)})
+    assert not q._price_last_backed_draft_step(status)
+    q._durable_verify_batch.assert_called_once_with(("ready", "peer"), None, worker_ready={"peer": 5})
+    q._durable_verify_batch.reset_mock()
+    q._durable_verify_batch.return_value = ["ready", "peer"]
+
+    assert not q._price_last_backed_draft_step(status | {"delivery_active": {"peer": (5, 64)}})
+    history.draft_step_s = .030
+    assert not q._price_last_backed_draft_step(status)
+    history.draft_step_s = .004
+    q._simple_stream["ready"] = (98.963, 50)
+    assert not q._price_last_backed_draft_step(status)
+    q._durable_verify_batch.assert_not_called()
+
+    q._simple_stream["ready"] = (99.2, 50)
+    assert q._price_last_backed_draft_step(status)
+    assert q._last_priced_draft_step == (3, "peer", ("ready", "peer"))
+    assert not q._price_last_backed_draft_step(status)
