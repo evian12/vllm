@@ -666,7 +666,7 @@ class Scheduler(SchedulerInterface):
                 target_running_count = sum(
                     req.request_id not in frozen_ids for req in self.running
                 )
-                backed_idle_prefill = (
+                can_fill_backed_idle_row = (
                     getattr(p2, "_backed_draft_supply", False) is True
                     and len(self.running) >= self.max_num_running_reqs
                     and bool(scheduled_spec_decode_tokens)
@@ -674,9 +674,14 @@ class Scheduler(SchedulerInterface):
                     and num_scheduled_tokens.keys() == (
                         scheduled_spec_decode_tokens.keys()
                         | {req.request_id for req in scheduled_new_reqs})
-                    and p2.backed_idle_prefill_demand()
                 )
-                physical_idle_prefill = backed_idle_prefill or (
+                backed_idle_prefill = can_fill_backed_idle_row and p2.backed_idle_prefill_demand()
+                late_sole_prefill = (
+                    can_fill_backed_idle_row and not backed_idle_prefill
+                    and getattr(p2, "_price_backed_prefill_drain", False) is True
+                    and p2.late_sole_prefill_allowed()
+                )
+                physical_idle_prefill = backed_idle_prefill or late_sole_prefill or (
                     getattr(p2, '_physical_only_admission', False) is True
                     and len(self.running) == self.max_num_running_reqs
                     and len(scheduled_spec_decode_tokens) == self.max_num_running_reqs - 1
@@ -959,9 +964,9 @@ class Scheduler(SchedulerInterface):
                 if use_idle_row:
                     logger.info(
                         "CDB filled an idle Target row request=%s verify_rows=%d inputs=%d "
-                        "residents=%d backed_draft_supply=%s",
+                        "residents=%d backed_draft_supply=%s late_sole_prefill=%s",
                         request.request_id, len(scheduled_spec_decode_tokens), num_new_tokens,
-                        len(self.running), backed_idle_prefill)
+                        len(self.running), backed_idle_prefill, late_sole_prefill)
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp

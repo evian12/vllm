@@ -277,6 +277,21 @@ def test_physical_prefill_prices_one_row_with_current_pages(monkeypatch):
     q._simple_stream["a"] = (95.90, 200)
     assert q._price_physical_early_prefill(tuple("abcd"), 1024) is None
 
+    q._simple_stream["a"] = (98., 200)
+    q.backed_idle_prefill_demand = lambda: False
+    q._backed_prefill_preserves_delivery = lambda _: True
+    q.s.max_num_running_reqs = 4
+    q.s.waiting.pop()
+    assert q.late_sole_prefill_allowed()
+    assert q._price_physical_early_prefill(tuple("abcd"), 1024) == tuple("bcd")
+    assert q._physical_prefill_quote[3]["late_sole_prefill"]
+    q._backed_prefill_preserves_delivery = lambda _: False
+    assert not q.late_sole_prefill_allowed()
+    assert q._price_physical_early_prefill(tuple("abcd"), 1024) is None
+    q._backed_prefill_preserves_delivery = lambda _: True
+    free = 35
+    assert q._price_physical_early_prefill(tuple("abcd"), 1024) is None
+
 
 def test_measured_last_draft_step_needs_cost_slo_and_owned_pages(monkeypatch):
     from unittest.mock import Mock

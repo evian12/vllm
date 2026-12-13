@@ -1146,6 +1146,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return False
         return True
 
+    def late_sole_prefill_allowed(self):
+        """Quote the single late waiting request even with a stocked Draft queue."""
+        if not getattr(self, "_price_backed_prefill_drain", False) or len(self.s.waiting) != 1:
+            return False
+        if (len(self.s.running) >= 2 * self.s.max_num_running_reqs
+                or self._physical_prefill_overloaded()):
+            return False
+        head = self.s.waiting.peek_request()
+        return (time.time() - head.arrival_time >= 2 * self._composition_ttft
+                and self._backed_prefill_preserves_delivery(time.monotonic()))
+
     def physical_idle_prefill_fits(self, request, computed, count):
         """Use a Target idle row only when both prompt operations have backing."""
         if (request.status != RequestStatus.WAITING or request.num_computed_tokens
@@ -1473,7 +1484,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         queue_has_draft_demand = (getattr(self, "_price_backed_prefill_drain", False)
                                   and self.backed_idle_prefill_demand())
-        if len(s.running) != len(verify) and not queue_has_draft_demand:
+        late_sole_prefill = not queue_has_draft_demand and self.late_sole_prefill_allowed()
+        if len(s.running) != len(verify) and not (queue_has_draft_demand or late_sole_prefill):
             return None
         head = s.waiting.peek_request()
         prompt = head.num_prompt_tokens
@@ -1534,6 +1546,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 quote = dict(pure_s=pure, mixed_s=mixed, next_verify_s=followup, slot_s=release)
                 if advancing_late_queue:
                     quote["advancing_late_queue"] = True
+                if late_sole_prefill:
+                    quote["late_sole_prefill"] = True
                 choices.append((mixed + followup, -deferred[2][0], deferred[0], mixed_rows, quote))
         if not choices:
             return None
