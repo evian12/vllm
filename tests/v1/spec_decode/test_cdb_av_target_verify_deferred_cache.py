@@ -658,3 +658,22 @@ def test_pressure_orders_verified_ready_rows_by_real_physical_deficit():
     assert [req.request_id for req in q.s.running] == ["donor", "row", "prefill"]
     assert pool.get_num_free_blocks() == 0
     q.rpc.assert_not_called()
+
+
+def test_prefill_with_an_idle_target_row_needs_a_complete_prompt_and_free_draft_pages():
+    from vllm.v1.request import RequestStatus
+
+    q, _, _, _, pool = make_queue()
+    q._model_domain_pool = pool
+    prompt = NS(status=RequestStatus.WAITING, num_computed_tokens=0,
+                num_output_tokens=0, has_encoder_inputs=False, lora_request=None,
+                num_prompt_tokens=33, max_tokens=128)
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    assert not q.physical_idle_prefill_fits(prompt, 0, 33)
+    pool.free_blocks(held[:1])
+    assert q.physical_idle_prefill_fits(prompt, 0, 33)
+    assert q.physical_idle_prefill_fits(prompt, 16, 17)
+    assert not q.physical_idle_prefill_fits(prompt, 0, 32)
+    prompt.status = RequestStatus.PREEMPTED
+    assert not q.physical_idle_prefill_fits(prompt, 0, 33)
+    assert not q.rpc.called

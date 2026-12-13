@@ -666,8 +666,16 @@ class Scheduler(SchedulerInterface):
                 target_running_count = sum(
                     req.request_id not in frozen_ids for req in self.running
                 )
+                physical_idle_prefill = (
+                    getattr(p2, '_physical_only_admission', False) is True
+                    and len(self.running) == self.max_num_running_reqs
+                    and len(scheduled_spec_decode_tokens) == self.max_num_running_reqs - 1
+                    and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()
+                    and bool(scheduled_spec_decode_tokens)
+                )
                 if (
-                    target_running_count >= self.max_num_running_reqs
+                    (target_running_count >= self.max_num_running_reqs
+                     and not physical_idle_prefill)
                     or (p2 is not None
                         and len(num_scheduled_tokens) >= self.max_num_running_reqs)
                 ):
@@ -855,6 +863,7 @@ class Scheduler(SchedulerInterface):
                     else 0
                 )
 
+                use_idle_row = False
                 if getattr(p2, 'safe_kv_enabled', False) is True:
                     # Older sequence policies bound logical residency because
                     # their proof is not connected to Ready/Carry opportunities.
@@ -862,9 +871,16 @@ class Scheduler(SchedulerInterface):
                     # its residency is governed by safe growth, execution by the
                     # existing per-tick row cap.
                     progress_policy = getattr(p2, 'progress_kv_enabled', False) is True
+                    refill_allowed = not progress_policy or p2.target_refill_demand_allows()
+                    use_idle_row = (physical_idle_prefill
+                                    and (not refill_allowed
+                                         or target_running_count >= self.max_num_running_reqs))
+                    if use_idle_row:
+                        refill_allowed = (not load_kv_async and p2.physical_idle_prefill_fits(
+                            request, num_computed_tokens, num_new_tokens))
                     fits = ((progress_policy
                              or len(self.running) < self.max_num_running_reqs)
-                            and (not progress_policy or p2.target_refill_demand_allows())
+                            and refill_allowed
                             and p2.target_allocation_fits_kv(
                                 request, num_new_tokens,
                                 computed=num_computed_tokens,
@@ -873,7 +889,8 @@ class Scheduler(SchedulerInterface):
                     fits = (not getattr(p2, 'reserved_kv_enabled', False)
                             or p2.target_admission_fits_kv(request))
                 cdb_funded = False
-                if (not fits and getattr(p2, "_combined_prefill_reclaim", False) is True
+                if (not fits and not use_idle_row
+                        and getattr(p2, "_combined_prefill_reclaim", False) is True
                         and not load_kv_async and not num_computed_tokens and not effective_lookahead_tokens
                         and num_scheduled_tokens.keys() == scheduled_spec_decode_tokens.keys()):
                     cdb_funded = p2.fund_target_prefill(
@@ -929,6 +946,10 @@ class Scheduler(SchedulerInterface):
                 self._update_connector_prefix_cache_stats(request)
 
                 self.running.append(request)
+                if use_idle_row:
+                    logger.info(
+                        "CDB filled an idle Target row request=%s verify_rows=%d inputs=%d",
+                        request.request_id, len(scheduled_spec_decode_tokens), num_new_tokens)
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp

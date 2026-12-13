@@ -1074,6 +1074,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
             progress=None if physical_only else getattr(self, '_kv_progress_request_id', None),
             fully_reserved=physical_only or self._complete_domain_reservations_fit())
 
+    def physical_idle_prefill_fits(self, request, computed, count):
+        """Use a Target idle row only when both prompt operations have backing."""
+        if (request.status != RequestStatus.WAITING or request.num_computed_tokens
+                or request.num_output_tokens or request.has_encoder_inputs
+                or request.lora_request is not None or count <= 0
+                or computed + count != request.num_prompt_tokens):
+            return False
+        # Draft processes the full prompt once Target emits the first token.
+        # This extra resident receives no lease or cross-request reclaim here.
+        draft_pages = (request.num_prompt_tokens + self.block_size - 1) // self.block_size
+        return request.max_tokens == 1 or draft_pages <= self.draft_pool.get_num_free_blocks()
+
     def _simple_tpot_deadline(self, rid, now, candidate_count=None):
         history = self._draft_deadline
         delivery = history.last_delivery.get(rid)
