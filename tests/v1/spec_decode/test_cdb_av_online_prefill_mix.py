@@ -470,3 +470,54 @@ def test_frozen_delivery_observes_only_pure_verify_costs(monkeypatch):
                                num_scheduled_tokens=ids))
     clock.observe_commit("a", 10.100, 1, 2)
     assert clock.target_seconds_by_rows == {4: pytest.approx(.020)}
+
+
+@pytest.mark.parametrize("case", ["split", "missing", "stale", "out_of_order"])
+def test_delivery_domains_need_a_matching_prepare_and_ready(case):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.max_k, q.target_epoch, q._online_last_target = 8, 8, 1.08
+    q._delivery_cost = {}
+    q._delivery_ack = {} if case == "missing" else {"x": (1.008, 1.01, 8 if case == "stale" else 5)}
+    q._observe_delivery_cost("x", 1., dict(ready_at=.99 if case == "out_of_order" else 1.05), 1.10, 4)
+    assert not q._delivery_ack
+    cost = q._delivery_cost["x"]
+    if case == "split":
+        assert cost["seconds"] == pytest.approx([.008, .002, .04, .03, .02])
+        assert cost["peers"] == 2 and cost["count"] == 1 and cost["output"] == 4
+        assert not cost["missed"]
+    else:
+        assert cost["missed"] == 1 and not cost["recent"] and not cost["count"]
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_service_estimate_prices_only_observed_queue_exposure(ready):
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._draft_deadline = NS(target_s=.021)
+    q.max_k = 8
+    q._delivery_cost = {"x": dict(recent=[((.01, .003, .037, .03, .02), 4)] * 8)}
+    operation, room = q._delivery_service_estimate("x", ready, .040, 20)
+    assert operation == pytest.approx(.021 if ready else .09)
+    assert room == pytest.approx(.20)
+    q._delivery_cost["x"]["recent"].pop()
+    assert q._delivery_service_estimate("x", ready, .040, 20) == (.021 if ready else .040, None)
+
+
+def test_queue_credit_cannot_subtract_worker_compute_from_deadline():
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._draft_deadline = NS(target_s=.02)
+    q.max_k = 8
+    q._mixed_prefill_budgets = ((.06, .020), (.09, .030), (.12, .040))
+    q._best_delivery_pace = {"x": .010}
+    q._mixed_prefill_first = {"x": (9.30, .020, [(9.6, 12), (9.888, 28)])}
+    q.s = NS(requests={"x": NS(max_tokens=51)})
+    q._delivery_cost = {"x": dict(recent=[((0., .010, .006, 0., .02), 2)] * 8)}
+    # A 1.08s forecast cannot reach 1s by eliminating zero wait.
+    assert q._delivery_opportunity("x", 10., True, (3., 0., .036, .112), .04) is None
+    q._delivery_cost["x"]["recent"] = [((.005, .002, .004, .005, .020), 2)] * 8
+    result = q._delivery_opportunity("x", 10., True, (3., 0., .036, .112), .04)
+    assert result["budget"] == .020
+    assert result["optimistic"] == pytest.approx(.02)

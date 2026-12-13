@@ -2731,6 +2731,48 @@ class ReuseDraftQueue(PersistentDraftQueue):
         slack = (request.max_tokens - 1) * budget - (now - first) - tail
         return output, slack, interval, now - end
 
+    def _observe_delivery_cost(self, rid, last, record, now, output):
+        """Split a real inter-commit interval at Prepare ACK, READY and Target dispatch."""
+        ack = self._delivery_ack.pop(rid, None)
+        state = self._delivery_cost.get(rid)
+        if state is None:
+            state = self._delivery_cost[rid] = dict(
+                recent=deque(maxlen=self.max_k), seconds=[0.] * 5,
+                count=0, output=0, peers=0, missed=0)
+        if ack is None or not record:
+            state["missed"] += 1
+            return
+        submitted, prepared, epoch = ack
+        published, dispatch = record["ready_at"], self._online_last_target
+        if not last <= submitted <= prepared <= published <= dispatch <= now or epoch >= self.target_epoch:
+            state["missed"] += 1
+            return
+        stages = (submitted - last, prepared - submitted, published - prepared,
+                  dispatch - published, now - dispatch)
+        for i, seconds in enumerate(stages):
+            state["seconds"][i] += seconds
+        peers = self.target_epoch - epoch - 1
+        state["peers"] += peers
+        state["count"] += 1
+        state["output"] += output
+        state["recent"].append((stages, output))
+
+    def _delivery_service_estimate(self, rid, ready, cycle, remaining):
+        # A Draft admission still owes the time from Prepare submission through
+        # delivery. A READY row only owes the actual Target operation.
+        target = self._draft_deadline.target_s or cycle
+        cost = getattr(self, "_delivery_cost", {}).get(rid)
+        if not cost or len(cost["recent"]) < self.max_k:
+            return (target if ready else cycle), None
+        recent = cost["recent"]
+        service = queue = tokens = 0
+        for (admission, prepare, draft, wait, verify), output in recent:
+            queue += admission + wait
+            service += prepare + draft + wait + verify
+            tokens += output
+        operation = target if ready else service / len(recent)
+        return operation, queue * remaining / tokens
+
     def _delivery_opportunity(self, rid, now, ready, quote, cycle):
         """Compare immediate service and a one-cycle delay at each attainable tier."""
         output, slack, interval, age = quote
@@ -2745,11 +2787,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         req = self.s.requests[rid]
         # Elapsed already includes the wait since the last delivery. Price
         # only the next operation and the work left after its expected output.
-        operation = (self._draft_deadline.target_s or cycle) if ready else cycle
-        elapsed = now - first + operation
         left = max(0., req.max_tokens - new - output)
+        operation, queue_room = self._delivery_service_estimate(rid, ready, cycle, left)
+        elapsed = now - first + operation
         projected = elapsed + left * (end - start) / (new - old)
         optimistic = elapsed + left * best
+        # Only credit time actually exposed to queueing in recent cycles.
+        # Never assume a new order can remove Draft or Target compute.
+        if queue_room is not None:
+            optimistic = max(optimistic, projected - queue_room)
         for _, budget in self._mixed_prefill_budgets:
             limit = (req.max_tokens - 1) * budget
             if budget < first_budget or optimistic > limit:
@@ -2757,7 +2803,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if projected + cycle <= limit:
                 return None
             return dict(slack=limit - projected, budget=budget,
-                        optimistic=limit - optimistic, delay=cycle)
+                        optimistic=limit - optimistic, delay=cycle,
+                        operation=operation, queue_room=queue_room)
         return None
 
     def _remaining_service(self, waiting):
@@ -3107,6 +3154,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._first_delivery_moves = {}
             self._continuation_draft = {}
             self._best_delivery_pace = {}
+            self._delivery_ack = {}
+            self._delivery_cost = {}
             self._retained_for = None, set()
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
@@ -3489,6 +3538,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self._draft_deadline.forget(rid)
                     if getattr(self, "_mixed_prefill_budgets", ()):
                         self._mixed_prefill_first.pop(rid, None)
+                        self._delivery_ack.pop(rid, None)
+                        cost = self._delivery_cost.pop(rid, None)
+                        if cost is not None:
+                            logger.info("[CDB_DELIVERY_DOMAINS] %s", json.dumps(dict(
+                                id=rid, seconds=cost["seconds"], intervals=cost["count"],
+                                output=cost["output"], missed=cost["missed"],
+                                peer_targets=cost["peers"])))
                         self._first_delivery_moves.pop(rid, None)
                         self._continuation_draft.pop(rid, None)
                         self._best_delivery_pace.pop(rid, None)
@@ -3645,7 +3701,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             stream = self._mixed_prefill_first.get(req.request_id)
             if stream is not None:
                 samples = stream[2]
-                samples.append((time.monotonic(), req.num_output_tokens + len(generated)))
+                now = time.monotonic()
+                self._observe_delivery_cost(req.request_id, samples[-1][0], record, now, len(generated))
+                samples.append((now, req.num_output_tokens + len(generated)))
                 if len(samples) == samples.maxlen:
                     start, old = samples[0]
                     end, new = samples[-1]
@@ -4569,7 +4627,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         and extension[0] in self._window_ready_trims):
                     payload.pop("draft_extension")
         priced = getattr(self, "_priced_prefill_draft", False)
-        started = time.monotonic() if measure_step or (priced and operation == "prepare") else 0
+        measure_prepare = operation == "prepare" and (priced or getattr(self, "_mixed_prefill_first", None))
+        started = time.monotonic() if measure_step or measure_prepare else 0
         result=super().rpc(operation,payload)
         if operation == "step" and priced:
             self._priced_step += 1
@@ -4633,6 +4692,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     f'Incomplete Worker Prepare acknowledgement: expected={expected}, '
                     f'prepared={result.get("prepared")}'
                 )
+            if expected and getattr(self, "_mixed_prefill_first", None):
+                stamp = time.monotonic()
+                for rid in expected:
+                    if rid in self._mixed_prefill_first:
+                        self._delivery_ack[rid] = started, stamp, self.target_epoch
             if temporary_draft and expected:
                 self._draft_prefill_pending = True
             if priced:
