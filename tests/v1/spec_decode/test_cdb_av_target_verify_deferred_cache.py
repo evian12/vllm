@@ -775,3 +775,24 @@ def test_backed_idle_prefill_counts_next_draft_supply_not_verifying_residents():
     q._worker_step_ready_ids = {'worker-ready'}
     q._physical_refill_pressure = True
     assert not q.backed_idle_prefill_demand()
+
+
+def test_backed_supply_preview_keeps_a_complete_ready_batch():
+    q, _, _, _, _ = make_queue()
+    head = NS(status=RequestStatus.WAITING, num_computed_tokens=0, num_output_tokens=0,
+              has_encoder_inputs=False, lora_request=None, arrival_time=0., num_prompt_tokens=16)
+    q.s.waiting = NS(peek_request=lambda: head)
+    q.s.running = []
+    q.s.scheduler_config = NS(long_prefill_token_threshold=0)
+    q._online_prefill_wait = .02
+    q.target_refill_demand_allows = Mock(return_value=False)
+    q.backed_idle_prefill_demand = Mock(return_value=True)
+    q.physical_idle_prefill_fits = Mock(return_value=True)
+    q.target_allocation_fits_kv = Mock(return_value=True)
+    q.ready = {str(r): {"tokens": [1, 2]} for r in range(4)}
+
+    assert not q.online_prefill_fits(("0", "1", "2"), set(), 64)
+    q.physical_idle_prefill_fits.assert_not_called()
+    q.ready.pop("3")
+    assert q.online_prefill_fits(("0", "1", "2"), set(), 64)
+    assert not q.online_prefill_fits(("0", "1", "2"), set(), 64, replacing_verify=True)

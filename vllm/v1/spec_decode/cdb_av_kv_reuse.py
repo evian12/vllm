@@ -1546,7 +1546,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if prompt_tokens <= 0 or prompt_tokens > available:
             return False
         if (not replacing_verify and verify and self.backed_idle_prefill_demand()
-                and len(verify) < self.s.max_num_running_reqs
+                and len(self.ready) < self.s.max_num_running_reqs
                 and self.physical_idle_prefill_fits(request, 0, prompt_tokens)):
             return self.target_allocation_fits_kv(request, prompt_tokens, computed=0, lookahead=0)
         if not self.target_refill_demand_allows():
