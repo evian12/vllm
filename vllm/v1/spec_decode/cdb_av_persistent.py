@@ -406,6 +406,13 @@ def worker_rpc(runner, operation, payload):
         positions, destination = (payload[key] for key in ("positions", "destination"))
         if store is None or not positions:
             return {"restored": False}
+        attach = payload.get("attach", False)
+        ack = dict(restored=True, domain=domain, request=request, ticket=ticket,
+                   positions=positions, destination=destination)
+        if attach:
+            if domain != "Draft":
+                return {"restored": False}
+            ack["valid_inputs"] = payload["valid_inputs"]
         if domain == "Target":
             owner = runner.requests.get(request)
             if owner is None or len(owner.block_ids[0]) != positions[0]:
@@ -413,9 +420,20 @@ def worker_rpc(runner, operation, payload):
             occupied = {page for state in runner.requests.values() for page in state.block_ids[0]}
         elif domain == "Draft":
             session = getattr(runner, "_cdb_persistent_session", None)
-            owner = None if session is None else session.cached.get(request) or session.members.get(request)
-            if (owner is None or len(owner["blocks"]) != positions[0]
-                    or request in session.active or request in session.suspended):
+            owner = None if session is None else session.cached.get(request)
+            if not attach and owner is None and session is not None:
+                owner = session.members.get(request)
+            if owner is None or request in session.active or request in session.suspended:
+                return {"restored": False}
+            if attach:
+                if owner.get("host_restore_ack") == ack:
+                    if owner["blocks"][positions[0]:] != destination:
+                        raise RuntimeError("Restored Draft host pages changed after ACK")
+                    return ack
+                host = owner.get("ready_trim", {}).get("host")
+                if host != dict(ticket=ticket, positions=positions, valid_inputs=payload["valid_inputs"]):
+                    return {"restored": False}
+            if len(owner["blocks"]) != positions[0]:
                 return {"restored": False}
             occupied = {
                 page for group in (session.cached, session.members, session.suspended)
@@ -425,8 +443,11 @@ def worker_rpc(runner, operation, payload):
             return {"restored": False}
         if not store.restore(domain, request, ticket, positions, destination, occupied):
             return {"restored": False}
-        return dict(restored=True, domain=domain, request=request, ticket=ticket,
-                    positions=positions, destination=destination)
+        if attach:
+            owner["blocks"] = owner["blocks"] + destination
+            owner["kv_valid_upto"] = payload["valid_inputs"]
+            owner["host_restore_ack"] = ack
+        return ack
     if operation == 'p2_drop_host_kv':
         store = getattr(runner, "_cdb_host_page_store", None)
         if store is not None:

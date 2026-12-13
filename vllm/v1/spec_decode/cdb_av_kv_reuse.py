@@ -929,7 +929,8 @@ class ReuseDraftSession(PersistentDraftSession):
         if host is not None:
             from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
 
-            if host["valid_inputs"] != len(member['kv_inputs']):
+            valid, old_valid = host["valid_inputs"], len(member['kv_inputs'])
+            if valid > old_valid or (same_window and valid != old_valid):
                 raise RuntimeError("CDB host KV Draft lineage changed")
             proof["host"] = host_trim_metadata(host, self.block_size, keep, len(blocks))
         # A repeated identical request can recover a lost reply.
@@ -2086,17 +2087,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._target_host[rid] = ack["host"]
         return True
 
-    def _drop_target_host(self, rid):
-        if not (snapshot := self._target_host.get(rid)):
+    def _drop_host_kv(self, domain, rid, snapshots):
+        if not (snapshot := snapshots.get(rid)):
             return
-        payload = dict(domain="Target", request=rid, ticket=snapshot["ticket"])
+        payload = dict(domain=domain, request=rid, ticket=snapshot["ticket"])
         try:
             ack = self.rpc("drop_host_kv", payload)
         except (TimeoutError, ConnectionError):
             ack = self.rpc("drop_host_kv", payload)
         if ack != {"dropped": True}:
-            raise RuntimeError("Target host KV drop acknowledgement mismatch")
-        del self._target_host[rid]
+            raise RuntimeError("Host KV drop acknowledgement mismatch")
+        del snapshots[rid]
 
     def materialize_target_ready_prefix(self, request, count):
         """Restore confirmed inputs after this Verify has reserved its full extent."""
@@ -2111,7 +2112,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or rebuild <= 0 or rebuild != self.ready[rid].get("target_rebuild")
                 or start + rebuild != request.num_tokens - 1
                 or count != rebuild + len(self.ready[rid]["tokens"]) + 1):
-            self._drop_target_host(rid)
+            self._drop_host_kv("Target", rid, self._target_host)
             return 0
         owned, = self.s.kv_cache_manager.get_block_ids(rid)
         destination = owned[positions[0]:positions[-1] + 1]
@@ -2124,11 +2125,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         except (TimeoutError, ConnectionError):
             ack = self.rpc("restore_host_kv", payload)
         if ack == {"restored": False}:
-            self._drop_target_host(rid)
+            self._drop_host_kv("Target", rid, self._target_host)
             return 0
         if ack != dict(restored=True, **payload):
             raise RuntimeError("Target host KV restore acknowledgement mismatch")
-        self._drop_target_host(rid)
+        self._drop_host_kv("Target", rid, self._target_host)
         request.num_computed_tokens += rebuild
         self.ready[rid]["target_rebuild"] = 0
         logger.info("[CDB_TARGET_HOST_KV_RESTORED] %s", json.dumps(dict(
@@ -2820,7 +2821,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._host_target_prefill = is_enabled("CDB_AV_HOST_TARGET_PREFILL")
-        self._target_host = {}
+        self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
+        self._target_host, self._draft_host = {}, {}
+        if self._host_draft_cached and not (
+                self.progress_kv_enabled and self._exact_reclaim_deficit and self._resident_draft_funding
+                and int(os.getenv("CDB_AV_HOST_KV_PAGES", "0")) > 0):
+            raise ValueError("Draft host KV requires exact two-pool funding and host capacity")
         if self._host_target_prefill and not (
                 self._coordinate_verify_recovery and self._post_forward_reclaim
                 and self._combined_prefill_reclaim and self._exact_reclaim_deficit
@@ -3062,7 +3068,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
                 offers=offers, plan=plan, pin=pin, physical=extra>free[1], **exact_quote)))
         if not plan:
-            return False
+            return bool(exact and (first_draft or packed_decode)
+                        and getattr(self, "_host_draft_cached", False)
+                        and self._fund_draft_from_host_snapshot(request, extra, receiver_growth))
         for did, keep in plan:
             row = window_ready[did] if did in window_ready else self.ready[did]
             ack = self._ack_ready_suffix(
@@ -3083,6 +3091,109 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not self.draft_allocation_fits_kv(request, extra):
             raise RuntimeError('Post-ACK Draft funding proof changed')
         return True
+
+    def _fund_draft_from_host_snapshot(self, receiver, extra, target_growth):
+        """Use idle verified Draft pages after the READY path cannot fund real growth."""
+        from dataclasses import replace
+        from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+        from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
+
+        available = self.draft_pool.get_num_free_blocks()
+        deficit = extra - available
+        if deficit <= 0:
+            return False
+        target_free = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        rid = receiver.request_id
+        pin = self._live_progress_id(claims.values())
+        if target_growth > target_free or target_growth + claims[rid].target > claims[rid].max_target:
+            return False
+        idle = ((self.cached_leases.keys() & self.commits.keys() & claims.keys())
+                - self._draft_host.keys() - self.ready.keys() - self.inflight.keys()
+                - self.leases.keys() - {rid, pin})
+        offers = []
+        now = time.monotonic()
+        for donor in idle:
+            req = self.s.requests[donor]
+            owned = self.cached_leases[donor]
+            keep = len(owned) - deficit
+            commit = self.commits[donor]
+            if (keep <= 0 or "kv_valid_upto" in commit or req.is_finished()
+                    or req.status != RequestStatus.RUNNING or req.spec_token_ids):
+                continue
+            old_prefix, tokens = commit["old_prefix"], commit["drafts"]
+            prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
+            valid, _ = reuse_span(old_prefix + tokens[:-1], prefix, old_prefix, tokens, commit)
+            if valid <= keep * self.block_size:
+                continue
+            revised = dict(claims)
+            revised[donor] = replace(claims[donor], draft=keep)
+            if progress_after_growth(target_free, available + deficit, revised.values(), rid,
+                                     target=target_growth, draft=extra, margin=0, progress=pin) is None:
+                continue
+            offers.append((self._ready_reclaim_urgency(donor, now), valid - keep * self.block_size,
+                           donor, keep, valid))
+        for _, _, donor, keep, valid in sorted(offers):
+            owned = self.cached_leases[donor]
+            self.draft_pool.validate_owned(owned)
+            commit = self.commits[donor]
+            old_inputs = len(commit["old_prefix"]) + len(commit["drafts"]) - 1
+            ids = [page.block_id for page in owned]
+            self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
+            host = dict(ticket=self._draft_host_serial, deficit=deficit, valid_inputs=valid)
+            metadata = host_trim_metadata(host, self.block_size, keep, len(owned))
+            payload = dict(request=donor, fingerprint=commit["source_fp"], blocks=ids,
+                           keep=keep, candidates=commit["drafts"], host=host)
+            expected = dict(request=donor, fingerprint=commit["source_fp"], kept=ids[:keep],
+                            released=ids[keep:], valid_inputs=min(keep * self.block_size, old_inputs),
+                            host=metadata)
+            try:
+                ack = self.rpc('trim_ready_pages', payload)
+            except (TimeoutError, ConnectionError):
+                ack = self.rpc('trim_ready_pages', payload)
+            if ack == {"declined": True, "request": donor}:
+                continue
+            if ack != expected:
+                raise RuntimeError("Draft host KV trim acknowledgement mismatch")
+            self._draft_host[donor] = metadata
+            self.draft_pool.free_blocks(owned[keep:])
+            del owned[keep:]
+            commit["kv_valid_upto"] = ack["valid_inputs"]
+            logger.info("[CDB_DRAFT_HOST_KV_SAVED] %s", json.dumps(dict(
+                receiver=rid, donor=donor, deficit=deficit, pages=len(metadata["positions"]),
+                free_before=available, target_growth=target_growth, at_ns=time.monotonic_ns())))
+            return True
+        return False
+
+    def _restore_draft_host_for_plan(self, plan, reuse_start):
+        rid = plan["req_id"]
+        snapshot = self._draft_host.get(rid)
+        if snapshot is None:
+            return reuse_start
+        positions = snapshot["positions"]
+        valid = snapshot["valid_inputs"]
+        if (plan["commit"] is None or not reuse_start < valid < len(plan["prefix"])
+                or positions[-1] >= len(plan["blocks"])):
+            self._drop_host_kv("Draft", rid, self._draft_host)
+            return reuse_start
+        payload = dict(domain="Draft", request=rid, ticket=snapshot["ticket"], positions=positions,
+                       destination=plan["blocks"][positions[0]:positions[-1]+1],
+                       attach=True, valid_inputs=valid)
+        try:
+            ack = self.rpc("restore_host_kv", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("restore_host_kv", payload)
+        if ack == {"restored": False}:
+            self._drop_host_kv("Draft", rid, self._draft_host)
+            return reuse_start
+        expected = dict(restored=True, **{key: value for key, value in payload.items() if key != "attach"})
+        if ack != expected:
+            raise RuntimeError("Draft host KV restore acknowledgement mismatch")
+        plan["commit"]["kv_valid_upto"] = valid
+        self._drop_host_kv("Draft", rid, self._draft_host)
+        logger.info("[CDB_DRAFT_HOST_KV_RESTORED] %s", json.dumps(dict(
+            id=rid, pages=len(positions), inputs=valid - reuse_start, at_ns=time.monotonic_ns())))
+        return valid
 
     def trim_ready_draft_pages(self, rid, keep, required_draft_pages):
         """Release a READY Draft suffix against an actual physical shortage.
@@ -3173,6 +3284,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.draft_pool.free_blocks(bs)
             self.cached_leases.pop(rid)
             self.commits.pop(rid,None)
+            if getattr(self, "_host_draft_cached", False):
+                self._drop_host_kv("Draft", rid, self._draft_host)
             emit('reuse_lease_release',req_id=rid,reason=reason,blocks=[b.block_id for b in bs])
             if observe:
                 released[rid] = len(bs)
@@ -3186,7 +3299,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().reconcile()
         if getattr(self, "_host_target_prefill", False):
             for rid in self._target_host.keys() - self.ready.keys():
-                self._drop_target_host(rid)
+                self._drop_host_kv("Target", rid, self._target_host)
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')
@@ -3598,6 +3711,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self._rollback_allocations([audit_blocks,new_blocks])
                     raise RuntimeError('P2 cached lease changed during plan staging')
                 self.cached_leases.pop(rid)
+            if getattr(self, "_host_draft_cached", False):
+                restored = self._restore_draft_host_for_plan(plan, reuse_start)
+                prefill_cost -= restored - reuse_start
             self.leases[rid]=blocks
             self.admit_draft_wait(rid)
             self.history_pages.update(b.block_id for b in blocks)

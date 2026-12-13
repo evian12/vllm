@@ -136,3 +136,55 @@ def test_target_host_prefix_restore_keeps_fallback_query(monkeypatch, host_decli
     assert not queue._target_host and not store.snapshots
     assert row.num_computed_tokens + count - restored == 20
     assert queue.ready[row.request_id]["target_rebuild"] == int(host_declines)
+
+
+@pytest.mark.parametrize("free", [0, 1])
+def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, free):
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
+    from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    runner, store = make_worker(monkeypatch)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.block_size = 16
+    queue._kv_progress_request_id = "pin"
+    queue._draft_host = {}
+    queue.ready, queue.inflight, queue.leases = {}, {}, {}
+    donor = NS(request_id="request", status=RequestStatus.RUNNING, is_finished=lambda: False,
+               prompt_token_ids=[1]*16, output_token_ids=[2, 3, 4], spec_token_ids=[])
+    receiver = NS(request_id="receiver")
+    queue.s = NS(requests={"request": donor, "receiver": receiver},
+                 kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: 2)))
+    pool = DraftDomainBlockPool(10, False, 16)
+    queue._model_domain_pool = pool
+    owned = pool.get_new_blocks(2)
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    queue.cached_leases = {"request": owned}
+    record = runner._cdb_persistent_session.cached["request"]
+    record["fingerprint"] = token_fingerprint(record["prefix"])
+    commit = dict(source_fp=record["fingerprint"], old_prefix=record["prefix"],
+                  drafts=[2, 3], generated=[2, 3, 4])
+    queue.commits = {"request": commit}
+    queue._safe_kv_claims = lambda: [
+        KVClaim("pin", 1, 1, 1, 1), KVClaim("request", 2, len(owned), 3, 3),
+        KVClaim("receiver", 1, 0, 2, 1),
+    ]
+    queue.rpc = lambda operation, data: worker_rpc(runner, "p2_" + operation, data)
+    assert queue._fund_draft_from_host_snapshot(receiver, 1, 1) is (free == 0)
+    if free:
+        assert not store._transfer.called and len(owned) == 2
+        return
+    assert commit["kv_valid_upto"] == 16 and list(queue._draft_host) == ["request"]
+    assert len(owned) == 1 and pool.get_num_free_blocks() == 1
+    reused, = pool.get_new_blocks(1)
+    assert reused.block_id == 2
+    pool.free_blocks(filler)
+    new, = pool.get_new_blocks(1)
+    plan = dict(req_id="request", blocks=[owned[0].block_id, new.block_id], commit=commit,
+                prefix=donor.prompt_token_ids + donor.output_token_ids)
+    assert queue._restore_draft_host_for_plan(plan, 16) == 17
+    assert record["blocks"] == plan["blocks"] and record["kv_valid_upto"] == 17
+    assert not queue._draft_host and not store.snapshots
+    assert commit["kv_valid_upto"] == 17
