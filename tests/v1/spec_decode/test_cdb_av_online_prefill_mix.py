@@ -339,7 +339,9 @@ def test_continuation_exchange(monkeypatch, side, case):
 
 @pytest.mark.parametrize("case", [
     "overhang", "balanced", "tie", "selected", "waiting", "no_history", "prefill",
-    "spare", "protected", "same_output", "lower_output",
+    "spare", "protected", "same_output", "lower_output", "paid_tail",
+    "expensive", "tiny_gap", "one_sample", "protected_tail", "more_inputs",
+    "ready_tail", "larger_query", "rebuild", "prefer_productive",
 ])
 def test_remaining_service_balances_only_contended_rows(monkeypatch, case):
     from types import SimpleNamespace as NS
@@ -369,14 +371,46 @@ def test_remaining_service_balances_only_contended_rows(monkeypatch, case):
         del service["lead"]
     if case == "protected":
         q._mixed_prefill_awaiting_verify.add("old")
-    if case == "lower_output":
+    if case in ("lower_output", "paid_tail", "expensive", "tiny_gap", "one_sample",
+                "protected_tail", "more_inputs", "ready_tail", "larger_query", "rebuild",
+                "prefer_productive"):
         service["lead"] = (5, 12, 10)
+    if case == "expensive":
+        service["lead"] = (5, 40, 10)
+    if case == "tiny_gap":
+        rows["lead"].max_tokens = 78
+    if case == "one_sample":
+        service["lead"] = (1, 2, 2)
+    if case == "protected_tail":
+        q._mixed_prefill_awaiting_verify.add("old")
+    if case == "more_inputs":
+        q.commits["lead"]["kv_valid_upto"] = 28
+    if case == "prefer_productive":
+        service["b"] = (5, 12, 10)
     if case == "overhang":
         service["old"] = (5, 12, 10)
     q._draft_deadline = NS(target_cycle_s=.04, service=service, last_delivery={"lead": (9.98, 2)})
     waiting = ["b"] if case == "selected" else ["lead"]
-    offer = q._continuation_swap(["old"], waiting, ready=False)
-    assert bool(offer) == (case in ("overhang", "same_output"))
+    if case != "lower_output":
+        q._draft_deadline.draft_step_s = .008
+    ready = case in ("ready_tail", "larger_query", "rebuild")
+    if ready:
+        q._online_ready_wait = .1
+        q.ready = {rid: dict(ready_at=9.98, tokens=[1, 2, 3]) for rid in ids}
+        q.target_rebuild_inputs = lambda rid, row: int(case == "rebuild" and rid == "lead")
+        if case == "larger_query":
+            q.ready["lead"]["tokens"].append(4)
+            service["lead"] = (5, 20, 10)
+    if case == "tiny_gap":
+        assert 0 < q._remaining_service(waiting)[1] < .2
+    selected = ["old", "b"] if case == "prefer_productive" else ["old"]
+    offer = q._continuation_swap(selected, waiting, ready=ready)
+    if case == "prefer_productive":
+        assert offer["displaced"] == "b" and offer["tail_gain_s"] is None
+        return
+    assert bool(offer) == (case in ("overhang", "same_output", "paid_tail", "ready_tail"))
+    if case in ("paid_tail", "ready_tail"):
+        assert offer["output"] < offer["cost"] and offer["tail_gain_s"] > 0.
     if offer:
         assert offer["excess_visits"] > 0 and offer["slack"] is None
         assert offer["id"] == "lead" and offer["displaced"] == "old"

@@ -3266,8 +3266,33 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if room < max(cycle, interval) or (excess is not None and peer in self._mixed_prefill_first):
                 continue
             for rid, output, opportunity, age in offers:
+                tail_gain = None
                 if output < cost:
-                    continue
+                    # Only an exposed tail can pay for displacing a more
+                    # productive row. No SLO trade or larger Verify query.
+                    if excess is None or cost <= 0:
+                        continue
+                    history = self._draft_deadline
+                    calls, steps, _ = history.service[rid]
+                    visits, work, _ = history.service[peer]
+                    if min(calls, visits) < 2:
+                        continue
+                    if ready:
+                        row, old = self.ready[rid], self.ready[peer]
+                        query = len(row["tokens"]) + self.target_rebuild_inputs(rid, row)
+                        if query > len(old["tokens"]) + self.target_rebuild_inputs(peer, old):
+                            continue
+                        extra = 0.
+                    else:
+                        step = getattr(history, "draft_step_s", None)
+                        if not step or step <= 0:
+                            continue
+                        extra = max(0., steps / calls - work / visits) * step
+                    # At most one saved visit. Charge lost immediate output
+                    # in peer visits plus all incremental Draft steps.
+                    tail_gain = (min(1., excess) - (cost - output) / cost) * cycle - extra
+                    if tail_gain <= 0:
+                        continue
                 if not ready:
                     # Compare confirmed Draft inputs, including a previously
                     # trimmed suffix. No K lookahead is needed for on-demand KV.
@@ -3277,11 +3302,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         continue
                 slack = opportunity["slack"] if opportunity else None
                 crossing = slack is not None and slack >= 0
-                score = (crossing, output - cost, -abs(slack or 0.), age)
+                score = (crossing, tail_gain is None, tail_gain or output - cost, -abs(slack or 0.), age)
                 if best is None or score > best[0]:
                     best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
                                        opportunity=opportunity, slack=slack,
-                                       excess_visits=excess, age=age, window=self.window,
+                                       excess_visits=excess, tail_gain_s=tail_gain,
+                                       age=age, window=self.window,
                                        side="ready" if ready else "draft")
         return best[1] if best else None
 
