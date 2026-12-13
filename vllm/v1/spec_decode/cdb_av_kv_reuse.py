@@ -2421,10 +2421,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise RuntimeError("Target READY promise lost before a completed reservation")
         if temporary:
             self._verify_temporary[rid] = keep
-        self._target_page_wait.pop(rid, None)
-        ticket = getattr(self, "_target_release_ticket", None)
-        if ticket is not None and rid == ticket[0]:
-            self._target_release_allocation = rid, ticket[1], time.monotonic_ns()
+        waited_at = self._target_page_wait.pop(rid, None)
+        if waited_at is not None:
+            reserved_at = time.monotonic_ns()
+            ticket = getattr(self, "_target_release_ticket", None)
+            released_at = ticket[1] if ticket and rid == ticket[0] else None
+            if released_at is not None and waited_at <= released_at <= reserved_at:
+                self._target_release_allocation = rid, released_at, reserved_at
+            logger.info("[CDB_TARGET_WAIT_GRANTED] %s", json.dumps(dict(
+                id=rid, waited_at_ns=waited_at, reserved_at_ns=reserved_at,
+                held=held, needed=needed, temporary=rid in self._verify_temporary)))
         return blocks
 
     def _verified_rebuild_floor(self, request, held, rebuild):
@@ -2442,8 +2448,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def note_target_pages_available(self, free_before):
         self._target_forward_settled_ns = time.monotonic_ns()
         free_after = self.s.kv_cache_manager.block_pool.get_num_free_blocks()
-        if free_after > free_before and self._target_page_wait:
-            self._target_release_at = self._target_forward_settled_ns
+        # A new finisher or a shorter remaining claim can make an existing
+        # page usable without increasing the free count. Retry after settlement
+        # and attribute a release only to this Forward's actual net increase.
+        self._target_release_at = (self._target_forward_settled_ns
+                                   if free_after > free_before and self._target_page_wait else None)
+        self._target_retry_at = self._target_forward_settled_ns if self._target_page_wait else None
         sample = self.__dict__.pop("_target_batch_observation", None)
         if sample is not None:
             settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
@@ -4461,24 +4471,26 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return normal
         released_at = getattr(self, "_target_release_at", None)
         wait = getattr(self, "_target_page_wait", {})
-        released_ready = wait.keys() & self.ready.keys() if released_at else set()
+        retry_at = self.__dict__.pop("_target_retry_at", None)
+        retry_ready = ({rid for rid in wait.keys() & self.ready.keys() if wait[rid] <= retry_at}
+                       if retry_at is not None else set())
         debt_ready = self._verify_cache_debt.keys() & self.ready.keys()
         if joint and not self.ready:
             return normal
-        if not released_ready and (normal or not self._online_target_verify_rows
+        if not retry_ready and (normal or not self._online_target_verify_rows
                                    or len(self.ready) < 2 or not debt_ready) and not joint:
             return normal
         s = self.s
         capacity, budget = s.max_num_running_reqs, s.max_num_scheduled_tokens
-        if (not released_ready and len(self.ready) < capacity
+        if (not retry_ready and len(self.ready) < capacity
                 and time.monotonic() - next(iter(self.ready.values()))["ready_at"]
                 < self._online_ready_wait and not joint):
             return normal
-        ready_order = sorted(self.ready, key=lambda rid: (rid not in released_ready, wait.get(rid, 0)))
+        ready_order = sorted(self.ready, key=lambda rid: (rid not in retry_ready, wait.get(rid, 0)))
         planned = self._durable_verify_batch(ready_order, budget)
-        released = released_ready & set(planned)
-        if released:
-            winner = min(released, key=wait.__getitem__)
+        executable = retry_ready & set(planned)
+        if executable:
+            winner = min(executable, key=wait.__getitem__)
             self._target_released_batch = tuple(planned), winner, released_at
             self._target_release_at = None
             return True

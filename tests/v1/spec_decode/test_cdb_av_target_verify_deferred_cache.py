@@ -400,3 +400,53 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert len(owned) == (4 if retained else 3)
     assert q.rpc.called is (not retained)
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
+
+
+@pytest.mark.parametrize("case", ["pin_changed", "unavailable", "later_wait", "empty"])
+def test_verify_retries_once_per_settlement_without_a_net_release(monkeypatch, case):
+    monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
+    q, row, _, _, pool = make_queue()
+    q._coordinate_verify_recovery = True
+    q._online_target_verify_rows = 1
+    q._online_ready_wait = 60
+    q.ready["row"]["ready_at"] = 10**12
+    q.s.max_model_len = 256
+    row.max_tokens, row.num_output_tokens = 100, 20
+    q._target_release_at = 50
+    q._target_page_wait = {"row": 100} if case != "empty" else {}
+    # Nine pages free including the eight-page test margin. Only the new
+    # finisher can consume the remaining page and release its own three.
+    free = pool.get_num_free_blocks()
+    assert free == 9
+    assert not q.online_continue_target()
+    if case == "pin_changed":
+        q._kv_progress_request_id = "row"
+    q.note_target_pages_available(free)
+    assert q._target_release_at is None
+    if case == "later_wait":
+        q._kv_progress_request_id = "row"
+        q._target_page_wait["row"] = q._target_forward_settled_ns + 1
+    assert q.online_continue_target() is (case == "pin_changed")
+    if case == "pin_changed":
+        assert q._target_released_batch == (("row",), "row", None)
+    assert not q.online_continue_target()
+    assert pool.get_num_free_blocks() == free
+    q.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("released", [None, 50, 110])
+def test_verify_page_release_attribution_cannot_precede_wait(monkeypatch, released):
+    q, row, owned, _, _ = make_queue()
+    q._target_page_wait = {"row": 100}
+    q._target_release_ticket = "row", released
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([b.block_id for b in owned],)
+    manager.allocate_slots = Mock(return_value=owned)
+    q.target_allocation_fits_kv = Mock(return_value=True)
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic_ns", lambda: 120)
+    assert q.reserve_target_ready(row, 8, {}, {}) is owned
+    assert not q._target_page_wait
+    if released == 110:
+        assert q._target_release_allocation == ("row", 110, 120)
+    else:
+        assert not hasattr(q, "_target_release_allocation")
