@@ -380,3 +380,36 @@ def test_remaining_service_balances_only_contended_rows(monkeypatch, case):
     if offer:
         assert offer["excess_visits"] > 0 and offer["slack"] is None
         assert offer["id"] == "lead" and offer["displaced"] == "old"
+
+
+@pytest.mark.parametrize("age,ready,best,first,expected", [
+    (.56, True, .01, .020, None),
+    (.59, True, .01, .020, .020),
+    (.59, False, .01, .020, .020),
+    (.62, True, .01, .020, .020),
+    (.90, True, .01, .020, None),
+    (1.10, True, .01, .020, .030),
+    (1.60, False, .01, .020, .040),
+    (1.90, True, .01, .020, None),
+    (.59, True, .01, .030, None),
+    (.59, True, .01, .040, None),
+])
+def test_delivery_tiers_use_only_remaining_work(age, ready, best, first, expected):
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(requests={"r": NS(max_tokens=51)})
+    q._mixed_prefill_budgets = ((.06, .020), (.09, .030), (.12, .040))
+    q._best_delivery_pace = {"r": best}
+    q._draft_deadline = NS(target_s=.02)
+    # 28 delivered. The next delivery is estimated at three tokens.
+    # The remaining 20 then cost .36s at the recent pace or .20s at best.
+    samples = [(9.6+i*.036, 12+i*2) for i in range(9)]
+    q._mixed_prefill_first = {"r": (10.-age, first, samples)}
+    result = q._delivery_opportunity("r", 10., ready, (3., -1., .036, .112), .04)
+    if expected is None:
+        assert result is None
+    else:
+        assert result["budget"] == expected
+        assert result["optimistic"] >= 0 and result["slack"] < .04
+        assert result["slack"] == pytest.approx(50*expected-age-(.02 if ready else .04)-.36)

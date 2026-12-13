@@ -2670,6 +2670,35 @@ class ReuseDraftQueue(PersistentDraftQueue):
         slack = (request.max_tokens - 1) * budget - (now - first) - tail
         return output, slack, interval, now - end
 
+    def _delivery_opportunity(self, rid, now, ready, quote, cycle):
+        """Compare immediate service and a one-cycle delay at each attainable tier."""
+        output, slack, interval, age = quote
+        best = getattr(self, "_best_delivery_pace", {}).get(rid)
+        if best is None:
+            if age >= interval and slack < 0:
+                return dict(slack=slack, budget=None, optimistic=None, delay=cycle)
+            return None
+        first, first_budget, samples = self._mixed_prefill_first[rid]
+        start, old = samples[0]
+        end, new = samples[-1]
+        req = self.s.requests[rid]
+        # Elapsed already includes the wait since the last delivery. Price
+        # only the next operation and the work left after its expected output.
+        operation = (self._draft_deadline.target_s or cycle) if ready else cycle
+        elapsed = now - first + operation
+        left = max(0., req.max_tokens - new - output)
+        projected = elapsed + left * (end - start) / (new - old)
+        optimistic = elapsed + left * best
+        for _, budget in self._mixed_prefill_budgets:
+            limit = (req.max_tokens - 1) * budget
+            if budget < first_budget or optimistic > limit:
+                continue
+            if projected + cycle <= limit:
+                return None
+            return dict(slack=limit - projected, budget=budget,
+                        optimistic=limit - optimistic, delay=cycle)
+        return None
+
     def _remaining_service(self, waiting):
         """Identify a stream that cannot finish alongside the other rows at their mean rate."""
         s = self.s
@@ -2712,9 +2741,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
             quote = self._continuation_quote(rid, now, ready)
             if quote is None:
                 continue
-            output, slack, interval, age = quote
-            if age >= interval and slack < 0:
-                offers.append((rid, output, slack, age))
+            opportunity = self._delivery_opportunity(rid, now, ready, quote, cycle)
+            if opportunity:
+                offers.append((rid, quote[0], opportunity, quote[3]))
         excess = None
         if not offers:
             lead = self._remaining_service(waiting)
@@ -2742,7 +2771,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             cost, room, interval, _ = quote
             if room < max(cycle, interval) or (excess is not None and peer in self._mixed_prefill_first):
                 continue
-            for rid, output, slack, age in offers:
+            for rid, output, opportunity, age in offers:
                 if output < cost:
                     continue
                 if not ready:
@@ -2752,10 +2781,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     other = self._continuation_inputs(peer)
                     if first is None or other is None or first > other:
                         continue
-                score = (output - cost, slack, age)
+                slack = opportunity["slack"] if opportunity else None
+                crossing = slack is not None and slack >= 0
+                score = (crossing, output - cost, -abs(slack or 0.), age)
                 if best is None or score > best[0]:
                     best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
-                                       slack=slack, excess_visits=excess, age=age, window=self.window,
+                                       opportunity=opportunity, slack=slack,
+                                       excess_visits=excess, age=age, window=self.window,
                                        side="ready" if ready else "draft")
         return best[1] if best else None
 
@@ -3013,6 +3045,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_awaiting_verify = set()
             self._first_delivery_moves = {}
             self._continuation_draft = {}
+            self._best_delivery_pace = {}
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3396,6 +3429,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                         self._mixed_prefill_first.pop(rid, None)
                         self._first_delivery_moves.pop(rid, None)
                         self._continuation_draft.pop(rid, None)
+                        self._best_delivery_pace.pop(rid, None)
                         self._mixed_prefill_awaiting_verify.discard(rid)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
@@ -3543,7 +3577,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_awaiting_verify.discard(req.request_id)
             stream = self._mixed_prefill_first.get(req.request_id)
             if stream is not None:
-                stream[2].append((time.monotonic(), req.num_output_tokens + len(generated)))
+                samples = stream[2]
+                samples.append((time.monotonic(), req.num_output_tokens + len(generated)))
+                if len(samples) == samples.maxlen:
+                    start, old = samples[0]
+                    end, new = samples[-1]
+                    if new > old and end > start:
+                        pace = (end - start) / (new - old)
+                        best = self._best_delivery_pace
+                        best[req.request_id] = min(pace, best.get(req.request_id, pace))
         if getattr(self, "_mixed_prefill_budgets", ()) and generated and not drafts and not req.num_output_tokens:
             now = time.monotonic()
             elapsed = time.time() - req.arrival_time
