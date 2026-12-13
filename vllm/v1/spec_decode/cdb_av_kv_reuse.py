@@ -1045,8 +1045,25 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.draft_pool.get_num_free_blocks(), self._safe_kv_claims(),
             margin=self._kv_progress_margin())
 
+    def _note_physical_refill_pressure(self, side):
+        if not getattr(self, "_physical_refill_pressure", False):
+            self._physical_refill_pressure = True
+            logger.info("[CDB_PHYSICAL_REFILL_PRESSURE] %s", json.dumps(dict(
+                side=side, running=len(self.s.running), window=self.window)))
+
+    def _physical_prefill_overloaded(self):
+        if not getattr(self, "_physical_refill_pressure", False):
+            return False
+        if len(self.s.running) < self.s.max_num_running_reqs:
+            self._physical_refill_pressure = False
+            return False
+        return True
+
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
+
+        if self._physical_prefill_overloaded():
+            return False
         ready_in_worker = set(getattr(self, '_worker_step_ready_ids', ()))
         active = set(self.leases) - ready_in_worker
         owned = set(self.leases) | set(self.ready) | set(self.inflight)
@@ -1965,6 +1982,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Find backing for the next actual Prefill allocation."""
         post_forward = getattr(self, "_post_forward_reclaim", False)
         if (not getattr(self, "_combined_prefill_reclaim", False)
+                or self._physical_prefill_overloaded()
                 or (not post_forward and not scheduled_verify)
                 or request.status != RequestStatus.WAITING
                 or request.num_computed_tokens or request.num_output_tokens
@@ -2441,6 +2459,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if missing <= 0 or needed > receiver.max_target:
             return None
         physical_only = getattr(self, "_physical_only_admission", False)
+        if physical_only and free == 0 and self.draft_pool.get_num_free_blocks() == 0:
+            self._note_physical_refill_pressure("Target")
         if (not physical_only and (needed != receiver.max_target
                 or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
             return None
@@ -3399,6 +3419,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         physical_only = getattr(self, "_physical_only_admission", False)
         if exact and extra <= free[1]:
             return False
+        if physical_only and free == (0, 0):
+            self._note_physical_refill_pressure("Draft")
         margin = self._kv_progress_margin()
         def verify_growth(req, candidates, record=None):
             # Joint Verify allocates the actual query and any folded cache debt.

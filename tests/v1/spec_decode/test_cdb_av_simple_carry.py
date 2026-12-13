@@ -149,3 +149,28 @@ def test_physical_admission_has_no_future_completion_gate(monkeypatch):
     del q._kv_progress_request_id
     assert list(q._safe_kv_order()) == [req.request_id for req in q.s.running]
     assert q._kv_progress_request_id is None
+
+
+def test_physical_prefill_pressure_preserves_resident_supply_until_slot_opens(monkeypatch):
+    q = make_queue(monkeypatch)
+    del q.target_refill_demand_allows
+    q.window = 1
+    q._physical_only_admission = True
+    q._combined_prefill_reclaim = q._post_forward_reclaim = True
+    q._fund_prefill_after_target_commit = Mock(return_value=True)
+    q.leases = q.inflight = {}
+    q.s.running = [NS(request_id=rid) for rid in ("r", "s", "t", "u")]
+    q.ready = {req.request_id: {} for req in q.s.running}
+    head = NS(status=RequestStatus.WAITING, num_computed_tokens=0, num_output_tokens=0,
+              has_encoder_inputs=False, lora_request=None, num_prompt_tokens=5)
+    assert q.target_refill_demand_allows()
+    assert q.fund_target_prefill(head, 5, {})
+    q._fund_prefill_after_target_commit.reset_mock()
+    q._note_physical_refill_pressure("Target")
+    assert not q.target_refill_demand_allows()
+    assert not q.fund_target_prefill(head, 5, {})
+    q._fund_prefill_after_target_commit.assert_not_called()
+    ended = q.s.running.pop()
+    q.ready.pop(ended.request_id)
+    assert q.target_refill_demand_allows()
+    assert q.fund_target_prefill(head, 5, {})
