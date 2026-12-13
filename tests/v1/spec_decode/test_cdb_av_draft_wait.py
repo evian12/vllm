@@ -266,3 +266,66 @@ def test_cached_pages_reduce_required_new_kv_resource(queue):
     queue.s.kv_cache_manager.block_pool.free = 8
     queue.refresh_draft_wait()
     assert 'a' in queue.draft_wait
+
+
+@pytest.mark.parametrize("case", ["owned", "growth", "contested", "audit", "not_on_demand", "bad"])
+def test_complete_draft_transfer_only_reuses_unchanged_proof(queue, monkeypatch, case):
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.__dict__.update(queue.__dict__)
+    q._kv_reservation_policy = "domain_refill"
+    q._model_domain_pool = Pool()
+    q._uses_mixed_prefill = q._packed_ready_recovery = True
+    q._draft_on_demand = case != "not_on_demand"
+    q._exact_reclaim_deficit = True
+    q.cached_leases, q.audit_leases, q.commits = {}, {}, {}
+    q.history_pages, q.pending_allocations = set(), []
+    q._kv_progress_request_id = "a"
+    add(q, "a")
+    q.s.requests["a"].num_prompt_tokens = len(q.s.requests["a"].prompt_token_ids)
+    q.s.num_lookahead_tokens = 8
+    q.s.kv_cache_manager.get_blocks = lambda rid: SimpleNamespace(blocks=([1],))
+    if case != "growth":
+        q.cached_leases["a"] = q.draft_pool.get_new_blocks(1)
+    if case == "bad":
+        q.cached_leases["a"][0].ref_cnt = 2
+    if case == "contested":
+        q._complete_domain_reservations_fit = lambda: False
+    monkeypatch.setenv("CDB_AV_REUSE_VALIDATE", "1" if case == "audit" else "0")
+    q.draft_allocation_fits_kv = Mock(wraps=q.draft_allocation_fits_kv)
+    if case == "bad":
+        with pytest.raises(RuntimeError, match="not exclusive"):
+            q.plans()
+        assert "a" in q.cached_leases and not q.leases
+        return
+    plan, = q.plans()
+    assert plan["req_id"] == "a" and len(q.leases["a"]) == 1
+    assert q.draft_allocation_fits_kv.call_count == int(case != "owned")
+    assert len(q.draft_pool.allocations) == 1 + int(case == "audit")
+
+
+def test_step_cost_uses_observed_packed_output_without_reading_device(monkeypatch):
+    import json
+    from unittest.mock import Mock
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftSession
+
+    s = ReuseDraftSession.__new__(ReuseDraftSession)
+    s.p = SimpleNamespace(_cdb_decode_graphs={(4, 2048): {}, (5, 4096, 4, "dynamic8"): {}})
+    s._shape_calls, s._shape_costs, s.graph_query_bound = 2045, {}, 8
+    log = Mock()
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.logger.info", log)
+    s._step_shape = 4, 5, 4096, 2
+    s._draft_graph_packed = object()
+    s._record_shape(130)
+    s._draft_graph_packed = None
+    s._record_shape(250)
+    assert not log.called
+    s._step_shape = 4, 512, 4096, 509
+    s._record_shape(900)
+    event = json.loads(log.call_args.args[1])
+    assert event["ragged_keys"] == 1
+    assert event["shapes"] == [["eager", 4, 5, 4096, 1, 250],
+                                ["long", 4, 0, 4096, 1, 900],
+                                ["packed", 4, 5, 4096, 1, 130]]

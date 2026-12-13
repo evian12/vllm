@@ -97,9 +97,36 @@ class ReuseDraftSession(PersistentDraftSession):
         self._draft_boundary_delivery = os.getenv("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW") == "1"
         self._prefill_draft_handoff = os.getenv("CDB_AV_PREFILL_DRAFT_HANDOFF") == "1"
         self._fresh_extension_offers = ()
+        self._measure_shape = (self.policy == "hf_confidence"
+                               and os.getenv("CDB_EXPERIMENT_DRAFT_FULL_GRAPH") == "1")
+        self._shape_calls = 0
+        self._shape_costs = {}
+
+    def _record_shape(self, elapsed):
+        # Read CPU dimensions only. The ordinary token handoff already waited
+        # for this step. No CUDA synchronization or per-request tracing here.
+        rows, inputs, bound, query = self._step_shape
+        packed = self._draft_graph_packed is not None
+        kind = "packed" if packed else "eager"
+        if query > self.graph_query_bound:
+            kind, inputs = "long", 0
+        key = (kind, rows, inputs, bound)
+        cost = self._shape_costs.setdefault(key, [0, 0])
+        cost[0] += 1
+        cost[1] += elapsed
+        self._shape_calls += 1
+        if self._shape_calls % 2048 == 0:
+            logger.info("[CDB_DRAFT_SHAPE_COST] %s", json.dumps(dict(
+                calls=self._shape_calls,
+                shapes=[[*k, *v] for k, v in sorted(self._shape_costs.items())],
+                ragged_keys=sum(len(k) >= 3 for k in getattr(self.p, "_cdb_decode_graphs", {})))))
 
     def _forward(self, ids, positions, cad, last_indices, req_ids, phase):
         result = super()._forward(ids, positions, cad, last_indices, req_ids, phase)
+        if getattr(self, "_measure_shape", False) and last_indices is not None:
+            required = max(cad.max_seq_len, cad.block_table_tensor.shape[1] * self.block_size)
+            self._step_shape = (len(req_ids), cad.num_actual_tokens,
+                                max(self.block_size, 1 << (required - 1).bit_length()), cad.max_query_len)
         if os.getenv('CDB_AV_REUSE_REPLAY', '0') == '1' and phase != 'reuse_reference_full':
             q = cad.query_start_loc_cpu.tolist()
             self.history.append(dict(ids=ids.cpu().tolist(), positions=positions.cpu().tolist(),
@@ -803,7 +830,12 @@ class ReuseDraftSession(PersistentDraftSession):
                     f'{len(self.members[rid]["kv_inputs"])} != {start}')
 
         # Parent executes one packed forward and updates token/progress state.
+        measure = getattr(self, "_measure_shape", False) and (decode_inputs or pending)
+        if measure:
+            started = time.monotonic_ns()
         status = super().step()
+        if measure:
+            self._record_shape(time.monotonic_ns() - started)
         for _, start, end, _, rid, _ in pending:
             role = self.members[rid].pop('funding_trace', None)
             if role:
@@ -4162,7 +4194,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not requests:
             return plans
         refill_progress = getattr(self, '_kv_progress_request_id', None)
-        if self.progress_kv_enabled and self._complete_domain_reservations_fit():
+        fully_reserved = self.progress_kv_enabled and self._complete_domain_reservations_fit()
+        if fully_reserved:
             # For a fixed resident set, actual growth decreases free and total
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
@@ -4313,7 +4346,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             alloc_floor = extra + (n if audit else 0) + self._kv_progress_margin()
             short = ((not packed_recovery or extra > 0)
                      and pool.get_num_free_blocks() < alloc_floor)
-            denied = short or (self.safe_kv_enabled and not self.draft_allocation_fits_kv(req, extra))
+            # Transferring a resident lease with zero growth cannot change the
+            # just-proved joint balance. Keep all real growth and audit checks.
+            unchanged = fully_reserved and on_demand and not extra and cached_owner is not None
+            denied = short or (self.safe_kv_enabled and not unchanged
+                               and not self.draft_allocation_fits_kv(req, extra))
             funded = False
             if denied:
                 if (getattr(self, '_resident_draft_funding', False) and not audit
