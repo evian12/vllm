@@ -413,3 +413,60 @@ def test_delivery_tiers_use_only_remaining_work(age, ready, best, first, expecte
         assert result["budget"] == expected
         assert result["optimistic"] >= 0 and result["slack"] < .04
         assert result["slack"] == pytest.approx(50*expected-age-(.02 if ready else .04)-.36)
+
+
+@pytest.mark.parametrize("case", [
+    "retain", "tail", "early", "no_profile", "slow_verify", "ample_slack",
+    "no_risk", "already_served", "kv", "no_quote", "not_dispatched", "stale",
+])
+def test_retention_prices_overdue_prefill_against_actual_verify(monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    head = NS(request_id="fresh", num_prompt_tokens=16,
+              arrival_time=9.91 if case == "early" else 9.85)
+    q.s = NS(waiting=NS(peek_request=lambda: head))
+    q.window = 1
+    ids = ("a", "b", "c", "d")
+    owner = "d" if case == "tail" else "b"
+    q._best_delivery_pace = {owner: .015}
+    q._mixed_prefill_budgets = ((.06, .02), (.09, .03), (.12, .04))
+    q._draft_deadline = NS(target_cycle_s=.040,
+                           target_seconds_by_rows={4: .050 if case == "slow_verify" else .020})
+    q._mixed_prefill_cost = {(3, 0): (3 if case == "no_profile" else 4, .025)}
+    q._retained_for = ("fresh", {owner}) if case == "already_served" else (None, set())
+    q._continuation_quote = lambda key, *_: None if case == "no_quote" else (3., .01, .03, .02)
+    q._delivery_opportunity = lambda *args: None if case == "no_risk" else dict(
+        budget=.02, slack=.02 if case in ("ample_slack", "tail") else .003)
+    q._durable_verify_batch = lambda selected, budget: selected[:-1] if case == "kv" else selected
+    chosen = q._retain_delivery_batch(ids, 64)
+    assert chosen == (case in ("retain", "tail", "not_dispatched", "stale"))
+    if chosen:
+        assert q._retained_for == (None, set())
+        if case == "stale":
+            q.window += 1
+        q._record_retained_verify(ids[:-1] if case == "not_dispatched" else ids, set())
+        if case in ("not_dispatched", "stale"):
+            assert q._retained_for == (None, set())
+        else:
+            assert q._retained_for == ("fresh", {owner})
+            assert not q._retain_delivery_batch(ids, 64)
+
+
+def test_frozen_delivery_observes_only_pure_verify_costs(monkeypatch):
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._mixed_prefill_budgets = ((.060, .02), (.090, .03), (.120, .04))
+    clock = q._draft_deadline = DraftDeadline("shadow", .04)
+    ids = dict.fromkeys("abcd", 2)
+    q._observe_target_shape(NS(scheduled_spec_decode_tokens=ids, num_scheduled_tokens=ids))
+    clock.observe_commit("a", 10.020, 1, 2)
+    assert clock.target_seconds_by_rows == {4: pytest.approx(.020)}
+    q._observe_target_shape(NS(scheduled_spec_decode_tokens=dict.fromkeys("abc", 2),
+                               num_scheduled_tokens=ids))
+    clock.observe_commit("a", 10.100, 1, 2)
+    assert clock.target_seconds_by_rows == {4: pytest.approx(.020)}

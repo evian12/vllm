@@ -1052,6 +1052,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         capacity = self.s.max_num_running_reqs
         self.__dict__.pop("_continuation_target", None)
+        self.__dict__.pop("_retained_verify", None)
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
         if handoff is not None:
@@ -1108,6 +1109,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity):
             if self.online_prefill_fits(selected[:-1], occupied, token_budget):
+                if self._retain_delivery_batch(selected, token_budget):
+                    return selected
                 return selected[:-1]
             if getattr(self, "_mixed_prefill_budgets", ()):
                 mixed = self._offer_earlier_mixed_prefill(selected, occupied, token_budget)
@@ -1233,6 +1236,64 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=request.request_id, verify=len(verify), supplied=supplied,
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
+
+    def _retain_delivery_batch(self, selected, token_budget):
+        """Compare a full Verify with an overdue mixed Prefill on live work."""
+        if not getattr(self, "_best_delivery_pace", None):
+            return False
+        head = self.s.waiting.peek_request()
+        rid = head.request_id
+        history = self._draft_deadline
+        cycle = history.target_cycle_s
+        pure = history.target_seconds_by_rows.get(len(selected))
+        shape = len(selected) - 1, (head.num_prompt_tokens - 1) // 64
+        profile = self._mixed_prefill_cost.get(shape)
+        if not cycle or not pure or not profile or profile[0] < 4:
+            return False
+        mixed = profile[1]
+        age = time.time() - head.arrival_time
+        if age + mixed <= self._mixed_prefill_budgets[-1][0]:
+            return False
+        # Only one deferral per live incumbent for this waiting head. A
+        # spare row never reaches this comparison and stays available.
+        previous, served = self._retained_for
+        now = time.monotonic()
+        expected = []
+        risks = []
+        for key in selected:
+            quote = self._continuation_quote(key, now, True)
+            if not quote:
+                return False
+            expected.append(quote[0])
+            if key not in self._best_delivery_pace or (previous == rid and key in served):
+                continue
+            opportunity = self._delivery_opportunity(key, now, True, quote, cycle)
+            if not opportunity:
+                continue
+            delay = cycle if key == selected[-1] else max(0., mixed - pure)
+            if delay > 0 and opportunity["slack"] < delay:
+                risks.append((opportunity["budget"], -opportunity["slack"], key, delay))
+        if not risks:
+            return False
+        pure_rate = sum(expected) / pure
+        mixed_rate = (sum(expected[:-1]) + 1) / mixed
+        if pure_rate <= mixed_rate or set(self._durable_verify_batch(selected, token_budget)) != set(selected):
+            return False
+        tier, overrun, owner, delay = min(risks)
+        self._retained_verify = dict(head=rid, owner=owner, verify=list(selected),
+                                     tier=tier, slack=-overrun, predicted_delay=delay,
+                                     pure_rate=pure_rate, mixed_rate=mixed_rate,
+                                     age=age, mixed_s=mixed, window=self.window)
+        return True
+
+    def _record_retained_verify(self, verify, prefill):
+        row = self.__dict__.pop("_retained_verify", None)
+        if not row or prefill or self.window != row["window"] or set(row["verify"]) != set(verify):
+            return
+        if self._retained_for[0] != row["head"]:
+            self._retained_for = row["head"], set()
+        self._retained_for[1].add(row["owner"])
+        logger.info("[CDB_RETAINED_VERIFY] %s", json.dumps(row))
 
     def _mixed_delivery_slack(self, victim, head, now, live):
         """Budget through the last delivery, using only completed Verify intervals."""
@@ -3046,6 +3107,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._first_delivery_moves = {}
             self._continuation_draft = {}
             self._best_delivery_pace = {}
+            self._retained_for = None, set()
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3465,6 +3527,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         else:
             self.__dict__.pop("_draft_delivery_boundary", None)
 
+    def _observe_target_shape(self, output):
+        verify = output.scheduled_spec_decode_tokens
+        if (getattr(self, "_draft_deadline", None) is None or not verify):
+            return
+        measure_rows = (getattr(self, "_joint_phase_delivery_shadow", False)
+                        or getattr(self, "_priced_prefill_draft", False)
+                        or getattr(self, "_mixed_prefill_budgets", None))
+        rows = len(verify) if measure_rows and len(verify) == len(output.num_scheduled_tokens) else None
+        self._draft_deadline.begin_target(time.monotonic(), rows)
+
     def before_target(self,output):
         self.__dict__.pop("_mixed_price_episode", None)
         priced_target = self.__dict__.pop("_mixed_price_target", None)
@@ -3483,6 +3555,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if getattr(self, "_mixed_prefill_budgets", ()):
             tokens, verify = output.num_scheduled_tokens, output.scheduled_spec_decode_tokens
             prefill = tokens.keys() - verify.keys()
+            self._record_retained_verify(verify, prefill)
             exchange = self.__dict__.pop("_continuation_target", None)
             if exchange and exchange[0]["window"] == self.window and set(exchange[1]) == set(verify):
                 self._confirm_continuation(exchange[0])
@@ -3526,13 +3599,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     deferred_inputs=getattr(self, "_verify_cache_debt", {}).get(rid, 0),
                     candidates=len(record["tokens"]),
                     query=output.num_scheduled_tokens[rid], at_ns=time.monotonic_ns())))
-        if getattr(self, "_draft_deadline", None) is not None and output.scheduled_spec_decode_tokens:
-            rows = (len(output.scheduled_spec_decode_tokens)
-                    if (getattr(self, "_joint_phase_delivery_shadow", False)
-                        or getattr(self, "_priced_prefill_draft", False))
-                    and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
-                    else None)
-            self._draft_deadline.begin_target(time.monotonic(), rows)
+        self._observe_target_shape(output)
         if getattr(self, "_target_batch_cost", None) is not None:
             from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchObservation
 
