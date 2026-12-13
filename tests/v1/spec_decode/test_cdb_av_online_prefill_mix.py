@@ -12,7 +12,11 @@ from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
 @pytest.mark.parametrize(
     ("case", "plans_mix"),
     [("safe_aged", True), ("recent", False), ("no_demand", False),
-     ("kv_denied", False), ("too_large", False), ("disabled", False)],
+     ("kv_denied", False), ("too_large", False), ("disabled", False),
+     ("two_calls", True), ("extra_call", False), ("no_chunk", False),
+     ("deferred", False), ("reserve_denied", False), ("terminal", False),
+     ("fits_alone", False), ("three_calls", True),
+     ("finish", True), ("not_final", False), ("protected", False), ("finish_denied", False)],
 )
 def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, case, plans_mix):
     monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.0)
@@ -29,10 +33,22 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
         request.status = RequestStatus.RUNNING
         scheduler.requests[request.request_id] = request
         scheduler.running.append(request)
-    fresh, = create_requests(num_requests=1, num_tokens=56 if case == "too_large" else 16,
+    prompt = {"two_calls": 80, "extra_call": 100, "no_chunk": 80, "deferred": 80,
+              "reserve_denied": 80, "terminal": 80, "fits_alone": 56, "three_calls": 129}
+    continuing = case in ("finish", "not_final", "protected", "finish_denied")
+    if continuing:
+        prompt[case] = 115 if case == "not_final" else 80
+    fresh, = create_requests(num_requests=1, num_tokens=prompt.get(case, 56 if case == "too_large" else 16),
                              max_tokens=64, req_ids=["fresh"])
     fresh.arrival_time = 9.999 if case == "recent" else 9.0
-    scheduler.add_request(fresh)
+    if continuing:
+        fresh.status = RequestStatus.RUNNING
+        scheduler.requests["fresh"] = fresh
+        scheduler.running.append(fresh)
+        assert scheduler.kv_cache_manager.allocate_slots(fresh, 55) is not None
+        fresh.num_computed_tokens = 55
+    else:
+        scheduler.add_request(fresh)
 
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
     queue.s = scheduler
@@ -42,16 +58,24 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     queue._online_prefill_wait = 0.1
     queue._kv_reservation_policy = "domain_refill"
     queue._kv_progress_request_id = rows[-1].request_id
-    queue._safe_kv_order = lambda: {r.request_id: i for i, r in enumerate(rows[::-1])}
+    queue._safe_kv_order = lambda: {r.request_id: i for i, r in enumerate([*rows[::-1], fresh])}
     queue.target_refill_demand_allows = lambda: case != "no_demand"
     queue.leases, queue.inflight, queue.draft_wait = {}, {}, {}
     queue.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 1.0} for r in rows}
     checked = []
+    if case in prompt:
+        queue.max_k = 8
+        queue._mixed_prefill_budgets = ((.1, .01), (.2, .02), (.3, .03))
+        queue._draft_deadline = type("Clock", (), {"target_cycle_s": None})()
+        queue._mixed_prefill_awaiting_verify = set(queue.ready) if case in ("deferred", "protected") else set()
+        scheduler.scheduler_config.enable_chunked_prefill = case != "no_chunk"
+        if case == "terminal":
+            rows[-2].max_tokens = 4
 
     def fits(request, n, *, computed=None, lookahead=None, require_complete_reservation=False):
         if request is fresh:
             checked.append((n, computed, lookahead, require_complete_reservation))
-            return case != "kv_denied"
+            return case not in ("kv_denied", "reserve_denied", "finish_denied")
         return True
 
     queue.target_allocation_fits_kv = fits
@@ -60,14 +84,28 @@ def test_online_target_mixes_first_prefill_with_verify(tmp_path, monkeypatch, ca
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if plans_mix else 4)
     assert len(batch.num_scheduled_tokens) == 4
-    assert bool(batch.scheduled_new_reqs) == plans_mix
-    if plans_mix:
-        assert batch.num_scheduled_tokens["fresh"] == 16
-        assert checked == [(16, 0, 0, True), (16, 0, 0, False)]
+    assert bool(batch.scheduled_new_reqs) == (plans_mix and not continuing)
+    if continuing:
+        assert ("fresh" in batch.num_scheduled_tokens) == plans_mix
+        if plans_mix:
+            assert batch.num_scheduled_tokens["fresh"] == 25
+            assert queue._chunk_offer["offset"] == 55
+            assert checked == [(25, None, None, True), (25, None, None, False)]
+        elif case == "finish_denied":
+            assert checked == [(25, None, None, True)]
+        else:
+            assert not checked
+    elif plans_mix:
+        first = 55 if case in prompt else 16
+        assert batch.num_scheduled_tokens["fresh"] == first
+        assert checked == [(first, 0, 0, True), (first, 0, 0, False)]
+        if case in prompt:
+            assert queue._chunk_offer["calls"] == (prompt[case]+63)//64
+            assert sum(batch.num_scheduled_tokens.values()) == 64
         assert rows[-2].request_id in queue.ready
         assert rows[-2].request_id not in batch.scheduled_spec_decode_tokens
-    elif case == "kv_denied":
-        assert checked == [(16, 0, 0, True)]
+    elif case in ("kv_denied", "reserve_denied"):
+        assert checked == [(55 if case in prompt else 16, 0, 0, True)]
     else:
         assert not checked
 

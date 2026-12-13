@@ -1152,6 +1152,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.__dict__.pop("_continuation_target", None)
         self.__dict__.pop("_retained_verify", None)
         self.__dict__.pop("_cohort_offer", None)
+        self.__dict__.pop("_chunk_offer", None)
         self.__dict__.pop("_overlap_offer", None)
         progress = getattr(self, '_kv_progress_request_id', None)
         handoff = self.__dict__.pop("_target_released_batch", None)
@@ -1208,6 +1209,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return handoff
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity):
+            if (getattr(self, "_mixed_prefill_budgets", ()) and token_budget
+                    and self._finish_prompt_chunk(selected, occupied, token_budget)):
+                return selected[:-1]
             if self.online_prefill_fits(selected[:-1], occupied, token_budget, displaced=selected[-1]):
                 if self._retain_delivery_batch(selected, token_budget):
                     return selected
@@ -1288,6 +1292,37 @@ class ReuseDraftQueue(PersistentDraftQueue):
              winner=winner, selected=handoff)
         return handoff
 
+    def _finish_prompt_chunk(self, selected, occupied, token_budget):
+        """Do not strand a final prompt chunk behind a stream of full Verify batches."""
+        # The running scheduler consumes eligible rows in this order after
+        # the selected Verify rows. Never quote space for a later contender.
+        request = next((req for req in self.s.running
+                        if req.request_id not in occupied and req.request_id not in self.ready), None)
+        if (request is None or request.num_output_tokens or not request.num_computed_tokens
+                or request.num_prompt_tokens <= self.s.max_num_scheduled_tokens
+                or request.status != RequestStatus.RUNNING or request.has_encoder_inputs
+                or request.lora_request is not None or not self.s.scheduler_config.enable_chunked_prefill
+                or getattr(self, "_settled_verify_admission", False)):
+            return False
+        displaced = selected[-1]
+        if displaced == self._kv_progress_request_id or displaced in self._mixed_prefill_awaiting_verify:
+            return False
+        peer = self.s.requests[displaced]
+        if peer.max_tokens - peer.num_output_tokens <= len(self.ready[displaced]["tokens"]) + 1:
+            return False
+        remaining = request.num_prompt_tokens - request.num_computed_tokens
+        available = token_budget - sum(
+            len(self.ready[rid]["tokens"]) + 1 + self.target_rebuild_inputs(rid, self.ready[rid])
+            for rid in selected[:-1])
+        threshold = self.s.scheduler_config.long_prefill_token_threshold
+        if (not 0 < remaining <= min(available, threshold or available)
+                or not self.target_allocation_fits_kv(request, remaining, require_complete_reservation=True)):
+            return False
+        self._chunk_offer = dict(head=request.request_id, prompt=request.num_prompt_tokens,
+                                 first=remaining, offset=request.num_computed_tokens,
+                                 verify=list(selected[:-1]), displaced=displaced, window=self.window)
+        return True
+
     def online_prefill_fits(self, verify, occupied, token_budget, *, replacing_verify=False,
                             earliest=None, displaced=None):
         """Check whether giving one Verify row to a waiting Prefill can fill the batch."""
@@ -1309,8 +1344,29 @@ class ReuseDraftQueue(PersistentDraftQueue):
             for rid in verify)
         threshold = self.s.scheduler_config.long_prefill_token_threshold
         prompt_tokens = min(request.num_prompt_tokens, threshold or request.num_prompt_tokens)
-        if (prompt_tokens <= 0 or prompt_tokens > available
-                or not self.target_refill_demand_allows()):
+        chunk = prompt_tokens > available
+        if chunk:
+            # Only share a prompt already requiring multiple Target calls.
+            # Leave every later chunk room for a full set of ordinary Verify
+            # peers at their hard cap. Never spend future pages here.
+            if (displaced is None or not getattr(self, "_mixed_prefill_budgets", None)
+                    or not self.s.scheduler_config.enable_chunked_prefill
+                    or getattr(self, "_settled_verify_admission", False)
+                    or getattr(self, "_prefill_draft_handoff", False)
+                    or token_budget != self.s.max_num_scheduled_tokens
+                    or prompt_tokens <= token_budget or available <= 0
+                    or displaced == self._kv_progress_request_id
+                    or displaced in self._mixed_prefill_awaiting_verify):
+                return False
+            peer = self.s.requests[displaced]
+            if peer.max_tokens - peer.num_output_tokens <= len(self.ready[displaced]["tokens"]) + 1:
+                return False
+            later = token_budget - len(verify) * (self.max_k + 1)
+            calls = (request.num_prompt_tokens + token_budget - 1) // token_budget
+            if request.num_prompt_tokens - available > (calls - 1) * later:
+                return False
+            prompt_tokens = available
+        if (prompt_tokens <= 0 or not self.target_refill_demand_allows()):
             return False
         # The scheduler repeats the safety test against the actual live allocation.
         if not self.target_allocation_fits_kv(
@@ -1325,6 +1381,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or getattr(self, "_prefill_draft_handoff", False)):
                 return False
             return self._offer_cohort_prefill(request, verify, displaced)
+        if chunk:
+            self._chunk_offer = dict(head=request.request_id, prompt=request.num_prompt_tokens,
+                                     first=prompt_tokens, calls=calls, verify=list(verify),
+                                     displaced=displaced, window=self.window)
         if not getattr(self, "_prefill_draft_handoff", False) or request.max_tokens <= 1:
             return True
         balanced = getattr(self, "_balanced_prefill_draft", False)
@@ -4200,6 +4260,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if getattr(self, "_verify_order", None):
                 self._observe_verify_order(verify)
             self._record_retained_verify(verify, prefill)
+            chunk = self.__dict__.pop("_chunk_offer", None)
+            for rid in prefill:
+                req = self.s.requests[rid]
+                if req.num_prompt_tokens <= self.s.max_num_scheduled_tokens or req.num_output_tokens:
+                    continue
+                offer = chunk if chunk and chunk["head"] == rid else None
+                matched = bool(offer and set(offer["verify"]) == set(verify)
+                               and tokens[rid] == offer["first"] and offer["window"] == self.window)
+                if matched:
+                    self._mixed_prefill_awaiting_verify.add(offer["displaced"])
+                logger.info("[CDB_LONG_PROMPT_STEP] %s", json.dumps(dict(
+                    head=rid, epoch=self.target_epoch, prompt=req.num_prompt_tokens,
+                    inputs=tokens[rid], batch=dict(tokens), verify=list(verify),
+                    offer=offer, matched=matched, at=time.time())))
             retained = self.__dict__.pop("_overlap_offer", None)
             if retained and retained["window"] == self.window:
                 proposed = {*retained["verify"], retained["retained"]}
