@@ -630,3 +630,48 @@ def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_pat
         assert q._cohort_offer["draft_pages"] == 2
         assert q._cohort_offer["target_pages"] == 1
         assert peer not in batch.scheduled_spec_decode_tokens
+
+
+@pytest.mark.parametrize("case", [
+    "tight", "draft", "spare", "head_due", "no_alternative", "committed_trade",
+    "just_started", "stale", "few", "no_cycle", "past_tier", "terminal", "expired",
+])
+def test_refill_prices_live_demand_only_when_another_step_can_run(monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    monkeypatch.setattr("time.time", lambda: 30.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    head = NS(request_id="head", status=RequestStatus.WAITING, max_tokens=101,
+              num_output_tokens=0, num_computed_tokens=0, arrival_time=29.)
+    rows = [NS(request_id=str(i), max_tokens=101, num_output_tokens=51)
+            for i in range(3 if case == "few" else 4)]
+    q.s = NS(max_num_running_reqs=4, running=rows, waiting=NS(peek_request=lambda: head))
+    q.window = 10
+    q._mixed_prefill_budgets = ((3., .02), (4.5, .03), (6., .04))
+    q._best_delivery_pace = {}
+    q._draft_deadline = NS(target_cycle_s=None if case == "no_cycle" else .04)
+    q._p3_window_open = case == "draft"
+    q._target_selected_ready = set() if case in ("no_alternative", "draft") else {"0"}
+    q._complete_domain_reservations_fit = lambda: True
+    q.ready = {str(i): {} for i in range(4 if case == "committed_trade" else 1)}
+    q.leases = {"1": [0]} if case == "draft" else {}
+    q.inflight = {}
+    q._mixed_prefill_first = {}
+    for row in rows:
+        elapsed = .1 if case == "spare" else .2
+        q._mixed_prefill_first[row.request_id] = (9., .02, [(10. - elapsed, 41), (10., 51)])
+    if case == "head_due":
+        head.arrival_time = 27.5
+    if case == "expired":
+        head.arrival_time = 20.
+    if case == "past_tier":
+        q._best_delivery_pace = {str(i): .021 for i in range(4)}
+    if case == "just_started":
+        q._mixed_prefill_first["1"] = (10., .02, [(10., 51)])
+    if case == "terminal":
+        rows[0].max_tokens = 51
+    if case == "stale":
+        rows[0].num_output_tokens = 52
+    assert q.target_refill_demand_allows() is (case not in ("tight", "draft"))
+    assert head.num_output_tokens == 0 and not q.inflight

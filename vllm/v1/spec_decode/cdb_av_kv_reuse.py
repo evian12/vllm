@@ -1039,10 +1039,71 @@ class ReuseDraftQueue(PersistentDraftQueue):
         active = set(self.leases) - ready_in_worker
         owned = set(self.leases) | set(self.ready) | set(self.inflight)
         staged = {r.request_id for r in self.s.running} - owned
-        return has_refill_demand(
+        demand = has_refill_demand(
             self.s.max_num_running_reqs, active, staged,
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=self._complete_domain_reservations_fit())
+        if not demand or not getattr(self, "_mixed_prefill_first", None):
+            return demand
+        # A real Verify row or a live Draft step must be able to run instead.
+        # Never undo an already offered four-row trade in the allocator.
+        selected = getattr(self, "_target_selected_ready", ())
+        drafting = getattr(self, "_p3_window_open", False) and active
+        if (not self.s.waiting or (not drafting and not selected)
+                or (selected and len(self.ready) >= self.s.max_num_running_reqs)):
+            return demand
+        return not self._prefer_live_delivery(self.s.waiting.peek_request())
+
+    def _prefer_live_delivery(self, head):
+        '''Compare the next stream's demand with observed aggregate delivery.'''
+        residents = self.s.running
+        if (len(residents) < self.s.max_num_running_reqs or head.max_tokens <= 1
+                or head.num_computed_tokens or head.num_output_tokens
+                or head.status != RequestStatus.WAITING):
+            return False
+        cycle = self._draft_deadline.target_cycle_s
+        if not cycle:
+            return False
+        age = time.time() - head.arrival_time
+        tier = next(((ttft, tpot) for ttft, tpot in self._mixed_prefill_budgets
+                     if age + cycle <= ttft), None)
+        if tier is None:
+            return False
+        now = time.monotonic()
+        capacity = required = 0.
+        horizon = float("inf")
+        for req in residents:
+            state = self._mixed_prefill_first.get(req.request_id)
+            if state is None:
+                return False
+            first, budget, samples = state
+            start, old = samples[0]
+            end, delivered = samples[-1]
+            left = req.max_tokens - delivered
+            if (delivered != req.num_output_tokens or delivered <= old
+                    or end <= start or left <= 0):
+                return False
+            pace = (end - start) / (delivered - old)
+            horizon = min(horizon, left * pace)
+            capacity += 1. / pace
+            # A tier already out of reach even at this row's best observed
+            # pace cannot justify postponing another first token.
+            best = self._best_delivery_pace.get(req.request_id, 0.)
+            for _, limit in self._mixed_prefill_budgets:
+                room = (req.max_tokens - 1) * limit - (now - first)
+                if limit >= budget and room > 0 and room >= left * best:
+                    required += left / room
+                    break
+        if (age + horizon + cycle > tier[0] or not required
+                or required + 1. / tier[1] <= capacity):
+            return False
+        if getattr(self, "_last_deferred_delivery_head", None) != head.request_id:
+            self._last_deferred_delivery_head = head.request_id
+            logger.info("[CDB_PREFILL_DELIVERY_SHARE] %s", json.dumps(dict(
+                head=head.request_id, live=len(residents), age=age, horizon=horizon,
+                cycle=cycle, tier=tier, capacity=capacity, required=required,
+                window=self.window, drafting=self._p3_window_open)))
+        return True
 
     def select_target_ready(self, running_ids, ready_ids, occupied, token_budget):
         if not self.progress_kv_enabled:
