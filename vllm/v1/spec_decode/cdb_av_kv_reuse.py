@@ -2723,6 +2723,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._carry_ready_ttft = online_wait_seconds("CDB_AV_CARRY_READY_TTFT_MS", 0)
             self._carry_ready_tpot = online_wait_seconds("CDB_AV_CARRY_READY_TPOT_MS", 0)
             self._carry_ready_first = {}
+            if is_enabled("CDB_AV_CARRY_READY_SWAP_AUDIT"):
+                from collections import Counter
+
+                self._carry_ready_swap_audit = Counter()
             self._draft_deadline.ready_lengths = [0] * (self.max_k + 1)
         self._joint_prefill_delivery = is_enabled("CDB_AV_JOINT_PREFILL_DELIVERY")
         self._prefill_draft_handoff = is_enabled("CDB_AV_PREFILL_DRAFT_HANDOFF")
@@ -3706,69 +3710,103 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Quote one owned Draft step against one full, already feasible Verify."""
         from vllm.v1.spec_decode.cdb_av_draft_deadline import projected_tokens
 
+        audit = getattr(self, "_carry_ready_swap_audit", None)
         active = status.get("delivery_active")
-        if (not active or status.get("prefill_pending") or status["remaining_steps"] == 0
-                or getattr(self, "_draft_extension_pending", None) is not None
-                or not self._carry_ready_first.keys() & active.keys()
-                or any(rid not in self.leases or position >= len(self.leases[rid]) * self.block_size
-                       for rid, (_, position) in active.items())):
-            return False
+        if not active:
+            return self._carry_ready_record(audit, "no_active")
+        if status.get("prefill_pending") or status["remaining_steps"] == 0:
+            return self._carry_ready_record(audit, "pending_prefill_or_step_limit")
+        if getattr(self, "_draft_extension_pending", None) is not None:
+            return self._carry_ready_record(audit, "pending_extension")
+        if self._carry_ready_first.keys().isdisjoint(active):
+            return self._carry_ready_record(audit, "no_strict_ttft_carry")
+        if any(rid not in self.leases or position >= len(self.leases[rid]) * self.block_size
+               for rid, (_, position) in active.items()):
+            return self._carry_ready_record(audit, "draft_page_missing")
         s, history = self.s, self._draft_deadline
         width = s.max_num_running_reqs
         target = history.target_seconds_by_rows.get(width)
         step, cycle = history.draft_step_s, history.target_cycle_s
         if not target or not step or not cycle:
-            return False
+            return self._carry_ready_record(audit, "no_duration_history")
         if s.waiting and history.prefill_would_miss_from_waiting(
                 max(0., time.time() - s.waiting.peek_request().arrival_time), self._carry_ready_ttft):
-            return False
+            return self._carry_ready_record(audit, "preserved_prefill_deadline")
 
         now = time.monotonic()
         fresh = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
         ready = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | fresh
         planned = self._durable_verify_batch(ready, s.max_num_scheduled_tokens, worker_ready=fresh)
         if len(planned) != width:
-            return False
+            return self._carry_ready_record(audit, "target_batch_not_durable")
         ready_at = {rid: record["ready_at"] for rid, record in self.ready.items()} | self._online_ready_since
         if any(now + step - ready_at.get(rid, now) >= self._online_ready_wait for rid in planned):
-            return False
+            return self._carry_ready_record(audit, "cohort_soft_wait")
 
         eta = now + step + target
         later = eta + cycle
         pin = getattr(self, "_kv_progress_request_id", None)
+        candidate_stage = "no_active_candidate"
         for incoming, (cap, _) in active.items():
             if incoming not in self._carry_ready_first or incoming in ready:
                 continue
+            if audit is not None:
+                audit["candidate_considered"] += 1
             progress = status["progress"][incoming]
             if not 0 <= progress < cap or history.next_ready_probability(progress, cap) * cycle <= step:
+                if audit is not None:
+                    audit["candidate_one_step_cost"] += 1
                 continue
             request = s.requests[incoming]
             count = progress + 1
             if not self._carry_ready_fits_owned_target(request, count):
+                if audit is not None:
+                    audit["candidate_target_page_missing"] += 1
                 continue
             incoming_output = projected_tokens(history.service.get(incoming), count,
                                                request.max_tokens - request.num_output_tokens)
             if incoming_output is None or not eta <= self._carry_ready_due_at(request, incoming_output) < later:
+                if audit is not None:
+                    audit["candidate_deadline_window"] += 1
                 continue
+            candidate_stage = "no_displaceable_ready"
             for outgoing in reversed(planned):
                 if (outgoing == pin or count > ready[outgoing]
                         or now + step + cycle - ready_at.get(outgoing, now) >= self._online_ready_wait):
+                    if audit is not None:
+                        audit["ready_pin_token_budget_or_soft_wait"] += 1
                     continue
                 other = s.requests[outgoing]
                 if other.max_tokens - other.num_output_tokens <= ready[outgoing] + 1:
+                    if audit is not None:
+                        audit["ready_finisher"] += 1
                     continue
                 output = projected_tokens(history.service.get(outgoing), ready[outgoing],
                                           other.max_tokens - other.num_output_tokens)
                 if output is None or output > incoming_output:
+                    if audit is not None:
+                        audit["ready_higher_output"] += 1
                     continue
                 due = self._carry_ready_due_at(other, output)
                 if due is not None and due < later:
+                    if audit is not None:
+                        audit["ready_deadline"] += 1
                     continue
                 self._carry_ready_swap_ticket = self.window, incoming, outgoing
                 logger.info("[CDB_CARRY_READY_SWAP_QUOTE] %s", json.dumps(dict(
                     promoted=incoming, displaced=outgoing, window=self.window, progress=progress,
                     draft_ms=step * 1000, cycle_ms=cycle * 1000)))
+                self._carry_ready_record(audit, "quoted")
                 return True
+        return self._carry_ready_record(audit, candidate_stage)
+
+    def _carry_ready_record(self, audit, outcome):
+        if audit is not None:
+            audit[outcome] += 1
+            audit["evaluations"] += 1
+            if audit["evaluations"] % 16 == 0:
+                logger.info("[CDB_CARRY_READY_SWAP_AUDIT] %s", json.dumps(dict(
+                    window=self.window, counts=audit)))
         return False
 
     def _carry_ready_fits_owned_target(self, request, count):
