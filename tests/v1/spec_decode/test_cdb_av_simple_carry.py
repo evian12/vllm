@@ -15,6 +15,7 @@ def make_queue(monkeypatch):
     q.s = NS(running=requests, waiting=[], max_num_running_reqs=4,
              scheduler_config=NS(long_prefill_token_threshold=0))
     q._simple_carry, q._simple_ttft = True, .080
+    q._simple_stream = {}
     q._draft_deadline = DraftDeadline("shadow", .010)
     q._draft_deadline.draft_step_s, q._draft_deadline.target_s = .003, .004
     q._draft_deadline.last_delivery = {
@@ -64,3 +65,18 @@ def test_simple_ready_rank_and_due_prefill_share_target_batch(monkeypatch):
     q._complete_domain_reservations_fit.return_value = False
     q._kv_progress_request_id = "late"
     assert q._simple_target_ready(ready, ready, 64) == ("late", "urgent", "middle")
+
+
+def test_simple_cumulative_tpot_uses_real_deliveries_and_ready_limit(monkeypatch):
+    q = make_queue(monkeypatch)
+    status = {"active_req_ids": ["carry"], "ready_req_ids": ["slack"]}
+    q.ready["slack"] = {"tokens": [1], "ready_at": 100.}
+    q._draft_deadline.last_delivery["slack"] = (99.96, 5)
+    q._simple_stream["slack"] = (99.75, 29)
+    assert abs(q._simple_tpot_deadline("slack", 100.) - 100.06) < 1e-9
+    assert q.online_target_reason(status, []) is None
+
+    q._draft_deadline.last_delivery["slack"] = (99.999, 5)
+    q._simple_stream["slack"] = (99.75, 23)
+    assert abs(q._simple_tpot_deadline("slack", 100.) - 100.) < 1e-9
+    assert q.online_target_reason(status, []) == "simple_tpot"

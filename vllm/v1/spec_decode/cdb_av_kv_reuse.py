@@ -1056,7 +1056,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                      self._online_ready_since.get(rid, now))
             delivery = since, 1
         at, tokens = delivery
-        return at + history.budget_s * tokens
+        stream = self._simple_stream.get(rid)
+        if stream is None:
+            return at + history.budget_s * tokens
+        ready = self.ready.get(rid)
+        projected = min(tokens, len(ready["tokens"]) + 1) if ready is not None else tokens
+        first_at, delivered = stream
+        return first_at + history.budget_s * (delivered + projected)
 
     def _simple_target_due(self, ready_ids, now):
         history = self._draft_deadline
@@ -2866,6 +2872,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._draft_deadline = DraftDeadline.from_env()
         self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
         if self._simple_carry:
+            self._simple_stream: dict[str, tuple[float, int]] = {}
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
             if (self._draft_deadline is None or not self.online_phase_enabled
@@ -2875,7 +2882,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if self._simple_ttft <= 0:
                 raise ValueError("Simple CARRY priority requires a positive TTFT budget")
             logger.info("[CDB_SIMPLE_CARRY_POLICY] %s", json.dumps(dict(
-                ttft_s=self._simple_ttft, tpot_s=self._draft_deadline.budget_s)))
+                ttft_s=self._simple_ttft, tpot_s=self._draft_deadline.budget_s,
+                tpot_mode="cumulative")))
         if self._draft_deadline is not None and (
                 not self.progress_kv_enabled or not self.online_phase_enabled
                 or os.getenv("CDB_AV_K_POLICY") != "hf_confidence"):
@@ -3416,6 +3424,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
+                    if getattr(self, "_simple_carry", False):
+                        self._simple_stream.pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3545,9 +3555,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not drafts and generated and not req.num_output_tokens):
             self._first_target_commit[req.request_id] = time.monotonic_ns()
         if getattr(self, "_draft_deadline", None) is not None and generated:
+            at = time.monotonic()
             self._draft_deadline.observe_commit(
-                req.request_id, time.monotonic(), len(drafts or ()), len(generated),
+                req.request_id, at, len(drafts or ()), len(generated),
             )
+            if getattr(self, "_simple_carry", False):
+                rid = req.request_id
+                first = self._simple_stream.get(rid)
+                # Match the SSE denominator by excluding the first delivery.
+                self._simple_stream[rid] = (at, 0) if first is None else (
+                    first[0], first[1] + len(generated))
             if drafts and getattr(self, "_priced_prefill_draft", False):
                 first = self._first_draft_ready.pop(req.request_id, None)
                 if first is not None:
