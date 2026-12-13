@@ -565,3 +565,22 @@ def test_verify_shortens_only_when_a_real_proposal_fits_without_a_new_page():
     assert q.target_ready_query_within_pages(row, 8) == 8
     pool.free_blocks(withheld)
     assert not q.rpc.called
+
+
+def test_draft_proposes_the_target_backed_prefix_during_measured_pressure(monkeypatch):
+    q, row, owned, _, pool = make_queue()
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+    monkeypatch.setattr(PersistentDraftQueue, "resolve_k_cap", lambda *args: (8, "configured"))
+    row.num_computed_tokens, row.num_tokens = 41, 42
+    assert q.resolve_k_cap(row, None) == (8, "configured")
+    q._physical_refill_pressure = True
+    assert q.resolve_k_cap(row, None) == (8, "configured")
+
+    withheld = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert q.resolve_k_cap(row, None) == (6, "target_page_limit")
+    row.num_computed_tokens, row.num_tokens = 47, 48
+    assert q.resolve_k_cap(row, None) == (8, "configured")
+    row.num_computed_tokens, row.num_tokens = 40, 42
+    assert q.resolve_k_cap(row, None) == (8, "configured")
+    pool.free_blocks(withheld)

@@ -3971,6 +3971,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 # Do not silently lose block IDs if validation/free fails.
                 self.pending_allocations.append(list(blocks))
 
+    def resolve_k_cap(self, request, context):
+        cap, source = super().resolve_k_cap(request, context)
+        if (cap <= 1 or not getattr(self, "_physical_refill_pressure", False)
+                or request.num_computed_tokens != request.num_tokens - 1):
+            return cap, source
+        manager = self.s.kv_cache_manager
+        if manager.block_pool.get_num_free_blocks():
+            return cap, source
+        owned = len(manager.get_block_ids(request.request_id)[0])
+        backed = owned * self.block_size - request.num_tokens
+        # Keep the normal proposal when a transfer is required even for K=1.
+        return (backed, "target_page_limit") if 1 <= backed < cap else (cap, source)
+
     def plans(self):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
