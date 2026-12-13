@@ -1043,7 +1043,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.s.max_num_running_reqs, active, staged,
             progress=getattr(self, '_kv_progress_request_id', None),
             fully_reserved=self._complete_domain_reservations_fit())
-        if not demand or not getattr(self, "_mixed_prefill_first", None):
+        if not demand or not getattr(self, "_mixed_prefill_budgets", None):
             return demand
         # A real Verify row or a live Draft step must be able to run instead.
         # Never undo an already offered four-row trade in the allocator.
@@ -1068,7 +1068,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         tier = next(((ttft, tpot) for ttft, tpot in self._mixed_prefill_budgets
                      if age + cycle <= ttft), None)
         if tier is None:
-            return False
+            # The head cannot gain a TTFT tier. Compare useful overlap with
+            # the cost of waiting for a release, even after all timed rows left.
+            return (age >= self._mixed_prefill_budgets[-1][0]
+                    and self._prefer_release_before_refill(head, cycle))
         now = time.monotonic()
         capacity = required = 0.
         horizon = float("inf")
@@ -1343,6 +1346,46 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # for that interval. Convert the marginal pressure back to tokens.
         return dict(before=prior, after=peak, peers=peers, horizon=horizon,
                     serial_tokens=(peak - prior) * block / peers)
+
+    def _prefer_release_before_refill(self, head, cycle):
+        """Only defer a late spare-row offer while a full cohort can progress."""
+        s = self.s
+        if (len(s.running) <= s.max_num_running_reqs
+                or not getattr(self, "_exact_reclaim_deficit", False)
+                or any(not r.num_output_tokens for r in s.running)):
+            return False
+        # If a previous Verify already exhausted usable growth, this estimate
+        # must not displace the recovery path or a physical transfer.
+        target = s.kv_cache_manager.block_pool.get_num_free_blocks()
+        draft = self.draft_pool.get_num_free_blocks()
+        prompt = (head.num_prompt_tokens + self.block_size - 1) // self.block_size
+        if target < prompt or draft < prompt:
+            return False
+        claims = self._safe_kv_claims(head)
+        pressure = self._mixed_overlap_pressure(head, target, draft, claims)
+        if not pressure:
+            return False
+        service = self._draft_deadline.service
+        visits, yields = [], []
+        for r in s.running:
+            calls, _, tokens = service.get(r.request_id, (0, 0, 0))
+            if not calls or not tokens:
+                return False
+            rate = tokens / calls
+            yields.append(rate)
+            visits.append(max(1., (r.max_tokens - r.num_output_tokens) / rate))
+        wait = min(visits) * cycle
+        delay = pressure["serial_tokens"] * cycle / (sum(yields) / len(yields))
+        if delay <= wait:
+            return False
+        if getattr(self, "_late_pressure_head", None) != head.request_id:
+            self._late_pressure_head = head.request_id
+            logger.info("[CDB_LATE_REFILL_OVERLAP] %s", json.dumps(dict(
+                head=head.request_id, target_free=target, draft_free=draft,
+                prompt_pages=prompt, predicted_wait=wait, predicted_delay=delay,
+                window=self.window, drafting=self._p3_window_open,
+                selected=sorted(self._target_selected_ready), **pressure)))
+        return True
 
     def _offer_cohort_prefill(self, head, verify, displaced):
         """Compare serving now with waiting for the next resident to finish."""

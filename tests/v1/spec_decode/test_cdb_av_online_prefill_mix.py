@@ -704,3 +704,49 @@ def test_overlap_prices_marginal_pressure_after_first_completion(target, draft, 
     head.max_tokens = 4
     assert q._mixed_overlap_pressure(head, target - 5, draft - 5, claims) is None
     assert sum(c.target for c in claims) == sum(c.draft for c in claims) == 5
+
+
+@pytest.mark.parametrize("case", [
+    "late", "draft", "can_wait", "no_history", "no_work", "target_short",
+    "draft_short", "new_prefill", "last_cohort", "plenty", "slower_release",
+])
+def test_late_refill_competes_only_with_work_in_progress(monkeypatch, case):
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    monkeypatch.setattr("time.time", lambda: 20.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size, q.window, q._exact_reclaim_deficit = 16, 10, True
+    head = NS(request_id="head", status=RequestStatus.WAITING, max_tokens=128,
+              num_prompt_tokens=16, num_computed_tokens=0, num_output_tokens=0,
+              arrival_time=19. if case == "can_wait" else 1.)
+    rows = [NS(request_id=str(i), num_prompt_tokens=15, num_output_tokens=1,
+               max_tokens=2 if i == 0 else 81) for i in range(5)]
+    if case == "last_cohort":
+        rows.pop()
+    if case == "new_prefill":
+        rows[1].num_output_tokens = 0
+    if case == "slower_release":
+        rows[0].max_tokens = 51
+    free = 50 if case == "plenty" else 22
+    target = 0 if case == "target_short" else free
+    draft = 0 if case == "draft_short" else free
+    q.s = NS(running=rows, max_num_running_reqs=4, waiting=NS(peek_request=lambda: head),
+             kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: target)))
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: draft)
+    q._safe_kv_claims = lambda h: [KVClaim(r.request_id, 1, 1, 6, 6) for r in rows] + [
+        KVClaim(h.request_id, 0, 0, 9, 9)]
+    q._complete_domain_reservations_fit = lambda: True
+    q._mixed_prefill_budgets = ((3., .02), (4.5, .03), (6., .04))
+    q._mixed_prefill_first = {}
+    q._draft_deadline = NS(target_cycle_s=.04, service={r.request_id: (3, 6, 6) for r in rows})
+    if case == "no_history":
+        q._draft_deadline.service.clear()
+    q._p3_window_open = case == "draft"
+    q._target_selected_ready = set() if case in ("no_work", "draft") else {"0", "1"}
+    q.ready = {"0": {}, "1": {}}
+    q.leases = {"2": [1]} if case == "draft" else {}
+    q.inflight = {}
+    assert q.target_refill_demand_allows() is (case not in ("late", "draft"))
+    assert q.draft_pool.get_num_free_blocks() == draft
+    assert q.s.kv_cache_manager.block_pool.get_num_free_blocks() == target
