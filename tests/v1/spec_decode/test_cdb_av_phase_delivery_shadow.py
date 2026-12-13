@@ -517,9 +517,12 @@ def test_repeat_empty_target_preserves_draft_drain_boundary(monkeypatch, reason,
     assert queue._can_continue_after_empty_target.called == (expected is None)
 
 
-@pytest.mark.parametrize("pages, can_wait, offered", [(2, True, True), (1, True, False), (2, False, False)])
+@pytest.mark.parametrize("pages, can_wait, extension_pages, offered", [
+    (2, True, None, True), (1, True, None, False), (2, False, None, False),
+    (2, True, 2, True), (2, True, 1, False),
+])
 def test_full_ready_batch_waits_once_only_for_an_owned_strict_delivery(
-    monkeypatch, pages, can_wait, offered,
+    monkeypatch, pages, can_wait, extension_pages, offered,
 ):
     monkeypatch.setattr("time.monotonic", lambda: 10.)
     q = ReuseDraftQueue.__new__(ReuseDraftQueue)
@@ -544,10 +547,15 @@ def test_full_ready_batch_waits_once_only_for_an_owned_strict_delivery(
     q._durable_verify_batch = Mock(return_value=list("abcd"))
     status = {"delivery_active": {"e": (8, 16)}, "ready_req_ids": list("abcd"),
               "remaining_steps": None, "progress": dict.fromkeys("abcd", 4) | {"e": 2}}
+    if extension_pages is not None:
+        q._p3_steps = 5
+        q._draft_extension_pending = (("a", 3, 5, 4), ())
+        q.leases["a"] = [0] * extension_pages
+    leases = q.leases.copy()
     assert q._offer_carry_ready_swap(status) is offered
     if offered:
         assert q._carry_ready_swap_ticket == (3, "e", "d")
-        assert q.leases == {"e": [0, 0]} and q.ready == {}
+        assert q.leases == leases and q.ready == {}
 
 
 @pytest.mark.parametrize("acknowledged, rebuilt, expected", [

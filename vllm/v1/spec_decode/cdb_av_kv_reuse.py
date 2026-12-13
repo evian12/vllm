@@ -3716,8 +3716,6 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return self._carry_ready_record(audit, "no_active")
         if status.get("prefill_pending") or status["remaining_steps"] == 0:
             return self._carry_ready_record(audit, "pending_prefill_or_step_limit")
-        if getattr(self, "_draft_extension_pending", None) is not None:
-            return self._carry_ready_record(audit, "pending_extension")
         if self._carry_ready_first.keys().isdisjoint(active):
             return self._carry_ready_record(audit, "no_strict_ttft_carry")
         if any(rid not in self.leases or position >= len(self.leases[rid]) * self.block_size
@@ -3736,6 +3734,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         now = time.monotonic()
         fresh = {rid: status["progress"][rid] for rid in status["ready_req_ids"]}
         ready = {rid: len(row["tokens"]) for rid, row in self.ready.items()} | fresh
+        extension_id = None
+        pending = getattr(self, "_draft_extension_pending", None)
+        if pending is not None:
+            (extension_id, window, draft_step, k), _ = pending
+            extension_request = s.requests.get(extension_id)
+            if (len(active) >= width or extension_id in active or fresh.get(extension_id) != k
+                    or window != self.window or draft_step != self._p3_steps or extension_request is None
+                    or extension_id not in self.leases
+                    or extension_request.num_tokens - 1 + k >= len(self.leases[extension_id]) * self.block_size
+                    or not self._carry_ready_fits_owned_target(extension_request, k + 1)):
+                return self._carry_ready_record(audit, "extension_needs_extra_work")
         planned = self._durable_verify_batch(ready, s.max_num_scheduled_tokens, worker_ready=fresh)
         if len(planned) != width:
             return self._carry_ready_record(audit, "target_batch_not_durable")
@@ -3771,7 +3780,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             candidate_stage = "no_displaceable_ready"
             for outgoing in reversed(planned):
-                if (outgoing == pin or count > ready[outgoing]
+                # The extension already fits the Draft Forward. Keep that row
+                # and offset its extra Verify input when it is in this batch.
+                extension_input = int(extension_id in planned)
+                if (outgoing in (pin, extension_id) or count + extension_input > ready[outgoing]
                         or now + step + cycle - ready_at.get(outgoing, now) >= self._online_ready_wait):
                     if audit is not None:
                         audit["ready_pin_token_budget_or_soft_wait"] += 1
@@ -3795,7 +3807,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 self._carry_ready_swap_ticket = self.window, incoming, outgoing
                 logger.info("[CDB_CARRY_READY_SWAP_QUOTE] %s", json.dumps(dict(
                     promoted=incoming, displaced=outgoing, window=self.window, progress=progress,
-                    draft_ms=step * 1000, cycle_ms=cycle * 1000)))
+                    shared_extension=extension_id, draft_ms=step * 1000, cycle_ms=cycle * 1000)))
                 self._carry_ready_record(audit, "quoted")
                 return True
         return self._carry_ready_record(audit, candidate_stage)
