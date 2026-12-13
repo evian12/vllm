@@ -138,8 +138,12 @@ def test_target_host_prefix_restore_keeps_fallback_query(monkeypatch, host_decli
     assert queue.ready[row.request_id]["target_rebuild"] == int(host_declines)
 
 
-@pytest.mark.parametrize("free", [0, 1])
-def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, free):
+@pytest.mark.parametrize(
+    ("free", "phase", "funded"),
+    [(0, "first", True), (0, "continuation", True), (0, "alone", False),
+     (1, "continuation", False)],
+)
+def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, free, phase, funded):
     from vllm.v1.request import RequestStatus
     from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
     from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
@@ -148,14 +152,16 @@ def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, 
 
     runner, store = make_worker(monkeypatch)
     queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
-    queue.block_size = 16
-    queue._kv_progress_request_id = "pin"
+    queue.block_size, queue.max_k = 16, 8
+    queue._exact_reclaim_deficit = queue._uses_mixed_prefill = queue._host_draft_cached = True
+    queue._kv_reservation_policy, queue._kv_progress_request_id = "domain_refill", "pin"
     queue._draft_host = {}
     queue.ready, queue.inflight, queue.leases = {}, {}, {}
     donor = NS(request_id="request", status=RequestStatus.RUNNING, is_finished=lambda: False,
                prompt_token_ids=[1]*16, output_token_ids=[2, 3, 4], spec_token_ids=[])
-    receiver = NS(request_id="receiver")
-    queue.s = NS(requests={"request": donor, "receiver": receiver},
+    receiver = NS(request_id="receiver", num_computed_tokens=16, num_tokens=17)
+    queue.s = NS(requests={"request": donor, "receiver": receiver}, max_model_len=256,
+                 max_num_running_reqs=4, max_num_scheduled_tokens=64,
                  kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: 2)))
     pool = DraftDomainBlockPool(10, False, 16)
     queue._model_domain_pool = pool
@@ -172,8 +178,10 @@ def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, 
         KVClaim("receiver", 1, 0, 2, 1),
     ]
     queue.rpc = lambda operation, data: worker_rpc(runner, "p2_" + operation, data)
-    assert queue._fund_draft_from_host_snapshot(receiver, 1, 1) is (free == 0)
-    if free:
+    assert queue._fund_blocked_resident_draft(
+        receiver, 1, 8, first_draft=phase == "first", continuation_prefill=phase == "continuation",
+    ) is funded
+    if not funded:
         assert not store._transfer.called and len(owned) == 2
         return
     assert commit["kv_valid_upto"] == 16 and list(queue._draft_host) == ["request"]

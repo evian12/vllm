@@ -2991,8 +2991,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return min(self.block_size, overdue * history.last_delivery[rid][1])
 
     def _fund_blocked_resident_draft(self, request, extra, cap, *, same_window=False,
-                                     first_draft=False, packed_decode=False):
-        """Try READY-only recovery after the ordinary Draft plan was actually denied."""
+                                     first_draft=False, packed_decode=False, continuation_prefill=False):
+        """Fund real Draft growth with READY pages or idle host-backed cache."""
         from vllm.v1.spec_decode.cdb_av_staged_prefill import (
             ReadySuffix, exact_draft_funding_plan, ready_funding_plan,
         )
@@ -3055,7 +3055,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         else:
             plan = ready_funding_plan(free, claims, rid, extra, offers, margin=margin,
                                       progress=pin, target_growth=verify_growth(request,cap))
-        marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan))
+        marker = (request.num_tokens, extra, bool(self.ready), bool(offers), bool(plan),
+                  first_draft, packed_decode, continuation_prefill)
         if same_window:
             logger.info('[CDB_WINDOW_READY_FUNDING] %s', json.dumps(dict(
                 receiver=rid, position=request.num_tokens, window=self.window,
@@ -3063,12 +3064,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 free=free, physical=extra > free[1])))
         if getattr(request, '_cdb_ready_funding_offer', None) != marker:
             request._cdb_ready_funding_offer = marker
-            exact_quote = dict(target_growth=receiver_growth, packed_decode=packed_decode) if exact else {}
+            exact_quote = (dict(target_growth=receiver_growth, packed_decode=packed_decode,
+                                first_draft=first_draft, continuation_prefill=continuation_prefill)
+                           if exact else {})
             logger.info('[CDB_DRAFT_FUNDING_OFFER] %s', json.dumps(dict(
                 id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
                 offers=offers, plan=plan, pin=pin, physical=extra>free[1], **exact_quote)))
         if not plan:
-            return bool(exact and (first_draft or packed_decode)
+            return bool(exact and (first_draft or packed_decode or continuation_prefill)
                         and getattr(self, "_host_draft_cached", False)
                         and self._fund_draft_from_host_snapshot(request, extra, receiver_growth))
         for did, keep in plan:
@@ -3654,8 +3657,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if (getattr(self, '_resident_draft_funding', False) and not audit
                         and prefill_cost + self.s.max_num_running_reqs - 1 <= budget):
                     if getattr(self, "_exact_reclaim_deficit", False):
+                        active = getattr(self, "_draft_admission_active_ids", self.carry)
+                        continuation = bool(
+                            getattr(self, "_host_draft_cached", False) and commit is not None
+                            and charge == prefill_cost and (plans or active))
                         funded = self._fund_blocked_resident_draft(
-                            req, extra, cap, first_draft=commit is None and req.num_output_tokens == 1)
+                            req, extra, cap, first_draft=commit is None and req.num_output_tokens == 1,
+                            continuation_prefill=continuation)
                     else:
                         funded = self._fund_blocked_resident_draft(req, extra, cap)
                 if not funded:
