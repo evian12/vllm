@@ -2067,10 +2067,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         rid = receiver.request_id
         needed = (receiver.num_computed_tokens + count + block - 1) // block
         growth = max(0, needed - claims[rid].target)
-        if not growth:
+        missing = growth - free[0]
+        if missing <= 0:
             return False
         margin = self._kv_progress_margin()
-        missing = max(1, growth + margin - free[0])
         pin = self._live_progress_id(claims.values())
         committed = getattr(self, "_target_committed_slots", {})
         for request in self.s.running:
@@ -2093,7 +2093,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if not self._release_target_suffix(donor, keep, owned):
                 continue
             logger.info("[CDB_TARGET_UNWRITTEN_RELEASE] %s", json.dumps(dict(
-                donor=donor, receiver=rid, returned=missing, valid=valid,
+                donor=donor, receiver=rid, returned=missing, valid=valid, growth=growth,
+                physical_deficit=missing, free_before=free[0],
                 prior_rejected=committed[donor], at_ns=time.monotonic_ns())))
             return True
         return False

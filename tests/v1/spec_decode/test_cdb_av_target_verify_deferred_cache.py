@@ -204,6 +204,23 @@ def test_physical_ready_growth_hands_off_only_to_a_live_two_pool_finisher(
         assert q._safe_kv_order()[new_progress] == 0
 
 
+@pytest.mark.parametrize("free, expected", [(0, True), (1, False)])
+def test_verify_reclaims_other_target_pages_only_for_a_real_deficit(free, expected):
+    q, row, _, _, pool = make_queue(other_pages=3)
+    q._exact_reclaim_deficit = True
+    q._target_committed_slots["donor"] = 1
+    donor = NS(request_id="donor", num_computed_tokens=32, is_finished=lambda: False)
+    q.s.running = [donor, row]
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 12, 1, 12, 1), KVClaim("row", 3, 1, 4, 1),
+        KVClaim("donor", 3, 1, 4, 1),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    assert q.reclaim_unwritten_after_verify(row, 8, {}) is expected
+    assert q.rpc.called is expected
+    assert pool.get_num_free_blocks() == free + int(expected)
+
+
 def test_released_page_wakes_ready_row_before_batch_age_threshold(monkeypatch):
     monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)
     q, row, _, ending, pool = make_queue()
