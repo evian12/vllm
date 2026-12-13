@@ -2490,8 +2490,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             resident_end = peer.num_computed_tokens
             logical_end = peer.num_tokens - 1
             record = self.ready.get(donor)
+            waiting = getattr(self, "draft_wait", {}).get(donor)
             if record is None and (peer.spec_token_ids or resident_end != logical_end
                                    or peer.has_encoder_inputs or peer.lora_request is not None):
+                continue
+            if waiting is not None and (waiting["request"] is not peer
+                    or waiting["computed"] != resident_end
+                    or waiting["context"] != RefillQueue.context(peer)):
                 continue
             cap = (len(record["tokens"]) if record is not None else self.max_k) + 1
             if (keep < 0 or len(owned) != claims[donor].target or peer.is_finished()
@@ -2523,12 +2528,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (physical_only and keep > 0 and logical_end - resident_end == existing_debt
                     and donor not in self._verify_cache_debt):
                 cost = rebuild + self._ready_reclaim_urgency(donor, now)
-                folded.append((donor == pin, cost, donor, keep, owned, rebuild))
-        for _, _, donor, keep, owned, rebuild in sorted(folded):
+                folded.append((donor == pin, cost, donor, keep, owned, rebuild, waiting))
+        for _, _, donor, keep, owned, rebuild, waiting in sorted(folded):
             if not self._release_target_suffix(donor, keep, owned):
                 continue
             self._drop_host_kv("Target", donor, self._target_host)
-            self.s.requests[donor].num_computed_tokens = keep*self.block_size
+            computed = keep*self.block_size
+            self.s.requests[donor].num_computed_tokens = computed
+            if waiting is not None:
+                waiting["computed"] = computed
             if donor in self.ready:
                 self.ready[donor]["target_rebuild"] = rebuild
             else:

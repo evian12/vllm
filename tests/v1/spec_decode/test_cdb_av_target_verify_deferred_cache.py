@@ -589,6 +589,8 @@ def test_draft_proposes_the_target_backed_prefix_during_measured_pressure(monkey
 
 
 def test_stalled_target_can_take_one_page_from_an_idle_verified_request():
+    from vllm.v1.spec_decode.cdb_av_refill_queue import RefillQueue
+
     q, row, _, _, pool = make_queue(other_pages=3)
     q._target_verify_host_escape = q._physical_only_admission = True
     q._target_host, q.leases, q.inflight = {}, {}, {}
@@ -598,8 +600,11 @@ def test_stalled_target_can_take_one_page_from_an_idle_verified_request():
     donor = NS(request_id="donor", num_computed_tokens=47, num_tokens=48,
                status=RequestStatus.RUNNING, num_output_placeholders=0,
                is_finished=lambda: False, spec_token_ids=[], has_encoder_inputs=False,
-               lora_request=None)
+               lora_request=None, prompt_token_ids=list(range(47)), output_token_ids=[99])
     q.s.requests["donor"] = donor
+    context = RefillQueue.context(donor)
+    q.draft_wait_enabled = True
+    q.draft_wait = {"donor": dict(request=donor, context=context, computed=47)}
     pool.get_new_blocks(pool.get_num_free_blocks())
     q.s.max_num_scheduled_tokens = 23
     assert q._fund_stalled_verify_from_host(row, 4, {}) is None
@@ -611,3 +616,5 @@ def test_stalled_target_can_take_one_page_from_an_idle_verified_request():
     assert q.has_confirmed_draft_context(donor)
     assert q.target_rebuild_inputs("donor", {}) == 15
     assert set(q.ready) == {"row"}
+    q.refresh_draft_wait(enroll=False)
+    assert q.draft_wait["donor"] == dict(request=donor, context=context, computed=32)
