@@ -1052,12 +1052,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 side=side, running=len(self.s.running), window=self.window)))
 
     def _physical_prefill_overloaded(self):
-        if not getattr(self, "_physical_refill_pressure", False):
-            return False
-        if len(self.s.running) < self.s.max_num_running_reqs:
-            self._physical_refill_pressure = False
-            return False
-        return True
+        return (getattr(self, "_physical_refill_pressure", False)
+                and len(self.s.running) >= self.s.max_num_running_reqs)
 
     def target_refill_demand_allows(self):
         from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand
@@ -3757,6 +3753,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def reconcile(self):
         super().reconcile()
+        if getattr(self, "_physical_refill_pressure", False) and not (self.s.running or self.s.waiting):
+            self._physical_refill_pressure = False
         if getattr(self, "_host_target_prefill", False):
             for rid in self._target_host.keys() - self.ready.keys():
                 self._drop_host_kv("Target", rid, self._target_host)

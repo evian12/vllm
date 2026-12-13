@@ -174,3 +174,10 @@ def test_physical_prefill_pressure_preserves_resident_supply_until_slot_opens(mo
     q.ready.pop(ended.request_id)
     assert q.target_refill_demand_allows()
     assert q.fund_target_prefill(head, 5, {})
+
+    # The next new request fills the released row, rather than restoring the
+    # unbounded admission policy while demand and resident work still exist.
+    q.s.running.append(NS(request_id="new"))
+    q.ready["new"] = {}
+    assert not q.target_refill_demand_allows()
+    assert not q.fund_target_prefill(head, 5, {})
