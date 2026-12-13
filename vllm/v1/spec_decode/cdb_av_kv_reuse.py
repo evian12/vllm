@@ -2468,6 +2468,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
         physical_only = getattr(self, "_physical_only_admission", False)
         if physical_only and free == 0 and self.draft_pool.get_num_free_blocks() == 0:
             self._note_physical_refill_pressure("Target")
+        if physical_only:
+            budget = self.s.max_num_scheduled_tokens
+            for other in getattr(self, "_target_ready_candidates", set()) - {rid}:
+                peer = self.s.requests[other]
+                record = self.ready[other]
+                if (peer.is_finished() or peer.status != RequestStatus.RUNNING
+                        or peer.num_output_placeholders):
+                    continue
+                work = len(record["tokens"]) + 1 + self.target_rebuild_inputs(other, record)
+                if not (work <= budget and peer.num_computed_tokens + work <= self.s.max_model_len - 1):
+                    continue
+                chosen = self.target_ready_query_within_pages(peer, work)
+                end = peer.num_computed_tokens + chosen
+                needed_pages = (end + self.block_size - 1) // self.block_size
+                if needed_pages <= claims[other].target + free:
+                    return None
         if (not physical_only and (needed != receiver.max_target
                 or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks())):
             return None

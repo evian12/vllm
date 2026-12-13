@@ -618,3 +618,24 @@ def test_stalled_target_can_take_one_page_from_an_idle_verified_request():
     assert set(q.ready) == {"row"}
     q.refresh_draft_wait(enroll=False)
     assert q.draft_wait["donor"] == dict(request=donor, context=context, computed=32)
+
+
+def test_physical_verify_defers_loan_when_an_offered_peer_is_already_backed():
+    q, row, owned, _, pool = make_queue(other_pages=3)
+    q._target_verify_host_escape = q._physical_only_admission = True
+    q._target_host, q.leases, q.inflight = {}, {}, {}
+    q.s.max_model_len = 128
+    q.window = 1
+    q._target_ready_candidates = {"row", "donor"}
+    q.ready["donor"] = {"tokens": [1, 2]}
+    q.s.requests["donor"] = NS(request_id="donor", num_computed_tokens=41, num_tokens=42,
+                              status=RequestStatus.RUNNING, num_output_placeholders=0,
+                              is_finished=lambda: False)
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda rid: tuple(
+        [p.block_id for p in group] for group in manager.coordinator.get_blocks(rid))
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert len(owned) == 3
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    q.rpc.assert_not_called()
+    assert pool.get_num_free_blocks() == 0
