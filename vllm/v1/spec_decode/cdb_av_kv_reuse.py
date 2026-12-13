@@ -1469,7 +1469,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         s = self.s
         history = self._draft_deadline
         cycle = history.target_cycle_s
-        if cycle is None or len(s.running) != len(verify):
+        if cycle is None:
+            return None
+        queue_has_draft_demand = (getattr(self, "_price_backed_prefill_drain", False)
+                                  and self.backed_idle_prefill_demand())
+        if len(s.running) != len(verify) and not queue_has_draft_demand:
             return None
         head = s.waiting.peek_request()
         prompt = head.num_prompt_tokens
@@ -1512,6 +1516,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         release = min(finish for _, _, _, finish in rows)
         first_slack = tuple(ttft + self._composition_ttft * factor for factor in (1., 1.5, 2.))
+        advancing_late_queue = queue_has_draft_demand and first_slack[-1] <= 0
         choices = []
         for deferred in rows:
             mixed_rows = [row for row in rows if row is not deferred]
@@ -1525,8 +1530,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if price_early_prefill(
                     pure=pure, mixed=mixed, followup=followup, releases_in=release,
                     first_slack=first_slack, verify_slack=[row[2] for row in (*mixed_rows, deferred)],
-                    draining=len(s.waiting) == 1):
+                    draining=len(s.waiting) == 1 or advancing_late_queue):
                 quote = dict(pure_s=pure, mixed_s=mixed, next_verify_s=followup, slot_s=release)
+                if advancing_late_queue:
+                    quote["advancing_late_queue"] = True
                 choices.append((mixed + followup, -deferred[2][0], deferred[0], mixed_rows, quote))
         if not choices:
             return None
@@ -3559,6 +3566,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Priced Draft KV requires backed Draft supply and delivery history")
         self._backed_supply_kv_quotes = 0
         self._backed_supply_kv_vetoes = 0
+        self._price_backed_prefill_drain = is_enabled("CDB_AV_PRICE_BACKED_PREFILL_DRAIN")
+        if self._price_backed_prefill_drain and not (
+                self._price_backed_draft_kv and self._price_backed_draft_supply):
+            raise ValueError("Priced Prefill drain requires both delivery and KV supply estimates")
         if self._physical_only_admission and not self._target_verify_host_escape:
             raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
