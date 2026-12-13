@@ -196,3 +196,34 @@ def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, 
     assert record["blocks"] == plan["blocks"] and record["kv_valid_upto"] == 17
     assert not queue._draft_host and not store.snapshots
     assert commit["kv_valid_upto"] == 17
+
+
+
+def test_target_host_snapshot_extends_by_the_new_deficit_and_restores_both(monkeypatch):
+    runner, store = make_worker(monkeypatch)
+    store.capacity = 2
+    store.free["Target"] = {0, 1}
+    runner.requests["request"].block_ids = ([1, 2, 4],)
+    operation = "p2_trim_target_suffix_for_prefill"
+    payload = dict(request="request", serial=1, pages=[1, 2, 4], keep=2,
+                   host=dict(ticket=1, deficit=1, valid_inputs=47))
+    first = worker_rpc(runner, operation, payload)
+    assert first["host"] == dict(ticket=1, positions=[2], valid_inputs=47)
+    extension = dict(request="request", serial=2, pages=[1, 2], keep=1,
+                     host=dict(ticket=1, deficit=1, valid_inputs=32, previous=first["host"]))
+    with pytest.raises(ValueError, match="extension"):
+        stale = extension | {"host": extension["host"] | {"previous": first["host"] | {"positions": [3]}}}
+        worker_rpc(runner, operation, stale)
+    assert runner.requests["request"].block_ids == ([1, 2],)
+    assert store._transfer.call_count == 1
+    second = worker_rpc(runner, operation, extension)
+    assert second["released"] == [2] and second["host"] == dict(ticket=1, positions=[1, 2], valid_inputs=47)
+    assert worker_rpc(runner, operation, extension) == second
+    assert runner.requests["request"].block_ids == ([1],)
+    assert store._transfer.call_count == 2
+    assert store._transfer.call_args.args[1].block_ids.tolist() == [2]
+    args = dict(domain="Target", request="request", ticket=1, positions=[1, 2], destination=[2, 4])
+    assert worker_rpc(runner, "p2_restore_host_kv", args)["restored"]
+    assert store._transfer.call_args.args[1].block_ids.tolist() == [1, 0]
+    assert worker_rpc(runner, "p2_drop_host_kv", args) == {"dropped": True}
+    assert store.free["Target"] == {0, 1}

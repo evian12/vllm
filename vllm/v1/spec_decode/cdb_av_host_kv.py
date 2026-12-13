@@ -56,7 +56,7 @@ class HostKVPageStore:
         if handler.get_finished() != [(job, True)]:
             raise RuntimeError("CDB host KV transfer acknowledgement mismatch")
 
-    def save(self, domain, request, ticket, sources, first_position, deficit):
+    def save(self, domain, request, ticket, sources, first_position, deficit, *, previous_positions=None):
         """Save only pages requested for an actual same-domain deficit."""
         from vllm.v1.kv_offload.mediums import CPULoadStoreSpec, GPULoadStoreSpec
         from vllm.v1.spec_decode.cdb_av_kv_domains import validate_domain_block_ids
@@ -71,10 +71,19 @@ class HostKVPageStore:
         sources = tuple(sources)
         positions = tuple(range(first_position, first_position + len(sources)))
         previous = self.snapshots.get(key)
-        if previous is not None:
-            if previous.sources != sources or previous.positions != positions:
-                raise RuntimeError("Stale CDB host KV save")
-            return True
+        if previous_positions is None:
+            if previous is not None:
+                if previous.sources != sources or previous.positions != positions:
+                    raise RuntimeError("Stale CDB host KV save")
+                return True
+        else:
+            prior = tuple(previous_positions)
+            if domain != "Target" or previous is None or not prior or positions[-1] + 1 != prior[0]:
+                raise RuntimeError("Invalid CDB host KV extension")
+            if previous.positions == positions + prior and previous.sources[:len(sources)] == sources:
+                return True
+            if previous.positions != prior:
+                raise RuntimeError("Stale CDB host KV extension")
         if len(sources) > self.capacity:
             return False
         self._open(domain)
@@ -84,6 +93,10 @@ class HostKVPageStore:
         self.free[domain].difference_update(slots)
         self._transfer(self.handlers[domain].gpu_to_cpu_handler,
                        GPULoadStoreSpec(list(sources)), CPULoadStoreSpec(list(slots)))
+        if previous is not None:
+            sources += previous.sources
+            positions += previous.positions
+            slots += previous.slots
         self.snapshots[key] = HostSnapshot(sources, positions, slots)
         return True
 
@@ -130,3 +143,18 @@ def host_trim_metadata(host, block_size, keep, count):
         raise ValueError("Invalid CDB host KV trim")
     end = (valid + block_size - 1) // block_size
     return dict(ticket=ticket, positions=list(range(keep, end)), valid_inputs=valid)
+
+
+def merge_target_host_trim(current, previous, block_size):
+    """Describe an extended snapshot without resaving its existing suffix."""
+    if previous is None:
+        return current
+    prior = previous["positions"]
+    added = current["positions"]
+    if (previous["ticket"] != current["ticket"] or not prior
+            or added[-1] + 1 != prior[0]
+            or current["valid_inputs"] != prior[0] * block_size
+            or prior != list(range(prior[0], (previous["valid_inputs"] + block_size - 1) // block_size))):
+        raise ValueError("Invalid CDB Target host KV extension")
+    return dict(ticket=current["ticket"], positions=added + prior,
+                valid_inputs=previous["valid_inputs"])

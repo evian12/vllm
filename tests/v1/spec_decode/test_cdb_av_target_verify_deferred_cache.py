@@ -488,6 +488,8 @@ def test_physical_verify_can_fold_another_ready_donors_host_debt():
             assert pool.get_num_free_blocks() == 1
             return {"dropped": True}
         assert pool.get_num_free_blocks() == 0
+        if "host" in payload:
+            return {"declined": True, "serial": payload["serial"]}
         return trim(operation, payload)
 
     q.rpc.side_effect = acknowledge

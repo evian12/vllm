@@ -2266,7 +2266,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return released == sum(taken.values())
 
     def _release_target_suffix(self, rid, keep, owned, *, host_deficit=None, valid_inputs=None,
-                               verify_escape=False):
+                               verify_escape=False, extend_host=False):
         manager = self.s.kv_cache_manager
         self._prefill_trim_serial = getattr(self, "_prefill_trim_serial", 0) + 1
         ids = [b.block_id for b in owned]
@@ -2275,13 +2275,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             payload["verify_escape"] = True
         expected = dict(serial=self._prefill_trim_serial, request=rid, released=ids[keep:])
         if host_deficit is not None:
-            from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+            from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata, merge_target_host_trim
 
-            if rid in self._target_host:
-                raise RuntimeError("Target request already has a host KV suffix")
-            payload["host"] = dict(ticket=self._prefill_trim_serial, deficit=host_deficit,
-                                   valid_inputs=valid_inputs)
-            expected["host"] = host_trim_metadata(payload["host"], self.block_size, keep, len(ids))
+            previous = self._target_host.get(rid)
+            if (previous is not None) != extend_host:
+                raise RuntimeError("Target host KV ownership changed before trim")
+            ticket = self._prefill_trim_serial if previous is None else previous["ticket"]
+            payload["host"] = dict(ticket=ticket, deficit=host_deficit, valid_inputs=valid_inputs)
+            if extend_host:
+                payload["host"]["previous"] = previous
+            saved = host_trim_metadata(payload["host"], self.block_size, keep, len(ids))
+            expected["host"] = merge_target_host_trim(saved, previous, self.block_size)
         try:
             ack = self.rpc("trim_target_suffix_for_prefill", payload)
         except (TimeoutError, ConnectionError):
@@ -2463,12 +2467,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             rebuild = logical_end - keep*self.block_size
             if rebuild + cap > self.s.max_num_scheduled_tokens:
                 continue
-            if donor not in self._target_host and resident_end == logical_end:
-                if self._release_target_suffix(donor, keep, owned, host_deficit=missing,
-                                               valid_inputs=resident_end, verify_escape=True):
-                    peer.num_computed_tokens = keep*self.block_size
-                    self.ready[donor]["target_rebuild"] = rebuild
-                    return donor, missing, free, True
+            snapshot = self._target_host.get(donor)
+            can_extend = (physical_only and snapshot is not None
+                          and snapshot["valid_inputs"] == logical_end
+                          and resident_end == snapshot["positions"][0]*self.block_size)
+            host_candidate = can_extend or (snapshot is None and resident_end == logical_end)
+            if host_candidate and self._release_target_suffix(
+                    donor, keep, owned, host_deficit=missing, valid_inputs=resident_end,
+                    verify_escape=True, extend_host=can_extend):
+                peer.num_computed_tokens = keep*self.block_size
+                self.ready[donor]["target_rebuild"] = rebuild
+                if can_extend:
+                    logger.info("[CDB_TARGET_HOST_KV_EXTENDED] %s", json.dumps(dict(
+                        donor=donor, receiver=rid, pages=missing, window=self.window)))
+                return donor, missing, free, True
             # Fold known inputs into the donor's ordinary Verify when host
             # storage cannot fund this real shortage. Its candidates stay live.
             existing_debt = self.ready[donor].get("target_rebuild", 0)

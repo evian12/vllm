@@ -362,10 +362,12 @@ def trim_target_suffix_for_prefill(runner, payload):
         raise RuntimeError("Invalid Target Prefill suffix")
     ack = {"serial": operation, "request": rid, "released": expected[keep:]}
     if host is not None:
-        from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+        from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata, merge_target_host_trim
 
-        ack["host"] = host_trim_metadata(host, runner.kv_cache_config.kv_cache_groups[
-            0].kv_cache_spec.block_size, keep, len(expected))
+        block_size = runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        saved = host_trim_metadata(host, block_size, keep, len(expected))
+        previous = host.get("previous")
+        ack["host"] = merge_target_host_trim(saved, previous, block_size)
     last = getattr(runner, "_cdb_last_prefill_trim", None)
     if last == (payload, ack):
         return ack
@@ -382,10 +384,9 @@ def trim_target_suffix_for_prefill(runner, payload):
         from vllm.v1.spec_decode.cdb_av_host_kv import host_page_store
 
         store = host_page_store(runner)
-        host_ack = ack["host"]
         if store is None or not store.save(
-                "Target", rid, host_ack["ticket"], expected[keep:keep + len(host_ack["positions"])],
-                keep, host["deficit"]):
+                "Target", rid, saved["ticket"], expected[keep:keep + len(saved["positions"])],
+                keep, host["deficit"], previous_positions=None if previous is None else previous["positions"]):
             return {"declined": True, "serial": operation}
     torch.cuda.synchronize()
     if index is not None:
