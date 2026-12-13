@@ -4400,6 +4400,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
         s = self.s
         capacity = s.max_num_running_reqs
+        physical_only = getattr(self, "_physical_only_admission", False)
         budget = s.max_num_scheduled_tokens if token_budget is None else token_budget
         claims = {c.request_id: c for c in self._safe_kv_claims()}
         pin = self._live_progress_id(claims.values())
@@ -4428,9 +4429,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             claim = claims[rid]
             growth = max(0, (end + self.block_size - 1) // self.block_size - claim.target)
-            if not growth or (growth <= claim.max_target - claim.target and progress_after_growth(
+            within_claim = growth <= claim.max_target - claim.target
+            fits = not growth or (within_claim and (
+                growth <= free if physical_only else progress_after_growth(
                     free, draft_free, claims.values(), rid, target=growth,
-                    margin=self._kv_progress_margin(), progress=pin) is not None):
+                    margin=self._kv_progress_margin(), progress=pin) is not None))
+            if fits:
                 claims[rid] = replace(claim, target=claim.target + growth)
                 free -= growth
                 budget -= work

@@ -502,3 +502,17 @@ def test_physical_verify_can_fold_another_ready_donors_host_debt():
     assert donor.num_computed_tokens == 32 and not q._target_host
     assert q.ready["donor"] == {"tokens": [4, 5], "target_rebuild": 30}
     assert pool.get_num_free_blocks() == 1
+
+
+def test_physical_verify_batch_preview_matches_actual_free_page():
+    q, row, _, _, pool = make_queue()
+    q.s.max_model_len = 128
+    pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    assert q._durable_verify_batch(["row"], 64) == []
+
+    q._physical_only_admission = True
+    assert q._durable_verify_batch(["row"], 64) == ["row"]
+    assert pool.get_num_free_blocks() == 1 and not q.rpc.called
+    pool.get_new_blocks(1)
+    assert q._durable_verify_batch(["row"], 64) == []
+    assert not q.rpc.called
