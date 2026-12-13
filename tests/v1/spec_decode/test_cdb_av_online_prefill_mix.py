@@ -128,7 +128,7 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
 
 
 @pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "pending_verify", "no_kv",
-                                  "cheaper_peer", "late_peer", "terminal_peer", "progress_peer"])
+                                  "cheaper_peer", "late_peer", "terminal_peer", "progress_peer", "competing_peer"])
 def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypatch, case):
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
@@ -160,7 +160,7 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
     q._draft_deadline = NS(target_cycle_s=.025, target_s=.015, draft_step_s=.004, service={})
     q._mixed_prefill_budgets = ((.060, .020), (.100, .030), (.140, .040))
     q._mixed_prefill_cost = {(3, 0): (8, .020)} if case != "no_history" else {}
-    q._mixed_prefill_first = {rows[-1].request_id: (9.86, (.020,))} if case == "protect_output" else {}
+    q._mixed_prefill_first = {rows[-1].request_id: (9.86, .020, [])} if case == "protect_output" else {}
     q._mixed_prefill_awaiting_verify = {rows[-1].request_id} if case == "pending_verify" else set()
     q.target_refill_demand_allows = lambda: True
     q.leases, q.inflight, q.draft_wait = {}, {}, {}
@@ -171,7 +171,11 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
         peer = rows[0] if case == "progress_peer" else rows[1]
         q._draft_deadline.service[peer.request_id] = (3, 6, 3)
         if case == "late_peer":
-            q._mixed_prefill_first[peer.request_id] = (9.80, (.020,))
+            q._mixed_prefill_first[peer.request_id] = (9.80, .020, [])
+        if case == "competing_peer":
+            # 80ms of current slack covers the 45ms quote alone. At 20ms
+            # per token a fifth stream consumes the remaining headroom.
+            q._mixed_prefill_first[peer.request_id] = (9.94, .020, [(9.94, 5), (10., 8)])
         if case == "terminal_peer":
             peer.max_tokens = peer.num_output_tokens + 3
     q._durable_verify_batch = lambda ids, budget: list(ids)
@@ -187,3 +191,30 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
         deferred = rows[1] if case == "cheaper_peer" else rows[-1]
         assert deferred.request_id not in batch.scheduled_spec_decode_tokens
         assert q._mixed_prefill_quote["displaced"] == deferred.request_id
+
+
+@pytest.mark.parametrize("live,new_limit,expected_cost", [
+    (3, 101, 0.), (4, 101, .100), (4, 3, .010), (4, 1, 0.),
+])
+def test_mixed_delivery_uses_only_overlapping_continuation(live, new_limit, expected_cost):
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(max_num_running_reqs=4)
+    victim = NS(request_id="old", num_output_tokens=11, max_tokens=31)
+    q._mixed_prefill_first = {"old": (9.86, .020, [(9.90, 7), (9.98, 11)])}
+    slack, cost = q._mixed_delivery_slack(victim, NS(max_tokens=new_limit), 10., live)
+    assert cost == pytest.approx(expected_cost)
+    assert slack == pytest.approx(.060 - expected_cost)
+
+
+def test_mixed_delivery_never_spends_future_credit():
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s = NS(max_num_running_reqs=4)
+    victim = NS(request_id="old", num_output_tokens=11, max_tokens=31)
+    q._mixed_prefill_first = {"old": (9.75, .020, [(9.94, 7), (9.98, 11)])}
+    slack, cost = q._mixed_delivery_slack(victim, NS(max_tokens=101), 10., 4)
+    assert cost == 0.
+    assert slack == pytest.approx(-.050)

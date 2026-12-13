@@ -9,7 +9,7 @@ import os
 import json
 import time
 from vllm.logger import init_logger
-from collections import Counter
+from collections import Counter, deque
 import torch
 from vllm.v1.request import RequestStatus
 from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue, PersistentDraftSession
@@ -1213,6 +1213,28 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
 
+    def _mixed_delivery_slack(self, victim, head, now, live):
+        """Budget through the last delivery, using only completed Verify intervals."""
+        state = self._mixed_prefill_first.get(victim.request_id)
+        if state is None:
+            return float("inf"), 0.
+        first_at, budget, history = state
+        # The first token sets TTFT and contributes no TPOT interval.
+        slack = (victim.num_output_tokens - 1) * budget - (now - first_at)
+        if len(history) < 2:
+            return slack, 0.
+        start, old = history[0]
+        end, new = history[-1]
+        if new <= old or end <= start:
+            return slack, 0.
+        pace = (end - start) / (new - old)
+        remaining = victim.max_tokens - victim.num_output_tokens
+        # A full batch shares service with the new stream while both are live.
+        overlap = min(remaining, max(0, head.max_tokens - 1))
+        competing = overlap / live if live >= self.s.max_num_running_reqs else 0.
+        cost = max(0., pace * (remaining + competing) - remaining * budget)
+        return slack - cost, cost
+
     def _offer_earlier_mixed_prefill(self, selected, occupied, token_budget):
         s, history = self.s, self._draft_deadline
         if not s.waiting or history.target_cycle_s is None or history.target_s is None:
@@ -1242,6 +1264,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Keep the relative order of the retained rows. Only compare deferrals
         # within the original executable batch, without touching KV ownership.
         offers = []
+        live = sum(bool(req.num_output_tokens) for req in s.running)
         delay = history.target_cycle_s + max(history.target_s, profile[1])
         for rid in reversed(selected):
             victim, ready = s.requests[rid], self.ready[rid]
@@ -1252,21 +1275,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     or remaining <= proposed + 1
                     or now + history.target_cycle_s - ready["ready_at"] > self._online_ready_wait):
                 continue
-            first = self._mixed_prefill_first.get(rid)
-            slack = float("inf")
-            if first is not None:
-                first_at, possible = first
-                elapsed = now - first_at
-                slack = min(victim.num_output_tokens * tpot - elapsed for tpot in possible)
-                if slack < delay:
-                    continue
+            slack, cost = self._mixed_delivery_slack(victim, head, now, live)
+            if slack < delay:
+                continue
             expected = projected_tokens(history.service.get(rid), proposed, remaining)
             # With no history, protect up to the entire proposed output.
             tokens = expected if expected is not None else proposed + 1
-            offers.append((rid, tokens, slack))
+            offers.append((rid, tokens, slack, cost))
         if not offers or set(self._durable_verify_batch(selected, token_budget)) != set(selected):
             return ()
-        displaced, tokens, slack = min(offers, key=lambda row: (row[1], -row[2]))
+        displaced, tokens, slack, cost = min(offers, key=lambda row: (row[1], -row[2]))
         verify = tuple(rid for rid in selected if rid != displaced)
         if not self.online_prefill_fits(verify, occupied, token_budget, replacing_verify=True, earliest=0.):
             return ()
@@ -1274,7 +1292,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             head=head.request_id, displaced=displaced, verify=list(verify),
             age=age, predicted_now=soon, predicted_after=later, tier=tier,
             original_tail=selected[-1], eligible=len(offers), deferred_tokens=tokens,
-            slack=None if slack == float("inf") else slack, delay=delay)
+            slack=None if slack == float("inf") else slack, delay=delay,
+            projected_overrun=cost, live=live)
         return verify
 
     def _first_draft_fits(self, request, verify=(), *, first_target_pending=False,
@@ -3304,12 +3323,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         super().committed(req,drafts,generated)
         if getattr(self, "_mixed_prefill_budgets", ()) and drafts and generated:
             self._mixed_prefill_awaiting_verify.discard(req.request_id)
+            stream = self._mixed_prefill_first.get(req.request_id)
+            if stream is not None:
+                stream[2].append((time.monotonic(), req.num_output_tokens + len(generated)))
         if getattr(self, "_mixed_prefill_budgets", ()) and generated and not drafts and not req.num_output_tokens:
             now = time.monotonic()
             elapsed = time.time() - req.arrival_time
             possible = tuple(tpot for ttft, tpot in self._mixed_prefill_budgets if elapsed <= ttft)
             if possible:
-                self._mixed_prefill_first[req.request_id] = now, possible
+                samples = deque([(now, len(generated))], maxlen=self.max_k + 1)
+                self._mixed_prefill_first[req.request_id] = now, min(possible), samples
             sample = getattr(self, "_mixed_prefill_observation", None)
             if sample is not None and sample[0] == req.request_id:
                 _, shape, started = self.__dict__.pop("_mixed_prefill_observation")
