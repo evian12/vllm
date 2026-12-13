@@ -66,3 +66,17 @@ def test_unfinished_requests_retain_idle_backoff(monkeypatch, profile):
     monkeypatch.setenv("CDB_AV_DRAFT_PROGRESS_YIELD", "1")
     assert engine._process_engine_step() is False
     sleep.assert_called_once_with(0.001)
+
+
+def test_first_stream_trace_uses_first_token_output_with_initial_queue_event():
+    from vllm.v1.engine import EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+
+    queued = EngineCoreEvent.new_event(EngineCoreEventType.QUEUED)
+    resumed = EngineCoreEvent.new_event(EngineCoreEventType.SCHEDULED)
+    batch = EngineCoreOutputs(outputs=[
+        EngineCoreOutput(request_id="first", new_token_ids=[0], events=[queued]),
+        EngineCoreOutput(request_id="continued", new_token_ids=[9]),
+        EngineCoreOutput(request_id="resumed", new_token_ids=[1], events=[resumed]),
+        EngineCoreOutput(request_id="no_token", new_token_ids=[], events=[queued]),
+    ])
+    assert batch.first_stream_requests() == ("first",)

@@ -193,6 +193,16 @@ class EngineCoreOutputs(
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
 
+    def first_stream_requests(self) -> tuple[str, ...]:
+        """Find token-bearing outputs that still carry their initial queue event."""
+        return tuple(
+            row.request_id
+            for row in self.outputs
+            if row.new_token_ids and row.events and any(
+                event.type is EngineCoreEventType.QUEUED for event in row.events
+            )
+        )
+
 
 class EngineCoreRequestType(enum.Enum):
     """
