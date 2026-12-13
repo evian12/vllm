@@ -125,3 +125,49 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert rows[-1].request_id in batch.scheduled_spec_decode_tokens
     assert len(batch.scheduled_spec_decode_tokens) == (3 if should_mix else 4)
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
+
+
+@pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "no_kv"])
+def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.)
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
+                                 max_num_batched_tokens=64, max_model_len=512, skip_tokenizer_init=True)
+    rows = create_requests(num_requests=4, num_tokens=8, max_tokens=64)
+    for request in rows:
+        request.append_output_token_ids([42] * 8)
+        request.num_computed_tokens = 15
+        request.spec_token_ids = [2, 3]
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+    head, = create_requests(num_requests=1, num_tokens=16, max_tokens=64, req_ids=["head"])
+    head.arrival_time = 9.91 if case == "no_crossing" else 9.93
+    scheduler.add_request(head)
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.s, q.window = scheduler, 1
+    q.online_phase_enabled = q._online_mix_waiting_prefill = q._joint_reclaim_batch = True
+    q._kv_reservation_policy = "domain_refill"
+    q._online_prefill_wait, q._online_ready_wait = .1, .05
+    q._kv_progress_request_id = rows[0].request_id
+    q._safe_kv_order = lambda: {row.request_id: index for index, row in enumerate(rows)}
+    q._draft_deadline = NS(target_cycle_s=.025, target_s=.015, draft_step_s=.004)
+    q._mixed_prefill_budgets = ((.060, .020), (.100, .030), (.140, .040))
+    q._mixed_prefill_cost = {(3, 0): (8, .020)} if case != "no_history" else {}
+    q._mixed_prefill_first = {rows[-1].request_id: (9.86, (.020,))} if case == "protect_output" else {}
+    q.target_refill_demand_allows = lambda: True
+    q.leases, q.inflight, q.draft_wait = {}, {}, {}
+    q.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 9.99} for r in rows}
+    q._durable_verify_batch = lambda ids, budget: list(ids)
+    q.target_allocation_fits_kv = Mock(side_effect=lambda req, *a, **kw: req is not head or case != "no_kv")
+    scheduler._cdb_p2 = q
+    batch = scheduler.schedule()
+    assert len(batch.num_scheduled_tokens) == 4
+    assert rows[0].request_id in batch.scheduled_spec_decode_tokens
+    assert len(batch.scheduled_spec_decode_tokens) == (3 if case == "crossing" else 4)
+    assert (head.request_id in batch.num_scheduled_tokens) is (case == "crossing")
