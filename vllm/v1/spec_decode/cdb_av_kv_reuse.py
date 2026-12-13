@@ -1238,6 +1238,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         victim = s.requests[displaced]
         ready = self.ready[displaced]
         if (displaced == getattr(self, "_kv_progress_request_id", None)
+                or displaced in self._mixed_prefill_awaiting_verify
                 or victim.max_tokens - victim.num_output_tokens <= len(ready["tokens"]) + 1
                 or now + history.target_cycle_s - ready["ready_at"] > self._online_ready_wait):
             return False
@@ -2758,6 +2759,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._mixed_prefill_budgets = limits
             self._mixed_prefill_cost = {}
             self._mixed_prefill_first = {}
+            self._mixed_prefill_awaiting_verify = set()
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
         self._joint_draft_boundary_shadow = is_enabled("CDB_AV_JOINT_DRAFT_BOUNDARY_SHADOW")
@@ -3139,6 +3141,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     self._draft_deadline.forget(rid)
                     if getattr(self, "_mixed_prefill_budgets", ()):
                         self._mixed_prefill_first.pop(rid, None)
+                        self._mixed_prefill_awaiting_verify.discard(rid)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
                 rid for rid in tuple(self._joint_prefill_deferred) if rid not in self.s.requests)
@@ -3200,6 +3203,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     shape = len(verify), (tokens[head] - 1) // 64
                     self._mixed_prefill_observation = head, shape, time.monotonic()
                     if quote and quote["head"] == head and set(quote["verify"]) == set(verify):
+                        self._mixed_prefill_awaiting_verify.add(quote["displaced"])
                         logger.info("[CDB_MIXED_PREFILL_DEADLINE_EXECUTED] %s", json.dumps(quote))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
@@ -3277,6 +3281,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if getattr(self, "_mixed_prefill_budgets", ()) and drafts and generated:
+            self._mixed_prefill_awaiting_verify.discard(req.request_id)
         if getattr(self, "_mixed_prefill_budgets", ()) and generated and not drafts and not req.num_output_tokens:
             now = time.monotonic()
             elapsed = time.time() - req.arrival_time

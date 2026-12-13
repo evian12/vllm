@@ -127,7 +127,7 @@ def test_full_verify_batch_cedes_row_only_with_both_complete_reservations(
     assert [req.req_id for req in batch.scheduled_new_reqs] == (["fresh"] if should_mix else [])
 
 
-@pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "no_kv"])
+@pytest.mark.parametrize("case", ["crossing", "no_history", "no_crossing", "protect_output", "pending_verify", "no_kv"])
 def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypatch, case):
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
@@ -160,6 +160,7 @@ def test_deadline_mixed_prefill_reuses_the_fourth_target_row(tmp_path, monkeypat
     q._mixed_prefill_budgets = ((.060, .020), (.100, .030), (.140, .040))
     q._mixed_prefill_cost = {(3, 0): (8, .020)} if case != "no_history" else {}
     q._mixed_prefill_first = {rows[-1].request_id: (9.86, (.020,))} if case == "protect_output" else {}
+    q._mixed_prefill_awaiting_verify = {rows[-1].request_id} if case == "pending_verify" else set()
     q.target_refill_demand_allows = lambda: True
     q.leases, q.inflight, q.draft_wait = {}, {}, {}
     q.ready = {r.request_id: {"tokens": [2, 3], "ready_at": 9.99} for r in rows}
