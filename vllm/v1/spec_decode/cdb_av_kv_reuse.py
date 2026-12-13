@@ -1237,6 +1237,27 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
 
+    def _retention_margin(self, key, now, output, pure, delay):
+        """Protect a tier only if this batch choice changes its predicted outcome."""
+        first, first_budget, samples = self._mixed_prefill_first[key]
+        start, old = samples[0]
+        end, new = samples[-1]
+        limit = self.s.requests[key].max_tokens
+        left = max(0., limit - new - output)
+        # The common tail has the same observed service in both orders.
+        # No credit for future reordering or a return to the fastest window.
+        finish = now - first + pure + left * (end - start) / (new - old)
+        for _, budget in self._mixed_prefill_budgets:
+            if budget < first_budget:
+                continue
+            slack = (limit - 1) * budget - finish
+            if slack < 0:
+                continue
+            if slack < delay:
+                return budget, slack
+            break
+        return None
+
     def _retain_delivery_batch(self, selected, token_budget):
         """Compare a full Verify with an overdue mixed Prefill on live work."""
         if not getattr(self, "_best_delivery_pace", None):
@@ -1267,21 +1288,20 @@ class ReuseDraftQueue(PersistentDraftQueue):
             expected.append(quote[0])
             if key not in self._best_delivery_pace or (previous == rid and key in served):
                 continue
-            opportunity = self._delivery_opportunity(key, now, True, quote, cycle)
-            if not opportunity:
-                continue
             delay = cycle if key == selected[-1] else max(0., mixed - pure)
-            if delay > 0 and opportunity["slack"] < delay:
-                risks.append((opportunity["budget"], -opportunity["slack"], key, delay))
+            margin = self._retention_margin(key, now, quote[0], pure, delay)
+            if margin is not None:
+                tier, slack = margin
+                risks.append((tier, slack, key, delay))
         if not risks:
             return False
         pure_rate = sum(expected) / pure
         mixed_rate = (sum(expected[:-1]) + 1) / mixed
         if pure_rate <= mixed_rate or set(self._durable_verify_batch(selected, token_budget)) != set(selected):
             return False
-        tier, overrun, owner, delay = min(risks)
+        tier, slack, owner, delay = min(risks)
         self._retained_verify = dict(head=rid, owner=owner, verify=list(selected),
-                                     tier=tier, slack=-overrun, predicted_delay=delay,
+                                     tier=tier, slack=slack, predicted_delay=delay, pure_s=pure,
                                      pure_rate=pure_rate, mixed_rate=mixed_rate,
                                      age=age, mixed_s=mixed, window=self.window)
         return True
@@ -2731,14 +2751,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         slack = (request.max_tokens - 1) * budget - (now - first) - tail
         return output, slack, interval, now - end
 
+    def _new_delivery_cost(self, first_ttft):
+        return dict(recent=deque(maxlen=self.max_k), seconds=[0.] * 5,
+                    count=0, output=0, peers=0, missed=0, first_ttft=first_ttft)
+
     def _observe_delivery_cost(self, rid, last, record, now, output):
         """Split a real inter-commit interval at Prepare ACK, READY and Target dispatch."""
         ack = self._delivery_ack.pop(rid, None)
         state = self._delivery_cost.get(rid)
         if state is None:
-            state = self._delivery_cost[rid] = dict(
-                recent=deque(maxlen=self.max_k), seconds=[0.] * 5,
-                count=0, output=0, peers=0, missed=0)
+            state = self._delivery_cost[rid] = self._new_delivery_cost(None)
         if ack is None or not record:
             state["missed"] += 1
             return
@@ -3544,7 +3566,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                             logger.info("[CDB_DELIVERY_DOMAINS] %s", json.dumps(dict(
                                 id=rid, seconds=cost["seconds"], intervals=cost["count"],
                                 output=cost["output"], missed=cost["missed"],
-                                peer_targets=cost["peers"])))
+                                peer_targets=cost["peers"], first_ttft=cost["first_ttft"])))
                         self._first_delivery_moves.pop(rid, None)
                         self._continuation_draft.pop(rid, None)
                         self._best_delivery_pace.pop(rid, None)
@@ -3718,6 +3740,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if possible:
                 samples = deque([(now, len(generated))], maxlen=self.max_k + 1)
                 self._mixed_prefill_first[req.request_id] = now, min(possible), samples
+                self._delivery_cost[req.request_id] = self._new_delivery_cost(elapsed)
             sample = getattr(self, "_mixed_prefill_observation", None)
             if sample is not None and sample[0] == req.request_id:
                 _, shape, started = self.__dict__.pop("_mixed_prefill_observation")

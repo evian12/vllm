@@ -437,8 +437,11 @@ def test_retention_prices_overdue_prefill_against_actual_verify(monkeypatch, cas
     q._mixed_prefill_cost = {(3, 0): (3 if case == "no_profile" else 4, .025)}
     q._retained_for = ("fresh", {owner}) if case == "already_served" else (None, set())
     q._continuation_quote = lambda key, *_: None if case == "no_quote" else (3., .01, .03, .02)
-    q._delivery_opportunity = lambda *args: None if case == "no_risk" else dict(
-        budget=.02, slack=.02 if case in ("ample_slack", "tail") else .003)
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    # 28 delivered, 3 now, 20 more at 18 ms/token. Four Verify cost 20 ms.
+    age = {"no_risk": 1.1, "ample_slack": .600, "tail": .600}.get(case, .617)
+    q.s.requests = {owner: NS(max_tokens=51)}
+    q._mixed_prefill_first = {owner: (10.-age, .020, [(9.65, 12), (9.938, 28)])}
     q._durable_verify_batch = lambda selected, budget: selected[:-1] if case == "kv" else selected
     chosen = q._retain_delivery_batch(ids, 64)
     assert chosen == (case in ("retain", "tail", "not_dispatched", "stale"))
@@ -521,3 +524,31 @@ def test_queue_credit_cannot_subtract_worker_compute_from_deadline():
     result = q._delivery_opportunity("x", 10., True, (3., 0., .036, .112), .04)
     assert result["budget"] == .020
     assert result["optimistic"] == pytest.approx(.02)
+
+
+@pytest.mark.parametrize("age,first,delay,expected", [
+    (.617, .020, .005, .020),  # A small change decides the strict tier.
+    (.617, .030, .005, None),  # Already missed the strict first token.
+    (.615, .020, .004, None),  # Both choices meet the same tier.
+    (.621, .020, .005, None),  # Both miss, even if barely.
+    (1.028, .020, .005, None),  # More than 400 ms behind, no optimistic credit.
+    (1.117, .020, .005, .030),  # The medium tier can still be saved.
+    (1.117, .040, .005, None),
+    (1.617, .020, .005, .040),
+    (1.621, .020, .040, None),
+    (.617, .020, 0., None),
+])
+def test_retention_depends_on_actual_batch_time(age, first, delay, expected):
+    from types import SimpleNamespace as NS
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q._mixed_prefill_budgets = ((.06, .020), (.09, .030), (.12, .040))
+    q._mixed_prefill_first = {"x": (10.-age, first, [(9.65, 12), (9.938, 28)])}
+    q.s = NS(requests={"x": NS(max_tokens=51)})
+    margin = q._retention_margin("x", 10., 3., .020, delay)
+    if expected is None:
+        assert margin is None
+    else:
+        tier, slack = margin
+        assert tier == expected and slack == pytest.approx(.003)
+        assert 0 <= slack < delay
