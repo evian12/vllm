@@ -186,3 +186,81 @@ def test_target_compositions_require_observed_costs_for_the_full_horizon():
     assert price_target_compositions(
         costs, (4,)*4, (200, 200), feasible=(0, 1, 2), baseline=1, gap=.004,
         verify_slack=((.050,),)*4, prefill_slack=((.050,),)*2) is None
+
+
+def test_early_prefill_requires_measured_gain_and_preserves_all_verify_tiers():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import price_early_prefill
+
+    quote = dict(pure=.025, mixed=.075, followup=.023, releases_in=1.0,
+                 first_slack=(.15, .35, .85), verify_slack=[(.2, .3, .4)] * 4,
+                 draining=False)
+    assert price_early_prefill(**quote)
+    assert not price_early_prefill(**(quote | dict(releases_in=.04)))
+    tier_lost = [(.01, .06, .13), *quote["verify_slack"][1:]]
+    assert not price_early_prefill(**(quote | dict(verify_slack=tier_lost)))
+    deferred_lost = [*quote["verify_slack"][:-1], (.01, .09, .14)]
+    assert not price_early_prefill(**(quote | dict(verify_slack=deferred_lost)))
+    missed = dict(first_slack=(-.9, -.8, -.7))
+    assert not price_early_prefill(**(quote | missed))
+    assert price_early_prefill(**(quote | missed | dict(draining=True)))
+
+
+def test_ordinary_mix_requires_enough_nearby_settled_samples():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetCompositionCosts
+
+    costs = TargetCompositionCosts()
+    for _ in range(3):
+        costs.observe(3, 1, 18, 500, .070)
+    assert costs.estimate_ordinary_mix((5, 5, 5), 500) is None
+    costs.observe(3, 1, 15, 500, .080)
+    assert costs.estimate_ordinary_mix((5, 5, 5), 500) == .080
+    assert costs.estimate_ordinary_mix((5, 5, 5), 630) is None
+    assert costs.estimate_ordinary_mix((6, 6, 5), 500) == .080
+
+
+def test_physical_prefill_prices_one_row_with_current_pages(monkeypatch):
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetCompositionCosts
+
+    monkeypatch.setattr(cdb_av_kv_reuse.time, "monotonic", lambda: 100.)
+    monkeypatch.setattr(cdb_av_kv_reuse.time, "time", lambda: 200.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = 16
+    head = SimpleNamespace(request_id="head", status=RequestStatus.WAITING, num_prompt_tokens=512,
+                           num_computed_tokens=0, num_output_tokens=0, max_tokens=2048,
+                           arrival_time=198., has_encoder_inputs=False, lora_request=None)
+    running = [
+        SimpleNamespace(request_id=rid, num_tokens=400, num_computed_tokens=399,
+                        num_output_tokens=200, max_tokens=2048)
+        for rid in "abcd"
+    ]
+    free = 36
+    manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: free),
+        get_block_ids=lambda _: (range(25),),
+    )
+
+    class Waiting(list):
+        def peek_request(self):
+            return self[0]
+
+    q.s = SimpleNamespace(running=running, requests={r.request_id: r for r in running},
+                          waiting=Waiting([head, object()]), kv_cache_manager=manager,
+                          scheduler_config=SimpleNamespace(long_prefill_token_threshold=1024))
+    q._model_domain_pool = SimpleNamespace(get_num_free_blocks=lambda: 32)
+    q.ready = {rid: dict(tokens=list(range(8))) for rid in "abcd"}
+    q.target_rebuild_inputs = lambda *_: 0
+    q._composition_ttft, q._composition_tpot = 7., .02
+    q._simple_stream = dict.fromkeys("abcd", (98., 200))
+    q._draft_deadline = DraftDeadline("shadow", .04, objective="joint")
+    q._draft_deadline.target_cycle_s = .07
+    q._draft_deadline.service = dict.fromkeys("abcd", (10, 80, 80))
+    q._composition_costs = TargetCompositionCosts()
+    for _ in range(4):
+        q._composition_costs.observe(4, 0, 36, 0, .025)
+        q._composition_costs.observe(3, 1, 27, 512, .075)
+        q._composition_costs.observe(1, 0, 9, 0, .023)
+
+    assert q._price_physical_early_prefill(tuple("abcd"), 1024) == tuple("bcd")
+    assert q._physical_prefill_quote[:3] == ("head", tuple("bcd"), "a")
+    free = 35
+    assert q._price_physical_early_prefill(tuple("abcd"), 1024) is None

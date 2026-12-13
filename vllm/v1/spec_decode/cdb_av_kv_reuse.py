@@ -1245,6 +1245,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 or any(req.request_id not in self.ready and req.request_id not in occupied
                        for req in s.running)):
             return None
+        if getattr(self, "_physical_only_admission", False):
+            return self._price_physical_early_prefill(verify, token_budget)
         from dataclasses import replace
         from itertools import islice
         from vllm.v1.spec_decode.cdb_av_draft_deadline import price_target_compositions
@@ -1345,6 +1347,79 @@ class ReuseDraftQueue(PersistentDraftQueue):
         logger.info("[CDB_TARGET_COMPOSITION] %s", json.dumps(dict(
             window=self.window, old_prefill=baseline, prefill=selected, verify=planned,
             first=[req.request_id for req in first[:selected]])))
+        return planned
+
+    def _price_physical_early_prefill(self, verify, token_budget):
+        """Offer one queued prompt when its measured gain pays for the delayed Verify."""
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import price_early_prefill, projected_tokens
+
+        s = self.s
+        history = self._draft_deadline
+        cycle = history.target_cycle_s
+        if cycle is None or len(s.running) != len(verify):
+            return None
+        head = s.waiting.peek_request()
+        prompt = head.num_prompt_tokens
+        if (prompt > (s.scheduler_config.long_prefill_token_threshold or token_budget)
+                or not self.physical_idle_prefill_fits(head, 0, prompt)):
+            return None
+
+        manager = s.kv_cache_manager
+        block = self.block_size
+        growth = (prompt + block - 1) // block
+        now = time.monotonic()
+        ttft = head.arrival_time - time.time()
+        rows = []
+        for rid in verify:
+            request = s.requests[rid]
+            record = self.ready[rid]
+            stream = self._simple_stream.get(rid)
+            count = len(record["tokens"])
+            service = history.service.get(rid)
+            remaining = request.max_tokens - request.num_output_tokens
+            if (stream is None or service is None or self.target_rebuild_inputs(rid, record)
+                    or request.num_computed_tokens != request.num_tokens - 1):
+                return None
+            expected = projected_tokens(service, count, remaining)
+            if expected is None:
+                return None
+            work = count + 1
+            pages = (request.num_computed_tokens + work + block - 1) // block
+            growth += max(0, pages - len(manager.get_block_ids(rid)[0]))
+            started, delivered = stream
+            slack = tuple(started - now + factor * self._composition_tpot * (delivered + expected)
+                          for factor in (1., 1.5, 2.))
+            rows.append((rid, work, slack, remaining * cycle / expected))
+        if growth > manager.block_pool.get_num_free_blocks():
+            return None
+
+        costs = self._composition_costs
+        pure = costs.estimate(tuple(work for _, work, _, _ in rows), ())
+        if pure is None:
+            return None
+        release = min(finish for _, _, _, finish in rows)
+        first_slack = tuple(ttft + self._composition_ttft * factor for factor in (1., 1.5, 2.))
+        choices = []
+        for deferred in rows:
+            mixed_rows = [row for row in rows if row is not deferred]
+            work = tuple(row[1] for row in mixed_rows)
+            if sum(work) + prompt > token_budget:
+                continue
+            mixed = costs.estimate_ordinary_mix(work, prompt)
+            followup = costs.estimate((deferred[1],), ())
+            if mixed is None or followup is None:
+                continue
+            if price_early_prefill(
+                    pure=pure, mixed=mixed, followup=followup, releases_in=release,
+                    first_slack=first_slack, verify_slack=[row[2] for row in (*mixed_rows, deferred)],
+                    draining=len(s.waiting) == 1):
+                quote = dict(pure_s=pure, mixed_s=mixed, next_verify_s=followup, slot_s=release)
+                choices.append((mixed + followup, -deferred[2][0], deferred[0], mixed_rows, quote))
+        if not choices:
+            return None
+        _, _, deferred_id, chosen, quote = min(choices)
+        planned = tuple(row[0] for row in chosen)
+        self._physical_prefill_quote = head.request_id, planned, deferred_id, quote
         return planned
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
@@ -3059,6 +3134,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             margin=self._kv_progress_margin()) is not None
 
     def begin_target_schedule(self, token_budget=None):
+        self.__dict__.pop("_physical_prefill_quote", None)
         if self.safe_kv_enabled:
             # The resource proof must have a scheduling opportunity. Preserve
             # original request order among feasible finishers; blocked requests
@@ -3287,6 +3363,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise ValueError("Target composition requires online two-domain delivery history")
             self._composition_costs = TargetCompositionCosts()
             self._composition_ttft = online_wait_seconds("CDB_AV_TARGET_COMPOSITION_TTFT_MS", 0)
+            if is_enabled("CDB_AV_PHYSICAL_ONLY_ADMISSION"):
+                self._composition_tpot = online_wait_seconds("CDB_AV_TARGET_COMPOSITION_TPOT_MS", 0)
         if self._simple_carry:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
@@ -3976,6 +4054,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self.__dict__.pop("_priced_draft_episode", None)
             self.__dict__.pop("_prefill_draft_priority", None)
         super().before_target(output)
+        verify = output.scheduled_spec_decode_tokens
+        followup = self.__dict__.pop("_physical_prefill_followup", None)
+        if followup is not None:
+            head, deferred, started = followup
+            logger.info("[CDB_PHYSICAL_PREFILL_VERIFY_FOLLOWUP] %s", json.dumps(dict(
+                id=head, deferred=deferred, matched=deferred in verify, verify_rows=len(verify),
+                elapsed_s=(time.monotonic_ns() - started) / 1e9)))
+        quote = self.__dict__.pop("_physical_prefill_quote", None)
+        if quote is not None:
+            head, planned, deferred, cost = quote
+            if set(planned) == verify.keys() and output.num_scheduled_tokens.keys() - verify.keys() == {head}:
+                started = time.monotonic_ns()
+                self._physical_prefill_followup = head, deferred, started
+                logger.info("[CDB_PHYSICAL_PRICED_PREFILL] %s", json.dumps(dict(
+                    id=head, verify=planned, deferred=deferred, at_ns=started, **cost)))
         if getattr(self, "_skip_repeat_empty_target", False):
             self._remember_empty_target(output)
         boundary = self.__dict__.pop("_draft_delivery_boundary", None)
@@ -4021,8 +4114,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             prefill = tuple(tokens.keys()-output.scheduled_spec_decode_tokens.keys())
             self.__dict__.pop("_target_batch_observation", None)
             ordered = getattr(self, "_two_target_order_pricing", False)
-            if (verify or ((ordered or composition) and prefill)) and len(prefill) <= (2 if composition else 1) and all(
-                    not self.s.requests[r].num_output_tokens for r in prefill):
+            physical_mix = composition and getattr(self, "_physical_only_admission", False)
+            if ((verify or ((ordered or composition) and prefill))
+                    and len(prefill) <= (2 if composition else 1)
+                    and all(not self.s.requests[r].num_output_tokens for r in prefill)
+                    and (not physical_mix or all(
+                        tokens[r] == len(output.scheduled_spec_decode_tokens[r]) + 1 for r in verify))):
                 self._target_batch_observation = TargetBatchObservation(
                     verify, prefill, sum(tokens[r] for r in verify),
                     sum(tokens[r] for r in prefill), time.monotonic())
@@ -4688,6 +4785,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return planned
 
     def online_continue_target(self):
+        followup = getattr(self, "_physical_prefill_followup", None)
+        if followup is not None:
+            _, deferred, _ = followup
+            if deferred in self.ready and self._durable_verify_batch(
+                    (deferred,), self.s.max_num_scheduled_tokens):
+                return True
         if getattr(self, "_simple_carry", False) and self.carry:
             return self._simple_target_due(self.ready, time.monotonic()) is not None
         joint = getattr(self, "_joint_reclaim_batch", False)

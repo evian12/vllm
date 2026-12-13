@@ -192,6 +192,35 @@ class TargetCompositionCosts:
         return sample[1] if sample and sample[0] >= 4 else None
 
 
+    def estimate_ordinary_mix(self, verify, prompt):
+        """Use settled no-rebuild samples from the same prompt-length band."""
+        shape = self.shape(verify, (prompt,))
+        profile = self.profiles.get(shape)
+        if profile and profile[0] >= 4:
+            return profile[1]
+        rows, _, verify_band, prompt_band = shape
+        nearby = [(count, seconds) for (v, p, work, size), (count, seconds)
+                  in self.profiles.items()
+                  if (v, p, size) == (rows, 1, prompt_band) and abs(work - verify_band) <= 1]
+        return max(seconds for _, seconds in nearby) if sum(n for n, _ in nearby) >= 4 else None
+
+
+def price_early_prefill(*, pure, mixed, followup, releases_in, first_slack, verify_slack,
+                        draining):
+    """Compare first-token gain with postponing the final Verify of a full batch."""
+    end = mixed + followup
+    if releases_in <= end - pure:
+        return False
+    earliest_normal_prefill = releases_in + mixed
+    if not draining and not any(mixed <= slack < earliest_normal_prefill
+                                for slack in first_slack):
+        return False
+    delays = (mixed,) * (len(verify_slack) - 1) + (end,)
+    return not any(pure <= slack < delay
+                   for delay, thresholds in zip(delays, verify_slack, strict=True)
+                   for slack in thresholds)
+
+
 def price_target_compositions(cost, verify, prefill, *, feasible, baseline, gap,
                               verify_slack, prefill_slack):
     """Compare two Target batches that complete the same known work."""
