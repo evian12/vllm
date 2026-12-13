@@ -181,3 +181,19 @@ def test_physical_prefill_pressure_preserves_resident_supply_until_slot_opens(mo
     q.ready["new"] = {}
     assert not q.target_refill_demand_allows()
     assert not q.fund_target_prefill(head, 5, {})
+
+
+def test_sustained_physical_pressure_keeps_the_closest_known_completion(monkeypatch):
+    q = make_queue(monkeypatch)
+    q.window = 1
+    q._physical_only_admission = q._physical_refill_pressure = True
+    q._safe_kv_claims = Mock(side_effect=AssertionError("future claims consulted"))
+    first = NS(request_id="a", num_output_tokens=5, max_tokens=100, is_finished=lambda: False)
+    second = NS(request_id="b", num_output_tokens=90, max_tokens=100, is_finished=lambda: False)
+    q.s.running = [first, second]
+    assert list(q._safe_kv_order()) == ["b", "a"]
+    first.num_output_tokens = 99
+    assert list(q._safe_kv_order()) == ["b", "a"]
+    q.s.running.remove(second)
+    assert list(q._safe_kv_order()) == ["a"]
+    assert q._kv_progress_request_id == "a"

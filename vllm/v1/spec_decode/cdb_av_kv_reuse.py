@@ -1858,6 +1858,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _safe_kv_order(self):
         if getattr(self, "_physical_only_admission", False):
             progress = getattr(self, "_kv_progress_request_id", None)
+            if getattr(self, "_physical_refill_pressure", False):
+                continuing = [req for req in self.s.running
+                              if req.num_output_tokens and not req.is_finished()]
+                if not any(req.request_id == progress for req in continuing):
+                    next_finish = min(continuing, default=None, key=lambda req: (
+                        req.max_tokens - req.num_output_tokens, req.request_id))
+                    progress = next_finish.request_id if next_finish is not None else None
+                    if progress is not None:
+                        logger.info("[CDB_PHYSICAL_PROGRESS_OWNER] %s", json.dumps(dict(
+                            id=progress, remaining=next_finish.max_tokens-next_finish.num_output_tokens,
+                            window=self.window)))
             self._kv_progress_request_id = progress
             running = sorted(self.s.running, key=lambda req: req.request_id != progress)
             return {req.request_id: i for i, req in enumerate(running)}
