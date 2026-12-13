@@ -3,6 +3,7 @@
 
 from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,12 +15,13 @@ from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
 from vllm.v1.spec_decode.cdb_av_persistent import worker_rpc
 
 
-def ready_pair(monkeypatch):
-    prefix = list(range(25))
+def ready_pair(monkeypatch, prefix_length=25):
+    prefix = list(range(prefix_length))
     tokens = list(range(30, 38))
     fingerprint = token_fingerprint(prefix)
     pool = DraftDomainBlockPool(24, False, 16)
-    pages = pool.get_new_blocks(2)
+    valid_inputs = len(prefix) + len(tokens) - 1
+    pages = pool.get_new_blocks((valid_inputs + 15) // 16)
     initial_free = pool.get_num_free_blocks()
 
     worker = ReuseDraftSession.__new__(ReuseDraftSession)
@@ -221,3 +223,48 @@ def test_physical_ready_can_donate_again_after_new_shortage(monkeypatch):
     assert sync == ["test", "test"] and all(page.ref_cnt == 1 for page in used)
     assert worker.cached["r"]["tokens"] == queue.ready["r"]["tokens"] == tokens
     assert worker.cached["r"]["blocks"] == [] and queue.cached_leases["r"] == []
+
+
+
+@pytest.mark.parametrize("decline", [False, True])
+def test_physical_ready_save_keeps_only_confirmed_draft_inputs(monkeypatch, decline):
+    from vllm.v1.spec_decode.cdb_av_host_kv import HostKVPageStore
+
+    queue, worker, runner, pages, prefix, tokens, sync = ready_pair(monkeypatch, prefix_length=33)
+    queue._physical_only_admission = queue._host_draft_cached = True
+    queue._draft_host = {}
+    store = HostKVPageStore.__new__(HostKVPageStore)
+    store.capacity, store.layout = 2, {"num_blocks": 24}
+    store.handlers = {"Draft": SimpleNamespace(
+        gpu_to_cpu_handler=object(), cpu_to_gpu_handler=object())}
+    store.free = {"Draft": set() if decline else {0, 1}}
+    store.snapshots = {}
+    store._transfer = Mock()
+    runner._cdb_host_page_store = store
+
+    free = queue.draft_pool.get_num_free_blocks()
+    ack = queue.trim_ready_draft_pages("r", 1, free + 2)
+    assert sync == ["test"]
+    assert ack["valid_inputs"] == 16
+    assert queue.draft_pool.get_num_free_blocks() == free + 2
+    assert worker.cached["r"]["tokens"] == tokens
+    if decline:
+        assert "host" not in ack and not queue._draft_host and not store._transfer.called
+        return
+
+    assert ack["host"] == dict(ticket=1, positions=[1, 2], valid_inputs=len(prefix))
+    assert store._transfer.call_args.args[1].block_ids.tolist() == [p.block_id for p in pages[1:]]
+    queue.inflight["r"] = {**queue.ready.pop("r"), "old_prefix": prefix}
+    sampled = [tokens[0], 90]
+    req = SimpleNamespace(request_id="r", is_finished=lambda: False,
+                          sampling_params=SimpleNamespace(extra_args={}))
+    queue.committed(req, tokens, sampled)
+    runner.requests["r"] = SimpleNamespace(prompt_token_ids=prefix[:-1],
+                                          output_token_ids=[prefix[-1], *sampled])
+    leases = pages[:1] + queue.draft_pool.get_new_blocks(2)
+    plan = dict(req_id="r", prefix=prefix+sampled, blocks=[b.block_id for b in leases],
+                commit=queue.commits["r"])
+    assert queue._restore_draft_host_for_plan(plan, 16) == len(prefix)
+    assert not queue._draft_host and not store.snapshots
+    assert worker.cached["r"]["kv_valid_upto"] == len(prefix)
+    assert worker.cached["r"]["tokens"] == tokens

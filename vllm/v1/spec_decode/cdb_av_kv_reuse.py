@@ -3540,6 +3540,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             pages = (self.leases if fresh else self.cached_leases).get(did)
             if (not pages or did not in owners or req is None or req.is_finished()
                     or (not fresh and did in self.leases) or did in self.inflight
+                    or (physical_only and did in getattr(self, "_draft_host", {}))
                     or did == pin or ('kv_valid_upto' in row and not physical_only)
                     or any(b.ref_cnt != 1 or b.is_null for b in pages)):
                 continue
@@ -3772,7 +3773,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         holdings = self.leases if fresh else self.cached_leases
         blocks = holdings.get(rid)
         physical_only = getattr(self, "_physical_only_admission", False)
-        if (ready is None or not blocks
+        if (ready is None or not blocks or (physical_only and rid in getattr(self, "_draft_host", {}))
                 or ('kv_valid_upto' in ready and (not physical_only or fresh))
                 or type(keep) is not int or not 0 <= keep < len(blocks)):
             return None
@@ -3810,7 +3811,27 @@ class ReuseDraftQueue(PersistentDraftQueue):
             payload.update(window=self.window, step=self._p3_steps, candidate_count=count)
             expected.update(window=self.window, step=self._p3_steps)
         start_ns = time.monotonic_ns()
-        ack = self.rpc('trim_ready_pages', payload)
+        host = None
+        if (physical_only and not fresh and keep and getattr(self, "_host_draft_cached", False)
+                and 'kv_valid_upto' not in ready and rid not in self._draft_host
+                and ready['context_tokens'] // self.block_size > keep):
+            from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+
+            self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
+            offer = dict(ticket=self._draft_host_serial, deficit=physical_requirement - draft_free,
+                         valid_inputs=ready['context_tokens'])
+            host = host_trim_metadata(offer, self.block_size, keep, len(blocks))
+            quote = payload | {'host': offer}
+            try:
+                ack = self.rpc('trim_ready_pages', quote)
+            except (TimeoutError, ConnectionError):
+                ack = self.rpc('trim_ready_pages', quote)
+            if ack == {'declined': True, 'request': rid}:
+                host = None
+            else:
+                expected['host'] = host
+        if host is None:
+            ack = self.rpc('trim_ready_pages', payload)
         ack_ns = time.monotonic_ns()
         if fresh:
             tokens = ack.get('tokens')
@@ -3823,6 +3844,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self.draft_pool.free_blocks(blocks[keep:])
         holdings[rid] = blocks[:keep]
         ready['kv_valid_upto'] = ack['valid_inputs']
+        if host is not None:
+            self._draft_host[rid] = host
+            logger.info("[CDB_DRAFT_READY_HOST_KV_SAVED] %s", json.dumps(dict(
+                id=rid, pages=len(host["positions"]), valid_inputs=host["valid_inputs"],
+                free_before=draft_free, at_ns=ack_ns)))
         emit('p2_ready_draft_trim', req_id=rid, keep=keep, released=ack['released'],
              kv_valid_upto=ack['valid_inputs'], ack_ns=ack_ns,
              ack_wall_ns=ack_ns - start_ns, same_window=fresh)
