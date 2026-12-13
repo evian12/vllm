@@ -356,10 +356,11 @@ def trim_target_suffix_for_prefill(runner, payload):
     rid, operation = payload["request"], payload["serial"]
     expected = payload["pages"]
     keep = payload["keep"]
-    if type(keep) is not int or not 0 < keep < len(expected):
+    host = payload.get("host")
+    minimum = 0 if host is not None and payload.get("verify_escape") is True else 1
+    if type(keep) is not int or not minimum <= keep < len(expected):
         raise RuntimeError("Invalid Target Prefill suffix")
     ack = {"serial": operation, "request": rid, "released": expected[keep:]}
-    host = payload.get("host")
     if host is not None:
         from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
 

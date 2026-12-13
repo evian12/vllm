@@ -2250,11 +2250,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 ending_verify=[], at_ns=time.monotonic_ns())))
         return released == sum(taken.values())
 
-    def _release_target_suffix(self, rid, keep, owned, *, host_deficit=None, valid_inputs=None):
+    def _release_target_suffix(self, rid, keep, owned, *, host_deficit=None, valid_inputs=None,
+                               verify_escape=False):
         manager = self.s.kv_cache_manager
         self._prefill_trim_serial = getattr(self, "_prefill_trim_serial", 0) + 1
         ids = [b.block_id for b in owned]
         payload = dict(serial=self._prefill_trim_serial, request=rid, pages=ids, keep=keep)
+        if verify_escape:
+            payload["verify_escape"] = True
         expected = dict(serial=self._prefill_trim_serial, request=rid, released=ids[keep:])
         if host_deficit is not None:
             from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
@@ -2406,6 +2409,43 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                       margin=self._kv_progress_margin(), progress=rid)
         return (previous, free, draft_free) if order else None
 
+    def _fund_stalled_verify_from_host(self, request, needed, scheduled):
+        """Release the exact deficit when a physically backed Verify can complete."""
+        if not getattr(self, "_target_verify_host_escape", False) or scheduled:
+            return None
+        rid = request.request_id
+        manager = self.s.kv_cache_manager
+        free = manager.block_pool.get_num_free_blocks()
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        receiver = claims[rid]
+        missing = needed - receiver.target - free
+        # A rescue must leave the recipient enough real pages to finish, not
+        # merely shift a new deficit to the next Verify.
+        if (missing <= 0 or needed != receiver.max_target
+                or receiver.max_draft - receiver.draft > self.draft_pool.get_num_free_blocks()):
+            return None
+        unavailable = self.leases.keys() | self.inflight.keys() | self._target_host.keys() | {rid}
+        possible = self.ready.keys() - unavailable
+        for donor in sorted(possible, key=lambda r: self.s.requests[r].num_computed_tokens):
+            peer = self.s.requests[donor]
+            owned, = manager.coordinator.get_blocks(donor)
+            keep = len(owned) - missing
+            valid = peer.num_computed_tokens
+            cap = len(self.ready[donor]["tokens"]) + 1
+            if (keep < 0 or len(owned) != claims[donor].target or peer.is_finished()
+                    or peer.status != RequestStatus.RUNNING or peer.num_output_placeholders
+                    or valid != peer.num_tokens-1 or not keep*self.block_size < valid <= len(owned)*self.block_size
+                    or valid-keep*self.block_size+cap > self.s.max_num_scheduled_tokens
+                    or any(b.ref_cnt != 1 or b.is_null for b in owned[keep:])):
+                continue
+            if not self._release_target_suffix(donor, keep, owned, host_deficit=missing,
+                                               valid_inputs=valid, verify_escape=True):
+                continue
+            peer.num_computed_tokens = keep*self.block_size
+            self.ready[donor]["target_rebuild"] = valid-peer.num_computed_tokens
+            return donor, missing, free
+        return None
+
     def reserve_target_ready(self, request, count, scheduled, scheduled_verify):
         """An offered row is committed only after its complete query has pages."""
         rid = request.request_id
@@ -2422,12 +2462,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         durable = (temporary or needed <= held
                    or self.target_allocation_fits_kv(request, count, lookahead=0))
         handoff = None if durable else self._physical_ready_progress_handoff(request, needed - held)
-        if not (
-            durable
-            or handoff
-            or self.reclaim_unwritten_after_verify(request, count, scheduled)
-            or (not settle and self.admit_temporary_verify_page(request, count, scheduled_verify))
-        ):
+        funded = (durable or handoff or self.reclaim_unwritten_after_verify(request, count, scheduled)
+                  or (not settle and self.admit_temporary_verify_page(request, count, scheduled_verify)))
+        escape = None if funded else self._fund_stalled_verify_from_host(request, needed, scheduled)
+        if not (funded or escape):
             if rid not in self._target_page_wait:
                 at = self._target_page_wait[rid] = time.monotonic_ns()
                 logger.info("[CDB_TARGET_READY_PAGE_WAIT] %s", json.dumps(dict(
@@ -2444,6 +2482,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=rid, previous=previous, growth=needed - held, target_free=target_free,
                 draft_free=draft_free, query=count, peer_rows=len(scheduled_verify),
                 at_ns=time.monotonic_ns())))
+        if escape is not None:
+            donor, missing, free = escape
+            self._kv_progress_request_id = rid
+            logger.info("[CDB_TARGET_VERIFY_HOST_ESCAPE] %s", json.dumps(dict(
+                id=rid, donor=donor, deficit=missing, free_before=free, window=self.window)))
         if temporary:
             self._verify_temporary[rid] = keep
         self._target_page_wait.pop(rid, None)
@@ -3097,6 +3140,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
         self._host_target_prefill = is_enabled("CDB_AV_HOST_TARGET_PREFILL")
+        self._target_verify_host_escape = is_enabled("CDB_AV_TARGET_VERIFY_HOST_ESCAPE")
+        if self._target_verify_host_escape and not (self._host_target_prefill and self._settled_verify_admission):
+            raise ValueError("Target host Verify escape requires deferred Verify settlement and Target host KV")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
         self._target_host, self._draft_host = {}, {}
         if self._host_draft_cached and not (
