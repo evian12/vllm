@@ -128,3 +128,22 @@ def test_draft_refill_can_use_physical_pages_with_an_executable_new_witness(monk
     assert q._draft_refill_progress_witness(pending, 3, {"peer"}, []) is None
     assert q._draft_refill_progress_witness(pending, 1, set(), []) is None
     assert q._kv_progress_request_id == "pin"
+
+def test_physical_admission_has_no_future_completion_gate(monkeypatch):
+    q = make_queue(monkeypatch)
+    q._physical_only_admission = True
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: 2)
+    q._kv_reservation_policy = "domain_refill"
+    q.s.max_model_len = 64
+    q.block_size = 16
+    q.s.kv_cache_manager = NS(
+        block_pool=NS(get_num_free_blocks=lambda: 1), get_block_ids=lambda rid: ([1],),
+    )
+    q._safe_kv_claims = Mock(side_effect=AssertionError("completion claims consulted"))
+    request = q.s.running[0]
+    request.num_computed_tokens = 16
+    assert q.target_allocation_fits_kv(request, 16, lookahead=0)
+    assert not q.target_allocation_fits_kv(request, 17, lookahead=0)
+    assert q.draft_allocation_fits_kv(request, 2)
+    assert not q.draft_allocation_fits_kv(request, 3)
+    assert list(q._safe_kv_order()) == [req.request_id for req in q.s.running]

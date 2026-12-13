@@ -1042,10 +1042,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         active = set(self.leases) - ready_in_worker
         owned = set(self.leases) | set(self.ready) | set(self.inflight)
         staged = {r.request_id for r in self.s.running} - owned
+        physical_only = getattr(self, "_physical_only_admission", False)
         return has_refill_demand(
             self.s.max_num_running_reqs, active, staged,
-            progress=getattr(self, '_kv_progress_request_id', None),
-            fully_reserved=self._complete_domain_reservations_fit())
+            progress=None if physical_only else getattr(self, '_kv_progress_request_id', None),
+            fully_reserved=physical_only or self._complete_domain_reservations_fit())
 
     def _simple_tpot_deadline(self, rid, now, candidate_count=None):
         history = self._draft_deadline
@@ -1833,6 +1834,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return order
 
     def _safe_kv_order(self):
+        if getattr(self, "_physical_only_admission", False):
+            progress = self._kv_progress_request_id
+            running = sorted(self.s.running, key=lambda req: req.request_id != progress)
+            return {req.request_id: i for i, req in enumerate(running)}
         from vllm.v1.spec_decode.cdb_av_kv_safety import safe_sequence
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
@@ -2790,6 +2795,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             lookahead = self.s.num_lookahead_tokens
         tokens = min(computed+num_new_tokens+lookahead, self.s.max_model_len)
         pages = (tokens+self.block_size-1)//self.block_size
+        if getattr(self, "_physical_only_admission", False):
+            manager = self.s.kv_cache_manager
+            held = len(manager.get_block_ids(request.request_id)[0])
+            return pages <= held + manager.block_pool.get_num_free_blocks()
         claims = self._safe_kv_claims(request)
         claim = next(c for c in claims if c.request_id == request.request_id)
         if getattr(self, "_exact_reclaim_deficit", False) and pages > claim.max_target:
@@ -2867,6 +2876,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return None
 
     def draft_allocation_fits_kv(self, request, extra):
+        if getattr(self, "_physical_only_admission", False):
+            return 0 <= extra <= self.draft_pool.get_num_free_blocks()
         from vllm.v1.spec_decode.cdb_av_kv_safety import sequence_after_growth
         if self.progress_kv_enabled:
             from vllm.v1.spec_decode.cdb_av_kv_progress import progress_after_growth
@@ -3143,6 +3154,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
         self._target_verify_host_escape = is_enabled("CDB_AV_TARGET_VERIFY_HOST_ESCAPE")
         if self._target_verify_host_escape and not (self._host_target_prefill and self._settled_verify_admission):
             raise ValueError("Target host Verify escape requires deferred Verify settlement and Target host KV")
+        self._physical_only_admission = is_enabled("CDB_AV_PHYSICAL_ONLY_ADMISSION")
+        if self._physical_only_admission and not self._target_verify_host_escape:
+            raise ValueError("Physical-only admission needs recovery for a stalled Target Verify")
         self._host_draft_cached = is_enabled("CDB_AV_HOST_DRAFT_CACHED")
         self._target_host, self._draft_host = {}, {}
         if self._host_draft_cached and not (
@@ -3842,7 +3856,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
         plans=[];planned_prefill_tokens=0;pool=self.draft_pool
         requests = self.draft_plan_requests()
         refill_progress = getattr(self, '_kv_progress_request_id', None)
-        if self.progress_kv_enabled and self._complete_domain_reservations_fit():
+        if (getattr(self, "_physical_only_admission", False)
+                or (self.progress_kv_enabled and self._complete_domain_reservations_fit())):
             # For a fixed resident set, actual growth decreases free and total
             # remaining need by the same amount. This mode remains fully
             # reserved throughout this planning call; no pin slot is needed.
