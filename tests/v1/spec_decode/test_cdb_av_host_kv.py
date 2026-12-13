@@ -139,11 +139,14 @@ def test_target_host_prefix_restore_keeps_fallback_query(monkeypatch, host_decli
 
 
 @pytest.mark.parametrize(
-    ("free", "phase", "funded"),
-    [(0, "first", True), (0, "continuation", True), (0, "alone", False),
-     (1, "continuation", False)],
+    ("free", "phase", "physical", "funded", "host_full"),
+    [(0, "first", False, True, False), (0, "continuation", False, True, False),
+     (0, "alone", False, False, False), (1, "continuation", False, False, False),
+     (0, "alone", True, True, False), (1, "alone", True, False, False),
+     (0, "alone", True, True, True)],
 )
-def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, free, phase, funded):
+def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(
+        monkeypatch, free, phase, physical, funded, host_full):
     from vllm.v1.request import RequestStatus
     from vllm.v1.spec_decode.cdb_av_fingerprint import token_fingerprint
     from vllm.v1.spec_decode.cdb_av_kv_domains import DraftDomainBlockPool
@@ -161,8 +164,10 @@ def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, 
                prompt_token_ids=[1]*16, output_token_ids=[2, 3, 4], spec_token_ids=[])
     receiver = NS(request_id="receiver", num_computed_tokens=16, num_tokens=17)
     queue.s = NS(requests={"request": donor, "receiver": receiver}, max_model_len=256,
-                 max_num_running_reqs=4, max_num_scheduled_tokens=64,
-                 kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: 2)))
+                 running=[donor, receiver], max_num_running_reqs=4, max_num_scheduled_tokens=64,
+                 kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: 0 if physical else 2)))
+    queue.window = 1
+    queue._physical_only_admission = physical
     pool = DraftDomainBlockPool(10, False, 16)
     queue._model_domain_pool = pool
     owned = pool.get_new_blocks(2)
@@ -178,11 +183,19 @@ def test_draft_host_uses_only_idle_confirmed_cache_at_real_deficit(monkeypatch, 
         KVClaim("receiver", 1, 0, 2, 1),
     ]
     queue.rpc = lambda operation, data: worker_rpc(runner, "p2_" + operation, data)
+    if host_full:
+        store.free["Draft"].clear()
     assert queue._fund_blocked_resident_draft(
         receiver, 1, 8, first_draft=phase == "first", continuation_prefill=phase == "continuation",
     ) is funded
     if not funded:
         assert not store._transfer.called and len(owned) == 2
+        return
+    if host_full:
+        assert commit["kv_valid_upto"] == 16
+        assert commit["packed_ready_recovery"]
+        assert not queue._draft_host and not store._transfer.called
+        assert queue.draft_pool.get_num_free_blocks() == 1
         return
     assert commit["kv_valid_upto"] == 16 and list(queue._draft_host) == ["request"]
     assert len(owned) == 1 and pool.get_num_free_blocks() == 1

@@ -25,6 +25,7 @@ def make_queue(other_pages=None):
     q._target_committed_slots = {}
     q._kv_progress_request_id = "pin"
     q.ready = {"row": {"tokens": list(range(7))}}
+    q.cached_leases, q.commits = {}, {}
     q.block_size, q.max_k = 16, 8
     q._model_domain_pool = NS(get_num_free_blocks=lambda: 16)
     q.s = NS(requests={"row": gold}, max_num_scheduled_tokens=64,
@@ -584,3 +585,29 @@ def test_draft_proposes_the_target_backed_prefix_during_measured_pressure(monkey
     row.num_computed_tokens, row.num_tokens = 40, 42
     assert q.resolve_k_cap(row, None) == (8, "configured")
     pool.free_blocks(withheld)
+
+
+
+def test_stalled_target_can_take_one_page_from_an_idle_verified_request():
+    q, row, _, _, pool = make_queue(other_pages=3)
+    q._target_verify_host_escape = q._physical_only_admission = True
+    q._target_host, q.leases, q.inflight = {}, {}, {}
+    q.cached_leases = {"donor": [object()]}
+    q.commits = {"donor": {"generated": [7]}}
+    q.window = 1
+    donor = NS(request_id="donor", num_computed_tokens=47, num_tokens=48,
+               status=RequestStatus.RUNNING, num_output_placeholders=0,
+               is_finished=lambda: False, spec_token_ids=[], has_encoder_inputs=False,
+               lora_request=None)
+    q.s.requests["donor"] = donor
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    q.s.max_num_scheduled_tokens = 23
+    assert q._fund_stalled_verify_from_host(row, 4, {}) is None
+    assert not q.rpc.called
+
+    q.s.max_num_scheduled_tokens = 24
+    assert q._fund_stalled_verify_from_host(row, 4, {}) == ("donor", 1, 0, False)
+    assert donor.num_computed_tokens == 32 and pool.get_num_free_blocks() == 1
+    assert q.has_confirmed_draft_context(donor)
+    assert q.target_rebuild_inputs("donor", {}) == 15
+    assert set(q.ready) == {"row"}

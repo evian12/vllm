@@ -2462,11 +2462,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return None
         unavailable = self.leases.keys() | self.inflight.keys() | {rid}
         possible = self.ready.keys() - unavailable
+        idle = set()
+        if physical_only:
+            idle = ((self.cached_leases.keys() & self.commits.keys() & claims.keys())
+                    - unavailable - self.ready.keys() - self._target_host.keys())
         folded = []
         now = time.monotonic()
         pin = self._live_progress_id(claims.values()) if physical_only else None
-        ranked = sorted(possible, key=lambda r: (
-            r == pin, self._ready_reclaim_urgency(r, now) if physical_only else 0.,
+        ranked = sorted(possible | idle, key=lambda r: (
+            r in idle, r == pin, self._ready_reclaim_urgency(r, now) if physical_only else 0.,
             self.s.requests[r].num_computed_tokens))
         for donor in ranked:
             peer = self.s.requests[donor]
@@ -2474,7 +2478,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
             keep = len(owned) - missing
             resident_end = peer.num_computed_tokens
             logical_end = peer.num_tokens - 1
-            cap = len(self.ready[donor]["tokens"]) + 1
+            record = self.ready.get(donor)
+            if record is None and (peer.spec_token_ids or resident_end != logical_end
+                                   or peer.has_encoder_inputs or peer.lora_request is not None):
+                continue
+            cap = (len(record["tokens"]) if record is not None else self.max_k) + 1
             if (keep < 0 or len(owned) != claims[donor].target or peer.is_finished()
                     or peer.status != RequestStatus.RUNNING or peer.num_output_placeholders
                     or not keep*self.block_size < resident_end <= len(owned)*self.block_size
@@ -2487,7 +2495,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             can_extend = (physical_only and snapshot is not None
                           and snapshot["valid_inputs"] == logical_end
                           and resident_end == snapshot["positions"][0]*self.block_size)
-            host_candidate = can_extend or (snapshot is None and resident_end == logical_end)
+            host_candidate = record is not None and (can_extend or (
+                snapshot is None and resident_end == logical_end))
             if host_candidate and self._release_target_suffix(
                     donor, keep, owned, host_deficit=missing, valid_inputs=resident_end,
                     verify_escape=True, extend_host=can_extend):
@@ -2499,7 +2508,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 return donor, missing, free, True
             # Fold known inputs into the donor's ordinary Verify when host
             # storage cannot fund this real shortage. Its candidates stay live.
-            existing_debt = self.ready[donor].get("target_rebuild", 0)
+            existing_debt = record.get("target_rebuild", 0) if record is not None else 0
             if (physical_only and keep > 0 and logical_end - resident_end == existing_debt
                     and donor not in self._verify_cache_debt):
                 cost = rebuild + self._ready_reclaim_urgency(donor, now)
@@ -2509,7 +2518,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             self._drop_host_kv("Target", donor, self._target_host)
             self.s.requests[donor].num_computed_tokens = keep*self.block_size
-            self.ready[donor]["target_rebuild"] = rebuild
+            if donor in self.ready:
+                self.ready[donor]["target_rebuild"] = rebuild
+            else:
+                self._verify_cache_debt[donor] = rebuild
+                logger.info("[CDB_TARGET_IDLE_KV_DONOR] %s", json.dumps(dict(
+                    donor=donor, receiver=rid, pages=missing, rebuild=rebuild, window=self.window)))
             return donor, missing, free, False
         return None
 
@@ -3513,7 +3527,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 id=rid, position=request.num_tokens, extra=extra, free=free, ready=len(self.ready),
                 offers=offers, plan=plan, pin=pin, physical=extra>free[1], **exact_quote)))
         if not plan:
-            return bool(exact and (first_draft or packed_decode or continuation_prefill)
+            return bool(exact and (physical_only or first_draft or packed_decode or continuation_prefill)
                         and getattr(self, "_host_draft_cached", False)
                         and self._fund_draft_from_host_snapshot(request, extra, receiver_growth))
         for did, keep in plan:
@@ -3554,7 +3568,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
         rid = receiver.request_id
         pin = self._live_progress_id(claims.values())
-        if target_growth > target_free or target_growth + claims[rid].target > claims[rid].max_target:
+        physical_only = getattr(self, "_physical_only_admission", False)
+        receiver_claim = claims[rid]
+        if physical_only:
+            if extra + receiver_claim.draft > receiver_claim.max_draft:
+                return False
+        elif target_growth > target_free or target_growth + receiver_claim.target > receiver_claim.max_target:
             return False
         idle = ((self.cached_leases.keys() & self.commits.keys() & claims.keys())
                 - self._draft_host.keys() - self.ready.keys() - self.inflight.keys()
@@ -3566,51 +3585,74 @@ class ReuseDraftQueue(PersistentDraftQueue):
             owned = self.cached_leases[donor]
             keep = len(owned) - deficit
             commit = self.commits[donor]
-            if (keep <= 0 or "kv_valid_upto" in commit or req.is_finished()
+            previous_valid = commit.get("kv_valid_upto")
+            if (keep < 0 or len(owned) != claims[donor].draft or req.is_finished()
                     or req.status != RequestStatus.RUNNING or req.spec_token_ids):
                 continue
             old_prefix, tokens = commit["old_prefix"], commit["drafts"]
             prefix = list(req.prompt_token_ids) + list(req.output_token_ids)
             valid, _ = reuse_span(old_prefix + tokens[:-1], prefix, old_prefix, tokens, commit)
-            if valid <= keep * self.block_size:
+            if previous_valid is not None:
+                valid = min(valid, previous_valid)
+            retained = keep * self.block_size
+            if valid <= retained:
                 continue
-            revised = dict(claims)
-            revised[donor] = replace(claims[donor], draft=keep)
-            if progress_after_growth(target_free, available + deficit, revised.values(), rid,
-                                     target=target_growth, draft=extra, margin=0, progress=pin) is None:
+            host_candidate = keep > 0 and previous_valid is None
+            recoverable = (physical_only and len(prefix) - retained
+                           <= self.s.max_num_scheduled_tokens - self.s.max_num_running_reqs + 1)
+            if not (host_candidate or recoverable):
                 continue
-            offers.append((self._ready_reclaim_urgency(donor, now), valid - keep * self.block_size,
-                           donor, keep, valid))
-        for _, _, donor, keep, valid in sorted(offers):
+            if not physical_only:
+                revised = dict(claims)
+                revised[donor] = replace(claims[donor], draft=keep)
+                if progress_after_growth(target_free, available + deficit, revised.values(), rid,
+                                         target=target_growth, draft=extra, margin=0, progress=pin) is None:
+                    continue
+            offers.append((self._ready_reclaim_urgency(donor, now), valid - retained,
+                           donor, keep, valid, host_candidate, recoverable))
+        for _, _, donor, keep, valid, host_candidate, recoverable in sorted(offers):
             owned = self.cached_leases[donor]
             self.draft_pool.validate_owned(owned)
             commit = self.commits[donor]
             old_inputs = len(commit["old_prefix"]) + len(commit["drafts"]) - 1
             ids = [page.block_id for page in owned]
-            self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
-            host = dict(ticket=self._draft_host_serial, deficit=deficit, valid_inputs=valid)
-            metadata = host_trim_metadata(host, self.block_size, keep, len(owned))
             payload = dict(request=donor, fingerprint=commit["source_fp"], blocks=ids,
-                           keep=keep, candidates=commit["drafts"], host=host)
+                           keep=keep, candidates=commit["drafts"])
             expected = dict(request=donor, fingerprint=commit["source_fp"], kept=ids[:keep],
-                            released=ids[keep:], valid_inputs=min(keep * self.block_size, old_inputs),
-                            host=metadata)
-            try:
-                ack = self.rpc('trim_ready_pages', payload)
-            except (TimeoutError, ConnectionError):
-                ack = self.rpc('trim_ready_pages', payload)
-            if ack == {"declined": True, "request": donor}:
-                continue
-            if ack != expected:
-                raise RuntimeError("Draft host KV trim acknowledgement mismatch")
-            self._draft_host[donor] = metadata
-            self.draft_pool.free_blocks(owned[keep:])
-            del owned[keep:]
-            commit["kv_valid_upto"] = ack["valid_inputs"]
-            logger.info("[CDB_DRAFT_HOST_KV_SAVED] %s", json.dumps(dict(
-                receiver=rid, donor=donor, deficit=deficit, pages=len(metadata["positions"]),
-                free_before=available, target_growth=target_growth, at_ns=time.monotonic_ns())))
-            return True
+                            released=ids[keep:], valid_inputs=min(keep * self.block_size, old_inputs))
+            attempts = []
+            if host_candidate:
+                self._draft_host_serial = getattr(self, "_draft_host_serial", 0) + 1
+                host = dict(ticket=self._draft_host_serial, deficit=deficit, valid_inputs=valid)
+                metadata = host_trim_metadata(host, self.block_size, keep, len(owned))
+                attempts.append((payload | {"host": host}, expected | {"host": metadata}))
+            if recoverable:
+                if "kv_valid_upto" in commit:
+                    payload["prior_valid_inputs"] = commit["kv_valid_upto"]
+                attempts.append((payload, expected))
+            for quote, proof in attempts:
+                try:
+                    ack = self.rpc('trim_ready_pages', quote)
+                except (TimeoutError, ConnectionError):
+                    ack = self.rpc('trim_ready_pages', quote)
+                if ack == {"declined": True, "request": donor}:
+                    continue
+                if ack != proof:
+                    raise RuntimeError("Draft idle KV trim acknowledgement mismatch")
+                snapshot = ack.get("host")
+                if snapshot is not None:
+                    self._draft_host[donor] = snapshot
+                else:
+                    commit["packed_ready_recovery"] = True
+                self.draft_pool.free_blocks(owned[keep:])
+                del owned[keep:]
+                commit["kv_valid_upto"] = ack["valid_inputs"]
+                event = "CDB_DRAFT_HOST_KV_SAVED" if snapshot is not None else "CDB_DRAFT_IDLE_KV_FOLDED"
+                logger.info("[%s] %s", event, json.dumps(dict(
+                    receiver=rid, donor=donor, deficit=deficit,
+                    pages=len(snapshot["positions"]) if snapshot is not None else deficit,
+                    free_before=available, target_growth=target_growth, at_ns=time.monotonic_ns())))
+                return True
         return False
 
     def _restore_draft_host_for_plan(self, plan, reuse_start):
