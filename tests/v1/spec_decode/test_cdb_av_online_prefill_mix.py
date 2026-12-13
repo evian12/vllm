@@ -335,3 +335,48 @@ def test_continuation_exchange(monkeypatch, side, case):
         assert not q._mixed_prefill_awaiting_verify
         q._confirm_continuation(offer)
         assert q._continuation_swap(["old"], ["new"], ready=ready) is None
+
+
+@pytest.mark.parametrize("case", [
+    "overhang", "balanced", "tie", "selected", "waiting", "no_history", "prefill",
+    "spare", "protected", "same_output", "lower_output",
+])
+def test_remaining_service_balances_only_contended_rows(monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    ids = ["old", "b", "c", "d", "lead"]
+    rows = {rid: NS(request_id=rid, num_output_tokens=11, num_tokens=30, max_tokens=71) for rid in ids}
+    if case != "balanced":
+        rows["lead"].max_tokens = 211
+    if case == "tie":
+        rows["b"].max_tokens = 211
+    if case == "prefill":
+        rows["b"].num_output_tokens = 0
+    if case == "spare":
+        rows.pop("d")
+    q.s = NS(requests=rows, running=list(rows.values()), waiting=case == "waiting", max_num_running_reqs=4)
+    q.max_k, q.block_size, q.window = 8, 16, 2
+    q._draft_on_demand = True
+    q._mixed_prefill_budgets = ((.06, .02), (.09, .03), (.12, .04))
+    q._mixed_prefill_first = {}
+    q._mixed_prefill_awaiting_verify = set()
+    q.cached_leases = {rid: [1, 2] for rid in ids}
+    q.commits = {rid: dict(old_prefix=[1]*28, drafts=[2, 3], accepted=1) for rid in ids}
+    service = {rid: (4, 12, 10) for rid in ids}
+    if case == "no_history":
+        del service["lead"]
+    if case == "protected":
+        q._mixed_prefill_awaiting_verify.add("old")
+    if case == "lower_output":
+        service["lead"] = (5, 12, 10)
+    if case == "overhang":
+        service["old"] = (5, 12, 10)
+    q._draft_deadline = NS(target_cycle_s=.04, service=service, last_delivery={"lead": (9.98, 2)})
+    waiting = ["b"] if case == "selected" else ["lead"]
+    offer = q._continuation_swap(["old"], waiting, ready=False)
+    assert bool(offer) == (case in ("overhang", "same_output"))
+    if offer:
+        assert offer["excess_visits"] > 0 and offer["slack"] is None
+        assert offer["id"] == "lead" and offer["displaced"] == "old"

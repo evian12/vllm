@@ -1113,7 +1113,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 mixed = self._offer_earlier_mixed_prefill(selected, occupied, token_budget)
                 if mixed:
                     return mixed
-        if (getattr(self, "_mixed_prefill_first", None)
+        if (getattr(self, "_mixed_prefill_budgets", None)
                 and len(selected) == capacity and len(ready_ids) > capacity):
             waiting = [rid for rid in ready_ids if rid in running_ids and rid not in selected]
             quote = self._continuation_swap(selected, waiting, ready=True)
@@ -2670,6 +2670,35 @@ class ReuseDraftQueue(PersistentDraftQueue):
         slack = (request.max_tokens - 1) * budget - (now - first) - tail
         return output, slack, interval, now - end
 
+    def _remaining_service(self, waiting):
+        """Identify a stream that cannot finish alongside the other rows at their mean rate."""
+        s = self.s
+        if (not getattr(self, "_mixed_prefill_budgets", None) or s.waiting
+                or len(s.running) <= s.max_num_running_reqs):
+            return None
+        service = self._draft_deadline.service
+        # A single pooled observation stabilizes estimates at stream start.
+        calls = sum(row[0] for row in service.values())
+        if not calls:
+            return None
+        pooled = sum(row[2] for row in service.values()) / calls
+        total = largest = second = 0.
+        lead = None
+        for req in s.running:
+            if not req.num_output_tokens:
+                return None
+            count, _, delivered = service.get(req.request_id, (0, 0, 0))
+            work = (req.max_tokens - req.num_output_tokens) * (count + 1) / (delivered + pooled)
+            total += work
+            if work > largest:
+                lead, largest, second = req.request_id, work, largest
+            elif work > second:
+                second = work
+        excess = largest - max(second, total / s.max_num_running_reqs)
+        if excess > 0 and lead in waiting and lead in service:
+            return lead, excess
+        return None
+
     def _continuation_swap(self, selected, waiting, *, ready):
         """One equal-width exchange. Keep the pinned and already deferred rows."""
         cycle = self._draft_deadline.target_cycle_s
@@ -2686,8 +2715,19 @@ class ReuseDraftQueue(PersistentDraftQueue):
             output, slack, interval, age = quote
             if age >= interval and slack < 0:
                 offers.append((rid, output, slack, age))
+        excess = None
         if not offers:
-            return None
+            lead = self._remaining_service(waiting)
+            if lead is None:
+                return None
+            rid, excess = lead
+            quote = self._continuation_quote(rid, now, ready)
+            if quote is None:
+                return None
+            last = self._draft_deadline.last_delivery.get(rid)
+            if last is None:
+                return None
+            offers.append((rid, quote[0], None, now - last[0]))
         best = None
         for peer in reversed(selected):
             req = self.s.requests[peer]
@@ -2700,7 +2740,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if quote is None:
                 continue
             cost, room, interval, _ = quote
-            if room < max(cycle, interval):
+            if room < max(cycle, interval) or (excess is not None and peer in self._mixed_prefill_first):
                 continue
             for rid, output, slack, age in offers:
                 if output < cost:
@@ -2715,7 +2755,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 score = (output - cost, slack, age)
                 if best is None or score > best[0]:
                     best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
-                                       slack=slack, age=age, window=self.window,
+                                       slack=slack, excess_visits=excess, age=age, window=self.window,
                                        side="ready" if ready else "draft")
         return best[1] if best else None
 
@@ -3591,7 +3631,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         ordered = self._first_delivery_order(previous)
         exchange = None
         limit = self._cdb_admit_limit
-        if (ordered is previous and getattr(self, "_mixed_prefill_first", None)
+        if (ordered is previous and getattr(self, "_mixed_prefill_budgets", None)
                 and self.draft_wait_enabled and limit and limit < len(ordered)):
             ids = [req.request_id for req in ordered]
             exchange = self._continuation_swap(ids[:limit], ids[limit:], ready=False)
