@@ -750,3 +750,55 @@ def test_late_refill_competes_only_with_work_in_progress(monkeypatch, case):
     assert q.target_refill_demand_allows() is (case not in ("late", "draft"))
     assert q.draft_pool.get_num_free_blocks() == draft
     assert q.s.kv_cache_manager.block_pool.get_num_free_blocks() == target
+
+
+@pytest.mark.parametrize("case", [
+    "target", "draft", "full", "full_kv", "room", "already_lost", "no_work",
+    "spare", "stale", "no_history", "no_overlap", "ending", "has_tier", "before_first",
+])
+def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr("time.time", lambda: 30.)
+    monkeypatch.setattr("time.monotonic", lambda: 10.)
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.window, q.max_k = 7, 8
+    head = NS(request_id="head", max_tokens=1 if case == "no_overlap" else 101,
+              arrival_time=29.95 if case == "has_tier" else 29., num_prompt_tokens=8,
+              num_output_tokens=0, num_computed_tokens=0, status=RequestStatus.WAITING)
+    rows = [NS(request_id=str(i), max_tokens=101, num_output_tokens=51)
+            for i in range(3 if case == "spare" else 4)]
+    if case == "before_first":
+        rows[-1].num_output_tokens = 0
+    if case == "ending":
+        rows[-1].max_tokens = 52
+    q.s = NS(running=rows, requests={r.request_id: r for r in rows},
+             waiting=NS(peek_request=lambda: head), max_num_running_reqs=4)
+    q._mixed_prefill_budgets = ((.06, .02), (.09, .03), (.12, .04))
+    q._draft_deadline = NS(service={"0": (8, 16, 16)}, target_cycle_s=.04, target_s=.02,
+                           target_seconds_by_rows={})
+    q._mixed_prefill_cost = {}
+    q._best_delivery_pace = {"0": .015}
+    # 50 remaining at 18 ms each.  Four residents share up to 50 more
+    # tokens, costing 225 ms. A peer about to finish costs only 4.5 ms.
+    age = {"room": .75, "already_lost": 3.6}.get(case, 1.)
+    q._mixed_prefill_first = {"0": (10.-age, .02, [(9.712, 35), (10., 51)])}
+    q._delivery_cost = {"0": dict(recent=[((.005, .002, .01, .005, .014), 2)] * 8)}
+    if case == "stale":
+        rows[0].num_output_tokens += 1
+    if case == "no_history":
+        q._delivery_cost["0"]["recent"].pop()
+    q._p3_window_open = case == "draft"
+    q._complete_domain_reservations_fit = lambda: True
+    q.ready = {"0": {"tokens": [1, 2]}}
+    q.inflight = {}
+    q._target_selected_ready = set() if case in ("draft", "no_work") else {"0"}
+    q.leases = {"1": [1]} if case == "draft" else {}
+    if case in ("full", "full_kv"):
+        q.ready = {k: {"tokens": [1, 2]} for k in q.s.requests}
+        q._durable_verify_batch = lambda ids, budget: ids if case == "full" else ids[:-1]
+        assert q._retain_delivery_batch(tuple(q.ready), 64) is (case == "full")
+        assert q.target_refill_demand_allows()  # never undo an offered trade
+    else:
+        assert q.target_refill_demand_allows() is (case not in ("draft", "target"))
+    assert getattr(q, "_late_risk_head", None) == ("head" if case in ("draft", "target", "full") else None)

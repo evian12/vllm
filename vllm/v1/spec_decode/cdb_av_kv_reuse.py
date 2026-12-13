@@ -1071,7 +1071,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             # The head cannot gain a TTFT tier. Compare useful overlap with
             # the cost of waiting for a release, even after all timed rows left.
             return (age >= self._mixed_prefill_budgets[-1][0]
-                    and self._prefer_release_before_refill(head, cycle))
+                    and (self._late_delivery_risk(head, cycle)
+                         or self._prefer_release_before_refill(head, cycle)))
         now = time.monotonic()
         capacity = required = 0.
         horizon = float("inf")
@@ -1347,6 +1348,46 @@ class ReuseDraftQueue(PersistentDraftQueue):
         return dict(before=prior, after=peak, peers=peers, horizon=horizon,
                     serial_tokens=(peak - prior) * block / peers)
 
+    def _late_delivery_risk(self, head, cycle, *, verify=(), token_budget=None):
+        """Compare one more stream with the attainable tiers of a full cohort."""
+        if not getattr(self, "_delivery_cost", None) or not cycle:
+            return False
+        rows = self.s.running
+        if (len(rows) < self.s.max_num_running_reqs or head.max_tokens <= 1
+                or any(not r.num_output_tokens for r in rows)):
+            return False
+        # Estimate shared work only through the first release. Re-evaluate at
+        # each opportunity. No claim, page or future slot is reserved.
+        overlap = min(head.max_tokens - 1, min(r.max_tokens - r.num_output_tokens for r in rows))
+        if overlap <= 0:
+            return False
+        now = time.monotonic()
+        for row in rows:
+            key = row.request_id
+            if key not in self._best_delivery_pace:
+                continue
+            ready = key in self.ready
+            quote = self._continuation_quote(key, now, ready)
+            if not quote:
+                continue
+            samples = self._mixed_prefill_first[key][2]
+            start, old = samples[0]
+            end, new = samples[-1]
+            delay = overlap * (end - start) / (new - old) / len(rows)
+            risk = self._delivery_opportunity(key, now, ready, quote, cycle, delay=delay)
+            if not risk or risk["queue_room"] is None:
+                continue
+            if verify and set(self._durable_verify_batch(verify, token_budget)) != set(verify):
+                return False
+            if getattr(self, "_late_risk_head", None) != head.request_id:
+                self._late_risk_head = head.request_id
+                logger.info("[CDB_LATE_DELIVERY_RISK] %s", json.dumps(dict(
+                    head=head.request_id, owner=key, window=self.window, live=len(rows),
+                    overlap=overlap, full=bool(verify), ready=ready,
+                    drafting=self._p3_window_open, **risk)))
+            return True
+        return False
+
     def _prefer_release_before_refill(self, head, cycle):
         """Only defer a late spare-row offer while a full cohort can progress."""
         s = self.s
@@ -1514,13 +1555,16 @@ class ReuseDraftQueue(PersistentDraftQueue):
         rid = head.request_id
         history = self._draft_deadline
         cycle = history.target_cycle_s
+        age = time.time() - head.arrival_time
+        if (age >= self._mixed_prefill_budgets[-1][0]
+                and self._late_delivery_risk(head, cycle, verify=selected, token_budget=token_budget)):
+            return True
         pure = history.target_seconds_by_rows.get(len(selected))
         shape = len(selected) - 1, (head.num_prompt_tokens - 1) // 64
         profile = self._mixed_prefill_cost.get(shape)
         if not cycle or not pure or not profile or profile[0] < 4:
             return False
         mixed = profile[1]
-        age = time.time() - head.arrival_time
         if age + mixed <= self._mixed_prefill_budgets[-1][0]:
             return False
         # Only one deferral per live incumbent for this waiting head. A
@@ -3067,13 +3111,15 @@ class ReuseDraftQueue(PersistentDraftQueue):
         operation = target if ready else service / len(recent)
         return operation, queue * remaining / tokens
 
-    def _delivery_opportunity(self, rid, now, ready, quote, cycle):
-        """Compare immediate service and a one-cycle delay at each attainable tier."""
+    def _delivery_opportunity(self, rid, now, ready, quote, cycle, *, delay=None):
+        """Compare immediate service and the cost of competing work at each attainable tier."""
+        if delay is None:
+            delay = cycle
         output, slack, interval, age = quote
         best = getattr(self, "_best_delivery_pace", {}).get(rid)
         if best is None:
             if age >= interval and slack < 0:
-                return dict(slack=slack, budget=None, optimistic=None, delay=cycle)
+                return dict(slack=slack, budget=None, optimistic=None, delay=delay)
             return None
         first, first_budget, samples = self._mixed_prefill_first[rid]
         start, old = samples[0]
@@ -3094,10 +3140,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
             limit = (req.max_tokens - 1) * budget
             if budget < first_budget or optimistic > limit:
                 continue
-            if projected + cycle <= limit:
+            if projected + delay <= limit:
                 return None
             return dict(slack=limit - projected, budget=budget,
-                        optimistic=limit - optimistic, delay=cycle,
+                        optimistic=limit - optimistic, delay=delay,
                         operation=operation, queue_room=queue_room)
         return None
 
