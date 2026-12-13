@@ -402,6 +402,40 @@ def test_exact_settlement_reselects_finisher_only_for_accepted_writes_and_waitin
     assert q._verify_cache_debt.get("row", 0) == (1 if now_valid == 49 and not retained else 0)
 
 
+@pytest.mark.parametrize(
+    ("target_need", "draft_need", "remaining", "valid", "pin_in_batch", "switch"),
+    [(1, 1, 32, 49, False, True), (1, 1, 32, 49, True, True),
+     (2, 1, 32, 49, False, False), (1, 3, 32, 49, False, False),
+     (1, 1, 79, 49, False, False), (1, 1, 32, 48, False, False)],
+)
+def test_settled_headroom_counts_the_returnable_page_in_both_plans(
+    target_need, draft_need, remaining, valid, pin_in_batch, switch,
+):
+    q, row, owned, _, pool = make_queue()
+    q._exact_reclaim_deficit = True
+    q._release_finished_draft_for_verify = Mock()
+    q._target_page_wait = {}
+    q.s.requests["pin"] = NS(max_tokens=100, num_output_tokens=10)
+    row.max_tokens, row.num_output_tokens = 100, 100 - remaining
+    q._safe_kv_claims = lambda: [
+        KVClaim("pin", 12, 12, 15, 15),
+        KVClaim("row", len(owned), 4, 4 + target_need, 4 + draft_need),
+        KVClaim("peer", 4, 4, 8, 8),
+    ]
+    pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    batch = {"pin" if pin_in_batch else "peer": [1]}
+    assert q.admit_temporary_verify_page(row, 8, batch)
+    owned.extend(pool.get_new_blocks(1))
+    row.num_computed_tokens, row.num_tokens = valid, valid + 1
+    batch["row"] = list(range(7))
+    q.settle_temporary_verify_page(batch)
+    assert q._kv_progress_request_id == ("row" if switch else "pin")
+    assert len(owned) == (4 if switch else 3)
+    assert pool.get_num_free_blocks() == (2 if switch else 3)
+    assert q.rpc.called is (not switch)
+    assert q._verify_cache_debt.get("row", 0) == (valid - 48 if not switch else 0)
+
+
 @pytest.mark.parametrize("case", ["pin_changed", "unavailable", "later_wait", "empty"])
 def test_verify_retries_once_per_settlement_without_a_net_release(monkeypatch, case):
     monkeypatch.setattr(PersistentDraftQueue, "online_continue_target", lambda self: False)

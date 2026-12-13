@@ -2569,12 +2569,21 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """Keep accepted writes when the borrower can complete a stalled cohort sooner."""
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
-        if pin is None or pin not in verify_ids:
-            return False
         rid = receiver.request_id
-        waiting = self._target_page_wait.keys() | self._verify_cache_debt.keys()
-        if not self.ready.keys() & (waiting - {rid}):
+        if pin is None or rid == pin or rid not in verify_ids:
             return False
+        waiting = self._target_page_wait.keys() | self._verify_cache_debt.keys()
+        stalled = pin in verify_ids and bool(self.ready.keys() & (waiting - {rid}))
+        if not stalled:
+            # A deferred peer may be waiting for Draft and not READY yet.
+            # Compare retaining this accepted page against returning it to
+            # the pool. Switch only if both domains gain usable headroom.
+            by_id = {claim.request_id: claim for claim in claims}
+            old, new = by_id[pin], by_id[rid]
+            target_gain = (old.max_target - old.target) - (new.max_target - new.target) - 1
+            draft_gain = (old.max_draft - old.draft) - (new.max_draft - new.draft)
+            if min(target_gain, draft_gain) <= 0:
+                return False
         incumbent = self.s.requests[pin]
         remaining = receiver.max_tokens - receiver.num_output_tokens
         incumbent_remaining = incumbent.max_tokens - incumbent.num_output_tokens
@@ -2583,6 +2592,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if progress_sequence(*free, claims, margin=0, progress=rid) is None:
             return False
         self._kv_progress_request_id = rid
+        if not stalled:
+            logger.info("[CDB_SETTLED_KV_HEADROOM] %s", json.dumps(dict(
+                id=rid, previous=pin, remaining=remaining, previous_remaining=incumbent_remaining,
+                target_gain=target_gain, draft_gain=draft_gain, free=free,
+                at_ns=time.monotonic_ns())))
         return True
 
     def settle_temporary_verify_page(self, verify_ids=()):
