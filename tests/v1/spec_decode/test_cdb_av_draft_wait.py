@@ -335,6 +335,7 @@ def test_step_cost_uses_observed_packed_output_without_reading_device(monkeypatc
     "pack", "extra_steps", "fewer_tokens", "edge_lost", "edge_tie", "no_depth",
     "peer_slo", "peer_deferred", "pinned", "no_queue", "partial", "more_inputs",
     "trimmed", "page", "terminal", "ready", "first_token", "already_pure",
+    "long_productive", "no_clock", "one_sample", "more_output_but_slower",
 ])
 def test_continuation_launch_and_verify_order(case):
     from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
@@ -356,15 +357,24 @@ def test_continuation_launch_and_verify_order(case):
     q.commits = {rid: dict(old_prefix=[1]*28, drafts=[2, 3], accepted=1) for rid in ids}
     q.commits["two"]["drafts"] = [2]
     service = {"lead": (4, 14, 14), "two": (4, 16, 13)}
-    q._draft_deadline = SimpleNamespace(service=service, target_cycle_s=.04)
+    q._draft_deadline = SimpleNamespace(service=service, target_cycle_s=.04,
+                                        draft_step_s=.004, target_s=.020)
+    if case == "no_clock":
+        q._draft_deadline.draft_step_s = None
+    if case == "one_sample":
+        service["lead"] = (1, 3, 4)
+    if case in ("long_productive", "more_output_but_slower"):
+        q._verified_depths["lead"] = [8, 8]
+        service["lead"] = (4, 32, 36 if case == "long_productive" else 22)
     if case == "extra_steps":
-        service["lead"] = (4, 17, 14)
+        service["lead"] = (4, 32, 14)
     if case == "fewer_tokens":
         service["lead"] = (4, 14, 12)
     if case == "edge_lost":
         q._verified_depths["lead"] = [8]
     if case == "edge_tie":
         q._verified_depths["lead"] = [6]
+        service["lead"] = (4, 20, 14)
     if case == "no_depth":
         del q._verified_depths["lead"]
     if case == "more_inputs":
@@ -380,10 +390,14 @@ def test_continuation_launch_and_verify_order(case):
     if case == "already_pure":
         q.commits["two"]["drafts"] = [2, 3]
     quote = q._continuation_swap(["one", "two"], ["lead"], ready=case == "ready")
-    assert bool(quote) == (case == "pack")
+    assert bool(quote) == (case in ("pack", "already_pure", "more_inputs", "long_productive"))
     if quote:
         assert quote["id"] == "lead" and quote["displaced"] == "two"
-        assert quote["pack_decode"] and quote["ready_edge"] == 1.
+        assert quote["input_delta"] == (0 if case == "already_pure" else -1)
+        assert quote["service_gain"] > 0
+        if case == "long_productive":
+            assert quote["ready_edge"] == -1.
+            assert quote["service_gain"] == pytest.approx(9 / .072 - 3.25 / .036)
         q._verify_order = []
         q._confirm_continuation(quote)
         assert q._continuation_swap(["one", "two"], ["lead"], ready=False) is None

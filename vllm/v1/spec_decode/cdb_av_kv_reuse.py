@@ -3232,43 +3232,60 @@ class ReuseDraftQueue(PersistentDraftQueue):
         # Ties receive no credit. A READY lead still needs Target selection.
         return sum((a <= b) - (a > b + 1) for a in left for b in right) / (len(left) * len(right))
 
-    def _packed_continuation(self, selected, waiting):
-        """Save a mixed launch when one two-input row would break pure Decode."""
+    def _service_advantage(self, rid, peer, edge):
+        """Extra delivered tokens per second of occupied Draft and Target work."""
+        history = self._draft_deadline
+        step, verify = history.draft_step_s, history.target_s
+        if not step or not verify or edge is None:
+            return None
+        calls, steps, tokens = history.service[rid]
+        visits, work, output = history.service[peer]
+        if min(calls, visits) < 2 or tokens * visits < output * calls:
+            return None
+        # Charge a likely late READY row the corresponding fraction of
+        # another Target operation. Never credit an unobserved release.
+        price = verify * (1. + max(0., -edge)) + step * steps / calls
+        base = verify + step * work / visits
+        return (tokens / calls) / price - (output / visits) / base
+
+    def _service_continuation(self, selected, waiting):
+        """Rank interchangeable, full-width rows after all first-token tiers expired."""
         if not getattr(self, "_verified_depths", None) or not self.s.waiting:
             return None
-        if (len(selected) + len(getattr(self, "_draft_admission_active_ids", self.carry))
-                != self.s.max_num_running_reqs):
-            return None
-        inputs = [self._continuation_inputs(rid) for rid in selected]
-        if inputs.count(2) != 1 or inputs.count(1) != len(inputs) - 1:
-            return None
-        peer = selected[inputs.index(2)]
-        if (peer == getattr(self, "_kv_progress_request_id", None)
-                or peer in self._mixed_prefill_first or peer in self._mixed_prefill_awaiting_verify):
+        active = getattr(self, "_draft_admission_active_ids", self.carry)
+        if len(selected) + len(active) != self.s.max_num_running_reqs:
             return None
         history = self._draft_deadline
-        if (peer not in history.service
-                or self.s.requests[peer].max_tokens - self.s.requests[peer].num_output_tokens <= self.max_k + 1):
-            return None
-        visits, steps, tokens = history.service[peer]
+
+        def eligible(rid):
+            req = self.s.requests[rid]
+            return (rid not in self._mixed_prefill_first and rid in history.service
+                    and req.max_tokens - req.num_output_tokens > self.max_k + 1)
+
         best = None
-        for rid in waiting:
-            if (rid in self._mixed_prefill_first or rid not in history.service
-                    or self._continuation_inputs(rid) != 1):
+        for peer in reversed(selected):
+            if (peer == getattr(self, "_kv_progress_request_id", None)
+                    or peer in self._mixed_prefill_awaiting_verify or not eligible(peer)):
                 continue
-            calls, work, output = history.service[rid]
-            if (work * visits > steps * calls or output * visits < tokens * calls
-                    or self.s.requests[rid].max_tokens - self.s.requests[rid].num_output_tokens <= self.max_k + 1):
+            old = self._continuation_inputs(peer)
+            if old not in (1, 2):
                 continue
-            edge = self._draft_ready_edge(rid, peer)
-            if edge is None or edge <= 0:
-                continue
-            score = edge * output / calls
-            if best is None or score > best[0]:
-                best = score, dict(id=rid, displaced=peer, output=output / calls,
-                                   cost=tokens / visits, opportunity=None, slack=None,
-                                   excess_visits=None, tail_gain_s=None, ready_edge=edge,
-                                   pack_decode=True, window=self.window, side="draft")
+            for rid in waiting:
+                if not eligible(rid) or self._continuation_inputs(rid) != 1:
+                    continue
+                edge = self._draft_ready_edge(rid, peer)
+                gain = self._service_advantage(rid, peer, edge)
+                if gain is None or gain <= 0:
+                    continue
+                score = gain, old, edge
+                if best is None or score > best[0]:
+                    calls, _, output = history.service[rid]
+                    visits, _, cost = history.service[peer]
+                    best = score, dict(id=rid, displaced=peer, output=output / calls,
+                                       cost=cost / visits, opportunity=None, slack=None,
+                                       excess_visits=None, tail_gain_s=None, ready_edge=edge,
+                                       service_gain=gain, input_delta=1-old,
+                                       window=self.window, side="draft")
         return best[1] if best else None
 
     def _continuation_swap(self, selected, waiting, *, ready):
@@ -3291,7 +3308,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not offers:
             lead = self._remaining_service(waiting)
             if lead is None:
-                return None if ready else self._packed_continuation(selected, waiting)
+                return None if ready else self._service_continuation(selected, waiting)
             rid, excess = lead
             quote = self._continuation_quote(rid, now, ready)
             if quote is None:
@@ -3317,7 +3334,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             for rid, output, opportunity, age in offers:
                 edge = None if ready else self._draft_ready_edge(rid, peer)
                 if edge is not None and edge <= 0:
-                    continue
+                    if excess is None or (self._service_advantage(rid, peer, edge) or 0.) <= 0:
+                        continue
                 tail_gain = None
                 if output < cost:
                     # Only an exposed tail can pay for displacing a more
