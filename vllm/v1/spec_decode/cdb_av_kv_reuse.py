@@ -2027,36 +2027,53 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def _transfer_target_prefill_pages(self, head, taken, holding, short, target_free, committed):
         block = self.block_size
+        pool = self.s.kv_cache_manager.block_pool
+        exact = getattr(self, "_exact_reclaim_deficit", False)
         released = 0
         for rid, take in taken.items():
+            deficit = target_free + short - pool.get_num_free_blocks()
+            if exact and take > deficit:
+                return False
             computed, owned, _ = holding[rid]
             keep = len(owned) - take
-            if not self._release_target_suffix(rid, keep, owned):
-                # Successful earlier acknowledgements remain valid ownership
-                # changes. No Prefill is promised on an incomplete transfer.
-                return False
             rebuild = max(0, computed - keep * block)
+            host_saved = False
+            if rebuild and getattr(self, "_host_target_prefill", False) and 0 < take <= deficit:
+                host_saved = self._release_target_suffix(
+                    rid, keep, owned, host_deficit=deficit, valid_inputs=computed)
+            if not host_saved and not self._release_target_suffix(rid, keep, owned):
+                # Earlier acknowledgements remain valid on an incomplete transfer.
+                return False
             self.s.requests[rid].num_computed_tokens = computed - rebuild
             self.ready[rid]["target_rebuild"] = rebuild
             released += take
             logger.info("[CDB_TARGET_PREFILL_RECLAIM] %s", json.dumps(dict(
                 head=head, donor=rid, pages=take, rebuild=rebuild, physical_deficit=short,
-                free_before=target_free, prior_forward_settled_at_ns=committed,
+                host_saved=host_saved, free_before=target_free, prior_forward_settled_at_ns=committed,
                 ending_verify=[], at_ns=time.monotonic_ns())))
         return released == sum(taken.values())
 
-    def _release_target_suffix(self, rid, keep, owned):
+    def _release_target_suffix(self, rid, keep, owned, *, host_deficit=None, valid_inputs=None):
         manager = self.s.kv_cache_manager
         self._prefill_trim_serial = getattr(self, "_prefill_trim_serial", 0) + 1
         ids = [b.block_id for b in owned]
         payload = dict(serial=self._prefill_trim_serial, request=rid, pages=ids, keep=keep)
+        expected = dict(serial=self._prefill_trim_serial, request=rid, released=ids[keep:])
+        if host_deficit is not None:
+            from vllm.v1.spec_decode.cdb_av_host_kv import host_trim_metadata
+
+            if rid in self._target_host:
+                raise RuntimeError("Target request already has a host KV suffix")
+            payload["host"] = dict(ticket=self._prefill_trim_serial, deficit=host_deficit,
+                                   valid_inputs=valid_inputs)
+            expected["host"] = host_trim_metadata(payload["host"], self.block_size, keep, len(ids))
         try:
             ack = self.rpc("trim_target_suffix_for_prefill", payload)
         except (TimeoutError, ConnectionError):
             ack = self.rpc("trim_target_suffix_for_prefill", payload)
         if ack == {"declined": True, "serial": self._prefill_trim_serial}:
             return False
-        if ack != dict(serial=self._prefill_trim_serial, request=rid, released=ids[keep:]):
+        if ack != expected:
             raise RuntimeError("Target Prefill suffix acknowledgement mismatch")
         authoritative, = manager.coordinator.get_blocks(rid)
         if (authoritative is not owned or [b.block_id for b in owned] != ids
@@ -2065,7 +2082,58 @@ class ReuseDraftQueue(PersistentDraftQueue):
         tail = owned[keep:]
         manager.block_pool.free_blocks(tail)
         del owned[keep:]
+        if host_deficit is not None:
+            self._target_host[rid] = ack["host"]
         return True
+
+    def _drop_target_host(self, rid):
+        if not (snapshot := self._target_host.get(rid)):
+            return
+        payload = dict(domain="Target", request=rid, ticket=snapshot["ticket"])
+        try:
+            ack = self.rpc("drop_host_kv", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("drop_host_kv", payload)
+        if ack != {"dropped": True}:
+            raise RuntimeError("Target host KV drop acknowledgement mismatch")
+        del self._target_host[rid]
+
+    def materialize_target_ready_prefix(self, request, count):
+        """Restore confirmed inputs after this Verify has reserved its full extent."""
+        rid = request.request_id
+        snapshot = self._target_host.get(rid)
+        if snapshot is None:
+            return 0
+        positions = snapshot["positions"]
+        start = request.num_computed_tokens
+        rebuild = snapshot["valid_inputs"] - start
+        if (rid in self._verify_temporary or start != positions[0] * self.block_size
+                or rebuild <= 0 or rebuild != self.ready[rid].get("target_rebuild")
+                or start + rebuild != request.num_tokens - 1
+                or count != rebuild + len(self.ready[rid]["tokens"]) + 1):
+            self._drop_target_host(rid)
+            return 0
+        owned, = self.s.kv_cache_manager.get_block_ids(rid)
+        destination = owned[positions[0]:positions[-1] + 1]
+        if len(destination) != len(positions):
+            raise RuntimeError("Target host KV lost its complete reservation")
+        payload = dict(domain="Target", request=rid, ticket=snapshot["ticket"],
+                       positions=positions, destination=list(destination))
+        try:
+            ack = self.rpc("restore_host_kv", payload)
+        except (TimeoutError, ConnectionError):
+            ack = self.rpc("restore_host_kv", payload)
+        if ack == {"restored": False}:
+            self._drop_target_host(rid)
+            return 0
+        if ack != dict(restored=True, **payload):
+            raise RuntimeError("Target host KV restore acknowledgement mismatch")
+        self._drop_target_host(rid)
+        request.num_computed_tokens += rebuild
+        self.ready[rid]["target_rebuild"] = 0
+        logger.info("[CDB_TARGET_HOST_KV_RESTORED] %s", json.dumps(dict(
+            id=rid, pages=len(destination), inputs=rebuild, at_ns=time.monotonic_ns())))
+        return rebuild
 
     def reclaim_unwritten_after_verify(self, receiver, count, scheduled):
         """Retry only after dropping previously rejected or unused Target slots."""
@@ -2751,6 +2819,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
             raise ValueError("Settled Verify admission requires deferred cache")
         self._coordinate_verify_recovery = is_enabled("CDB_AV_COORDINATE_VERIFY_RECOVERY")
         self._post_forward_reclaim = is_enabled("CDB_AV_POST_FORWARD_RECLAIM")
+        self._host_target_prefill = is_enabled("CDB_AV_HOST_TARGET_PREFILL")
+        self._target_host = {}
+        if self._host_target_prefill and not (
+                self._coordinate_verify_recovery and self._post_forward_reclaim
+                and self._combined_prefill_reclaim and self._exact_reclaim_deficit
+                and int(os.getenv("CDB_AV_HOST_KV_PAGES", "0")) > 0):
+            raise ValueError("Target host KV requires coordinated exact Prefill reclaim and host capacity")
         self._joint_reclaim_batch = is_enabled("CDB_AV_JOINT_RECLAIM_BATCH")
         self._skip_repeat_empty_target = is_enabled("CDB_AV_SKIP_REPEAT_EMPTY_TARGET")
         self._joint_phase_delivery_shadow = is_enabled("CDB_AV_JOINT_PHASE_DELIVERY_SHADOW")
@@ -3109,6 +3184,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
 
     def reconcile(self):
         super().reconcile()
+        if getattr(self, "_host_target_prefill", False):
+            for rid in self._target_host.keys() - self.ready.keys():
+                self._drop_target_host(rid)
         invalid=[rid for rid in self.cached_leases if rid not in self.s.requests
             or self.s.requests[rid].is_finished() or self.s.requests[rid].status!=RequestStatus.RUNNING]
         self.discard_cached(invalid,'ended_or_preempted')

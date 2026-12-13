@@ -502,6 +502,8 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     req_index += 1
                     continue
+                if getattr(p2, "_host_target_prefill", False):
+                    num_new_tokens -= p2.materialize_target_ready_prefix(request, num_new_tokens)
             elif (getattr(p2, 'safe_kv_enabled', False) is True
                     and not p2.target_allocation_fits_kv(request, num_new_tokens)):
                 combined = getattr(p2, "_combined_prefill_reclaim", False) is True

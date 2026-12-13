@@ -92,3 +92,47 @@ def test_host_trim_saves_valid_pages_only_and_declines_full_store(monkeypatch):
     ack = worker_rpc(runner, "p2_trim_target_suffix_for_prefill", payload)
     assert ack["released"] == [2, 4]
     assert store._transfer.call_args.args[1].block_ids.tolist() == [2]
+
+
+@pytest.mark.parametrize("host_declines", [True, False])
+def test_target_host_prefix_restore_keeps_fallback_query(monkeypatch, host_declines):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.spec_decode.cdb_av_kv_reuse import ReuseDraftQueue
+
+    runner, store = make_worker(monkeypatch)
+    queue = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    queue.block_size = 16
+    queue._target_host = {}
+    queue._verify_temporary = {}
+    queue._host_target_prefill = True
+    row = NS(request_id="request", num_tokens=18, num_computed_tokens=17)
+    queue.ready = {"request": {"tokens": [7, 8]}}
+    pool = BlockPool(10, False, 16)
+    owned = pool.get_new_blocks(2)
+    peer, = pool.get_new_blocks(1)
+    filler = pool.get_new_blocks(pool.get_num_free_blocks())
+    initial = [block.block_id for block in owned]
+    runner.requests["request"].block_ids = (initial.copy(),)
+    runner.requests["peer"].block_ids = ([peer.block_id],)
+    queue._exact_reclaim_deficit = True
+    manager = NS(block_pool=pool, coordinator=NS(get_blocks=lambda rid: (owned,)),
+                 get_block_ids=lambda rid: ([block.block_id for block in owned],))
+    queue.s = NS(requests={"request": row}, kv_cache_manager=manager)
+    queue.rpc = lambda operation, data: worker_rpc(runner, "p2_" + operation, data)
+    if host_declines:
+        store.free["Target"].clear()
+    assert queue._transfer_target_prefill_pages(
+        "head", {"request": 1}, {"request": (17, owned, 1)}, 1, 0, 100)
+    assert row.num_computed_tokens == 16 and len(owned) == 1
+    assert (row.request_id in queue._target_host) is not host_declines
+    head, = pool.get_new_blocks(1)
+    assert head.block_id == initial[-1]
+    runner.requests["head"] = NS(block_ids=([head.block_id],))
+    pool.free_blocks(filler)
+    owned.extend(pool.get_new_blocks(1))
+    count = 1 + 2 + 1
+    restored = queue.materialize_target_ready_prefix(row, count)
+    assert restored == int(not host_declines)
+    assert not queue._target_host and not store.snapshots
+    assert row.num_computed_tokens + count - restored == 20
+    assert queue.ready[row.request_id]["target_rebuild"] == int(host_declines)
