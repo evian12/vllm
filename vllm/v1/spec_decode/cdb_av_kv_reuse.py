@@ -1150,6 +1150,9 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 [rid for rid in ready_ids if rid in running_ids], token_budget)
             planned_ids = set(planned)
             candidates = [*planned, *(rid for rid in ready_ids if rid not in planned_ids)]
+            composition = self._choose_target_composition(planned, occupied, token_budget)
+            if composition is not None:
+                return composition
             if (getattr(self, "_online_mix_waiting_prefill", False)
                     and len(planned) == capacity
                     and self.online_prefill_fits(
@@ -1186,11 +1189,124 @@ class ReuseDraftQueue(PersistentDraftQueue):
             handoff = self._blocked_ready_progress_handoff(selected, occupied, token_budget)
             if handoff:
                 return handoff
+        composition = self._choose_target_composition(selected, occupied, token_budget)
+        if composition is not None:
+            return composition
         if (getattr(self, "_online_mix_waiting_prefill", False)
                 and capacity > 1 and len(selected) == capacity
                 and self.online_prefill_fits(selected[:-1], occupied, token_budget)):
             return selected[:-1]
         return selected
+
+    def _choose_target_composition(self, verify, occupied, token_budget):
+        costs = getattr(self, "_composition_costs", None)
+        s = self.s
+        if (costs is None or not costs.profiles or not s.waiting or token_budget is None
+                or len(verify) != s.max_num_running_reqs
+                or any(req.request_id not in self.ready and req.request_id not in occupied
+                       for req in s.running)):
+            return None
+        from dataclasses import replace
+        from itertools import islice
+        from vllm.v1.spec_decode.cdb_av_draft_deadline import price_target_compositions
+        from vllm.v1.spec_decode.cdb_av_kv_progress import has_refill_demand, progress_sequence
+
+        verify = tuple(verify)
+        first = []
+        max_chunk = s.scheduler_config.long_prefill_token_threshold or token_budget
+        for request in islice(s.waiting, 2):
+            if (request.status != RequestStatus.WAITING or request.num_computed_tokens
+                    or request.num_output_tokens or request.has_encoder_inputs
+                    or request.lora_request is not None
+                    or not 0 < request.num_prompt_tokens <= max_chunk):
+                break
+            first.append(request)
+        if not first:
+            return None
+
+        verify_inputs = tuple(len(self.ready[rid]["tokens"]) + 1 +
+                              self.target_rebuild_inputs(rid, self.ready[rid]) for rid in verify)
+        prefill_inputs = tuple(req.num_prompt_tokens for req in first)
+        priced = []
+        for n in range(len(first)+1):
+            split = len(verify)-n
+            if (costs.estimate(verify_inputs[:split], prefill_inputs[:n]) is not None
+                    and costs.estimate(verify_inputs[split:], prefill_inputs[n:]) is not None):
+                priced.append(n)
+        if len(priced) < 2:
+            return None
+        margin, page = self._kv_progress_margin(), self.block_size
+        target_free = s.kv_cache_manager.block_pool.get_num_free_blocks()
+        draft_free = self.draft_pool.get_num_free_blocks()
+        claims = {claim.request_id: claim for claim in self._safe_kv_claims()}
+        pin = self._live_progress_id(claims.values())
+        growth = tuple(max(0, (s.requests[rid].num_computed_tokens+count+page-1)//page
+                               - claims[rid].target) for rid, count in zip(verify, verify_inputs, strict=True))
+        first_claims = [self._safe_kv_claims(req)[-1] for req in first]
+        active = set(self.leases)
+        staged = {r.request_id for r in s.running} - (active | self.ready.keys() | self.inflight.keys())
+        fully_reserved = self._complete_domain_reservations_fit()
+
+        feasible = []
+        for n in priced:
+            split = len(verify)-n
+            if (sum(verify_inputs[:split])+sum(prefill_inputs[:n]) > token_budget
+                    or sum(verify_inputs[split:])+sum(prefill_inputs[n:]) > token_budget):
+                continue
+            shadow = claims.copy()
+            for rid, extra in zip(verify[:split], growth[:split], strict=True):
+                shadow[rid] = replace(claims[rid], target=claims[rid].target+extra)
+            target_left = target_free - sum(growth[:split])
+            draft_left = draft_free
+            staged_now = staged.copy()
+            for claim, prompt in zip(first_claims[:n], prefill_inputs[:n], strict=True):
+                if not has_refill_demand(s.max_num_running_reqs, active, staged_now,
+                                         progress=pin, fully_reserved=fully_reserved):
+                    break
+                target = (prompt+page-1)//page
+                draft = (prompt+page)//page
+                target_left -= target
+                draft_left -= draft
+                shadow[claim.request_id] = replace(claim, target=target, draft=draft)
+                staged_now.add(claim.request_id)
+            else:
+                if (target_left >= 0 and draft_left >= 0
+                        and all(claim.target <= claim.max_target and claim.draft <= claim.max_draft
+                                for claim in shadow.values())
+                        and progress_sequence(target_left, draft_left, shadow.values(),
+                                              margin=margin, progress=pin) is not None):
+                    feasible.append(n)
+        history = self._draft_deadline
+        if not feasible or history.draft_step_s is None:
+            return None
+        seconds = time.monotonic()
+        wall = time.time()
+        multipliers = (1., 1.5, 2.)
+        verify_slack = []
+        for rid in verify:
+            stream = self._simple_stream.get(rid)
+            delivery = history.last_delivery.get(rid)
+            if stream is None or delivery is None:
+                return None
+            start, delivered = stream
+            count = min(delivery[1], len(self.ready[rid]["tokens"])+1)
+            verify_slack.append(tuple(start+history.budget_s*m*(delivered+count)-seconds
+                                      for m in multipliers))
+        prefill_slack = [tuple(req.arrival_time+self._composition_ttft*m-wall for m in multipliers)
+                         for req in first]
+        baseline = int(self.online_prefill_fits(verify[:-1], occupied, token_budget))
+        selected = price_target_compositions(
+            costs, verify_inputs, prefill_inputs, feasible=feasible, baseline=baseline,
+            gap=history.draft_step_s, verify_slack=verify_slack, prefill_slack=prefill_slack)
+        if selected is None:
+            return None
+        planned = verify[:len(verify)-selected]
+        rank = {rid: i for i, rid in enumerate(planned)}
+        s.running.sort(key=lambda request: rank.get(request.request_id, len(rank)))
+        logger.info("[CDB_TARGET_COMPOSITION] %s", json.dumps(dict(
+            window=self.window, old_prefill=baseline, prefill=selected, verify=planned,
+            first=[req.request_id for req in first[:selected]])))
+        return planned
 
     def _blocked_ready_progress_handoff(self, selected, occupied, token_budget):
         from vllm.v1.spec_decode.cdb_av_kv_progress import (
@@ -2354,7 +2470,13 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if free_after > free_before and self._target_page_wait:
             self._target_release_at = self._target_forward_settled_ns
         sample = self.__dict__.pop("_target_batch_observation", None)
-        if sample is not None:
+        composition = getattr(self, "_composition_costs", None)
+        if sample is not None and composition is not None:
+            elapsed = self._target_forward_settled_ns/1e9 - sample.started
+            if elapsed > 0 and sample.received.keys() == set((*sample.verify, *sample.prefill)):
+                composition.observe(len(sample.verify), len(sample.prefill), sample.verify_inputs,
+                                    sample.prefill_inputs, elapsed)
+        elif sample is not None:
             settled = sample.settle(self._target_batch_cost, self._target_forward_settled_ns/1e9)
             if settled is not None and sample.prefill:
                 logger.info("[CDB_SETTLED_TARGET_MIX] %s", json.dumps(settled))
@@ -2886,8 +3008,18 @@ class ReuseDraftQueue(PersistentDraftQueue):
         from vllm.v1.spec_decode.cdb_av_draft_deadline import DraftDeadline
         self._draft_deadline = DraftDeadline.from_env()
         self._simple_carry = is_enabled("CDB_AV_SIMPLE_CARRY")
-        if self._simple_carry:
+        composition = is_enabled("CDB_AV_TARGET_COMPOSITION")
+        if self._simple_carry or composition:
             self._simple_stream: dict[str, tuple[float, int]] = {}
+        if composition:
+            from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetCompositionCosts
+            from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
+
+            if self._draft_deadline is None or not self.progress_kv_enabled or not self.online_phase_enabled:
+                raise ValueError("Target composition requires online two-domain delivery history")
+            self._composition_costs = TargetCompositionCosts()
+            self._composition_ttft = online_wait_seconds("CDB_AV_TARGET_COMPOSITION_TTFT_MS", 0)
+        if self._simple_carry:
             from vllm.v1.spec_decode.cdb_av_online_phase import online_wait_seconds
 
             if (self._draft_deadline is None or not self.online_phase_enabled
@@ -3439,7 +3571,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 request = self.s.requests.get(rid)
                 if request is None or request.is_finished():
                     self._draft_deadline.forget(rid)
-                    if getattr(self, "_simple_carry", False):
+                    if hasattr(self, "_simple_stream"):
                         self._simple_stream.pop(rid, None)
         if getattr(self, "_joint_prefill_delivery", False):
             self._joint_prefill_deferred.difference_update(
@@ -3526,7 +3658,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     and len(output.scheduled_spec_decode_tokens) == len(output.num_scheduled_tokens)
                     else None)
             self._draft_deadline.begin_target(time.monotonic(), rows)
-        if getattr(self, "_target_batch_cost", None) is not None:
+        composition = getattr(self, "_composition_costs", None) is not None
+        if composition or getattr(self, "_target_batch_cost", None) is not None:
             from vllm.v1.spec_decode.cdb_av_draft_deadline import TargetBatchObservation
 
             verify = tuple(output.scheduled_spec_decode_tokens)
@@ -3534,7 +3667,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             prefill = tuple(tokens.keys()-output.scheduled_spec_decode_tokens.keys())
             self.__dict__.pop("_target_batch_observation", None)
             ordered = getattr(self, "_two_target_order_pricing", False)
-            if (verify or (ordered and prefill)) and len(prefill) <= 1 and all(
+            if (verify or ((ordered or composition) and prefill)) and len(prefill) <= (2 if composition else 1) and all(
                     not self.s.requests[r].num_output_tokens for r in prefill):
                 self._target_batch_observation = TargetBatchObservation(
                     verify, prefill, sum(tokens[r] for r in verify),
@@ -3574,7 +3707,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             self._draft_deadline.observe_commit(
                 req.request_id, at, len(drafts or ()), len(generated),
             )
-            if getattr(self, "_simple_carry", False):
+            if hasattr(self, "_simple_stream"):
                 rid = req.request_id
                 first = self._simple_stream.get(rid)
                 # Match the SSE denominator by excluding the first delivery.

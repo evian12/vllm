@@ -174,6 +174,57 @@ class TargetBatchCost:
         return profile[1] if profile is not None and profile[0] >= 4 else None
 
 
+@dataclass
+class TargetCompositionCosts:
+    profiles: dict[tuple[int, int, int, int], tuple[int, float]] = field(default_factory=dict)
+
+    @staticmethod
+    def shape(verify, prefill):
+        return len(verify), len(prefill), (sum(verify)+7)//8, (sum(prefill)+127)//128
+
+    def observe(self, verify_rows, prefill_rows, verify_inputs, prefill_inputs, elapsed):
+        key = verify_rows, prefill_rows, (verify_inputs+7)//8, (prefill_inputs+127)//128
+        count, previous = self.profiles.get(key, (0, elapsed))
+        self.profiles[key] = count+1, DraftDeadline._mean(previous, elapsed)
+
+    def estimate(self, verify, prefill):
+        sample = self.profiles.get(self.shape(verify, prefill))
+        return sample[1] if sample and sample[0] >= 4 else None
+
+
+def price_target_compositions(cost, verify, prefill, *, feasible, baseline, gap,
+                              verify_slack, prefill_slack):
+    """Compare two Target batches that complete the same known work."""
+    def quote(first_prefill):
+        split = len(verify) - first_prefill
+        first = cost.estimate(verify[:split], prefill[:first_prefill])
+        second = cost.estimate(verify[split:], prefill[first_prefill:])
+        if first is None or second is None:
+            return None
+        end = first + gap + second
+        delays = (first,) * split + (end,) * first_prefill
+        delays += (first,) * first_prefill + (end,) * (len(prefill) - first_prefill)
+        return end, delays
+
+    if baseline not in feasible:
+        return None
+    original = quote(baseline)
+    if original is None:
+        return None
+    slack = (*verify_slack, *prefill_slack)
+    choices = []
+    for count in feasible:
+        option = quote(count)
+        if option is None or option[0] >= original[0]:
+            continue
+        if any(before <= deadline < after
+               for before, after, thresholds in zip(original[1], option[1], slack, strict=True)
+               for deadline in thresholds):
+            continue
+        choices.append((option[0], abs(count - baseline), count))
+    return min(choices)[-1] if choices else None
+
+
 @dataclass(frozen=True)
 class TargetOrderPrice:
     mixed_seconds: float

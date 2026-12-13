@@ -148,3 +148,41 @@ def test_order_estimate_requires_real_history_and_valid_mode(monkeypatch):
     monkeypatch.setenv("CDB_AV_DRAFT_ORDER_OBJECTIVE", "unknown")
     with pytest.raises(ValueError, match="OBJECTIVE"):
         DraftDeadline.from_env()
+
+def test_target_compositions_compare_same_work_and_preserve_recoverable_slos():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import (
+        TargetCompositionCosts, price_target_compositions,
+    )
+
+    costs = TargetCompositionCosts()
+    verify = (4, 4, 4, 4)
+    prefill = (200, 200)
+    profiles = (
+        (4, 0, 16, 0, .010), (0, 2, 0, 400, .064),
+        (3, 1, 12, 200, .030), (1, 1, 4, 200, .030),
+        (2, 2, 8, 400, .030), (2, 0, 8, 0, .008),
+    )
+    for _ in range(4):
+        for sample in profiles:
+            costs.observe(*sample)
+    kwargs = dict(feasible=(0, 1, 2), baseline=1, gap=.004,
+                  verify_slack=((.080,),)*4, prefill_slack=((.080,),)*2)
+    assert price_target_compositions(costs, verify, prefill, **kwargs) == 2
+    assert price_target_compositions(costs, verify, prefill,
+                                     **(kwargs | dict(feasible=(0, 1)))) is None
+    kwargs["verify_slack"] = ((.080,), (.080,), (.035, .070), (.080,))
+    assert price_target_compositions(costs, verify, prefill, **kwargs) is None
+
+
+def test_target_compositions_require_observed_costs_for_the_full_horizon():
+    from vllm.v1.spec_decode.cdb_av_draft_deadline import (
+        TargetCompositionCosts, price_target_compositions,
+    )
+
+    costs = TargetCompositionCosts()
+    for _ in range(10):
+        costs.observe(2, 2, 8, 400, .020)
+        costs.observe(2, 0, 8, 0, .004)
+    assert price_target_compositions(
+        costs, (4,)*4, (200, 200), feasible=(0, 1, 2), baseline=1, gap=.004,
+        verify_slack=((.050,),)*4, prefill_slack=((.050,),)*2) is None
