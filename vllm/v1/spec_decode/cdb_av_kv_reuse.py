@@ -1003,6 +1003,8 @@ class _CycleService:
         self.totals = Counter()
         self.counts = Counter()
         self.groups = Counter()
+        self.extensions = Counter()
+        self.awaiting_extension = {}
 
     def charge(self, key, started):
         self.totals[key] += time.monotonic_ns() - started
@@ -1034,11 +1036,13 @@ class _CycleService:
                 logger.info("[CDB_CYCLE_SERVICE] %s", json.dumps(dict(
                     start=self.wall, end=wall, elapsed_ns=elapsed,
                     remaining_ns=elapsed - sum(self.totals.values()),
-                    spans_ns=self.totals, counts=self.counts, shapes=self.groups)))
+                    spans_ns=self.totals, counts=self.counts, shapes=self.groups,
+                    extensions=self.extensions)))
             self.wall, self.began = wall, now
             self.totals.clear()
             self.counts.clear()
             self.groups.clear()
+            self.extensions.clear()
 
 
 class ReuseDraftQueue(PersistentDraftQueue):
@@ -1081,13 +1085,48 @@ class ReuseDraftQueue(PersistentDraftQueue):
                       for r in self.s.running),
                 tuple(self.draft_wait), tuple(self.ready), tuple(self.inflight))
 
-    def offer_draft_extension(self, status):
-        # The normal in-window planner has already returned no plans.
-        if (self.s.waiting or not status['active_req_ids'] or status['slots'] < 1
+    def offer_draft_extension(self, status, *, continuing=False):
+        if ((self.s.waiting and not continuing)
+                or not status['active_req_ids'] or status['slots'] < 1
                 or len(status['active_req_ids']) >= self.s.max_num_scheduled_tokens
                 or status['remaining_steps'] == 0):
             return
-        for ticket in status.get('draft_extension_offers', ()):
+        offers = status.get('draft_extension_offers', ())
+        head = None
+        if self.s.waiting:
+            if (not offers or not getattr(self, "_mixed_prefill_budgets", None)
+                    or not getattr(self, "_draft_on_demand", False)
+                    or not getattr(self, "online_phase_enabled", False)
+                    or getattr(self, "_draft_deadline", None) is None
+                    or status.get("page_limited_ready") or status.get("prefill_pending")):
+                return
+            # Only occupy a spare row of an independently backed Decode.
+            # Target still chooses the phase before the ticket can be taken.
+            if not any(status["progress"][peer] > 0 and (
+                       self.s.requests[peer].num_tokens - 1 + status["progress"][peer]
+                       < len(self.leases[peer]) * self.block_size)
+                       for peer in status["active_req_ids"]):
+                return
+            head = self.s.waiting.peek_request()
+            ranked = []
+            for offer in offers:
+                rid, _, _, progress = offer
+                req = self.s.requests[rid]
+                service = self._draft_deadline.service.get(rid)
+                if (not service or rid in getattr(self, "_window_ready_trims", {})
+                        or getattr(self, "_verify_cache_debt", {}).get(rid, 0)
+                        or not self.has_confirmed_draft_context(req)
+                        or progress >= self.max_k
+                        or progress + 2 > self.s.max_num_scheduled_tokens
+                        or (req.num_computed_tokens + progress + 2
+                            > len(self.s.kv_cache_manager.get_block_ids(rid)[0]) * self.block_size)
+                        or req.num_tokens - 1 + progress >= len(self.leases[rid]) * self.block_size):
+                    continue
+                calls, proposed, emitted = service
+                if proposed and emitted > calls:
+                    ranked.append(((emitted - calls) / proposed, offer))
+            offers = [row for _, row in sorted(ranked, key=lambda item: -item[0])]
+        for ticket in offers:
             rid, _, _, progress = ticket
             request = self.s.requests[rid]
             if (request.max_tokens - request.num_output_tokens < progress + 2
@@ -1097,14 +1136,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if (getattr(self, "_draft_on_demand", False)
                     and request.num_tokens - 1 + progress >= len(self.leases[rid]) * self.block_size):
                 continue
-            self._draft_extension_pending = (tuple(ticket), self._draft_extension_snapshot())
+            self._draft_extension_pending = (tuple(ticket), self._draft_extension_snapshot(), head)
             return
 
     def take_draft_extension(self):
         pending = self.__dict__.pop('_draft_extension_pending', None)
-        if pending is None or self.s.waiting:
+        if pending is None:
             return None
-        ticket, snapshot = pending
+        ticket, snapshot, head = pending
+        if ((head is None and self.s.waiting)
+                or (head is not None and (not self.s.waiting or self.s.waiting.peek_request() is not head))):
+            return None
         rid, window, step, _ = ticket
         if (window != self.window or step != self._p3_steps or rid not in self.leases
                 or self._draft_extension_snapshot() != snapshot):
@@ -4310,6 +4352,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 if other not in self.s.requests:
                     del self._target_orders_pending[head]
 
+        if meter and meter.awaiting_extension:
+            for rid, (req, _) in tuple(meter.awaiting_extension.items()):
+                if self.s.requests.get(rid) is not req or req.is_finished():
+                    del meter.awaiting_extension[rid]
         if measure:
             meter.charge("reconcile", started)
 
@@ -4475,6 +4521,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def committed(self,req,drafts,generated):
         record=self.inflight.get(req.request_id)
         super().committed(req,drafts,generated)
+        if (meter := getattr(self, "_cycle_service", None)) and meter.awaiting_extension:
+            ack = meter.awaiting_extension.pop(req.request_id, None)
+            if ack and ack[0] is req and drafts and len(drafts) == ack[1]:
+                meter.extensions["verified"] += 1
+                if generated and len(generated) > len(drafts):
+                    meter.extensions["accepted_with_bonus"] += 1
         if getattr(self, "_mixed_prefill_budgets", ()) and drafts and generated:
             if hasattr(self, "_verified_depths"):
                 depths = self._verified_depths
@@ -5065,6 +5117,11 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 and not status.get("prefill_pending") and status.get("delivery_active")
                 and (status["ready_req_ids"] or self.ready)):
             self._observe_draft_boundary_delivery(status, reason)
+        if (reason is None and not admitted and getattr(self, "_draft_extension_enabled", False)
+                and status.get("draft_extension_offers") and status.get("slots")
+                and self.s.waiting and self._uses_mixed_prefill and self.draft_wait_enabled):
+            # Prefill, Verify and ordinary refill retain their decisions.
+            self.offer_draft_extension(status, continuing=True)
         return reason
 
     def _empty_target_state(self, worker_ready):
@@ -5493,6 +5550,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         result=super().rpc(operation,payload)
         if timed:
             meter.charge(operation, rpc_start)
+        if operation == "step" and meter and result.get("draft_extension") and self.s.waiting:
+            ack = result["draft_extension"]
+            rid = ack["request"]
+            meter.extensions["ack"] += 1
+            meter.extensions[f"rows_{1 + len(ack['normal_rows'])}"] += 1
+            meter.awaiting_extension[rid] = self.s.requests[rid], ack["after"]
         if operation == "step" and priced:
             self._priced_step += 1
         if (operation == "step" and getattr(self, "_prefill_draft_handoff", False)

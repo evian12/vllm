@@ -104,3 +104,69 @@ def test_queue_respects_existing_kv_safety_check(queue):
     queue.draft_allocation_fits_kv = lambda *_: False
     offer(queue)
     assert queue.take_draft_extension() is None
+
+
+class Waiting(list):
+    def peek_request(self):
+        return self[0]
+
+
+@pytest.fixture
+def spare(queue):
+    queue.s.waiting = Waiting([object()])
+    queue.max_k, queue.block_size = 8, 16
+    queue.online_phase_enabled = queue._draft_on_demand = True
+    queue._draft_extension_enabled = queue._uses_mixed_prefill = queue.draft_wait_enabled = True
+    queue._mixed_prefill_budgets = [(1, .01)]
+    queue._draft_deadline = SimpleNamespace(service={"fresh": (3, 8, 7)})
+    queue.s.requests["fresh"].num_computed_tokens = 39
+    queue.s.requests["normal"] = SimpleNamespace(num_tokens=15)
+    queue.leases = {"fresh": [1, 2, 3], "normal": [4]}
+    queue.s.kv_cache_manager = SimpleNamespace(get_block_ids=lambda _: ([1, 2, 3],))
+    return queue, dict(active_req_ids=["normal"], slots=3, remaining_steps=None,
+                       progress={"normal": 1, "fresh": 5}, draft_extension_offers=[TICKET])
+
+
+@pytest.mark.parametrize("case", ["eligible", "target", "refilled", "arrival", "before_phase"])
+def test_spare_slot_respects_phase_and_refill(spare, monkeypatch, case):
+    from vllm.v1.spec_decode.cdb_av_persistent import PersistentDraftQueue
+
+    q, status = spare
+    reason = "ready_batch" if case == "target" else None
+    monkeypatch.setattr(PersistentDraftQueue, "online_target_reason", lambda *_: reason)
+    monkeypatch.setattr(q, "_arrival_before_drain", lambda *_: False)
+    q.offer_draft_extension(status)
+    if case != "before_phase":
+        assert q.online_target_reason(status, ["other"] if case == "refilled" else []) == reason
+    if case == "arrival":
+        q.s.waiting.insert(0, object())
+    assert q.take_draft_extension() == (TICKET if case == "eligible" else None)
+    assert q.take_draft_extension() is None
+
+
+@pytest.mark.parametrize("case", ["no_peer_room", "no_target", "no_draft", "trim", "debt",
+                                  "no_yield", "limit", "stale", "pending", "page_stop"])
+def test_spare_extension_requires_backing(spare, case):
+    q, status = spare
+    if case == "no_peer_room":
+        status["progress"]["normal"] = 2
+    elif case == "no_target":
+        q.s.kv_cache_manager.get_block_ids = lambda _: ([1, 2],)
+    elif case == "no_draft":
+        q.leases["fresh"].pop()
+    elif case == "trim":
+        q._window_ready_trims = {"fresh": {}}
+    elif case == "debt":
+        q._verify_cache_debt = {"fresh": 1}
+    elif case == "no_yield":
+        q._draft_deadline.service["fresh"] = (3, 8, 3)
+    elif case == "limit":
+        q.max_k = 5
+    elif case == "pending":
+        status["prefill_pending"] = True
+    elif case == "page_stop":
+        status["page_limited_ready"] = ["other"]
+    q.offer_draft_extension(status, continuing=True)
+    if case == "stale":
+        q.snapshot = (4, 5)
+    assert q.take_draft_extension() is None
