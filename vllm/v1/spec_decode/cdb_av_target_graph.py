@@ -60,6 +60,13 @@ def validate_sequence_floor(floor, max_model_len):
         raise ValueError('Invalid Target Graph sequence floor')
 
 
+def target_graph_query_bound(num_speculative_tokens: int) -> int:
+    """Bound only replay. A longer live query runs eagerly as one batch."""
+    if type(num_speculative_tokens) is not int or not 0 <= num_speculative_tokens <= 16:
+        raise ValueError("Unsupported Target graph speculative length")
+    return min(num_speculative_tokens + 1, 9)
+
+
 def graph_key(meta, starts, *, n, capacity, max_query, max_model_len,
               dynamic=False, seq_floor=0):
     """Use the already prepared CPU shadow, never a hot-path D2H reduction."""
@@ -222,9 +229,10 @@ class TargetFullGraph:
             dtype=str(cfg.model_config.dtype), context_limit=self.context_limit,
             max_model_len=cfg.model_config.max_model_len)))
         self.capacity = cfg.scheduler_config.max_num_seqs
-        self.max_query = cfg.speculative_config.num_speculative_tokens + 1
+        self.max_query = target_graph_query_bound(
+            cfg.speculative_config.num_speculative_tokens)
         self.max_model_len = cfg.model_config.max_model_len
-        if (self.capacity != 4 or not 1 <= self.max_query <= 9
+        if (self.capacity != 4
                 or not 1 <= self.max_model_len <= self.context_limit or runner.model.training
                 or getattr(cfg.model_config, 'enable_sleep_mode', False)):
             raise ValueError('Unsupported Target full Graph size/training domain')

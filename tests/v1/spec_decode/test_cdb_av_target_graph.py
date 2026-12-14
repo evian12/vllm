@@ -15,6 +15,7 @@ from vllm.v1.spec_decode.cdb_av_target_graph import (
     query_domain_matches,
     validate_sequence_floor,
     target_graph_timing_config,
+    target_graph_query_bound,
 )
 
 
@@ -70,6 +71,38 @@ def test_invalid_metadata_falls_back(changes):
 def test_capacity_and_long_query_fall_back():
     assert key(metadata((1,1,1,1,1))) is None
     assert key(metadata((10,))) is None
+
+
+@pytest.mark.parametrize("cap", [0, 1, 2, 4, 8, 9, 12, 16])
+def test_graph_limit_independent_of_speculation_cap(cap):
+    assert target_graph_query_bound(cap) == min(cap + 1, 9)
+
+
+@pytest.mark.parametrize("cap", [-1, 17, None, True, 8.0])
+def test_invalid_graph_cap(cap):
+    with pytest.raises(ValueError):
+        target_graph_query_bound(cap)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("queries", [(1,), (1, 3, 9, 7), (9,) * 4,
+                                      (10,), (2, 17, 1, 1), (17,) * 4])
+def test_k16_preserves_live_layout_and_reuses_only_validated_graphs(dynamic, queries):
+    m = metadata(queries)
+    starts = m.query_start_loc.tolist()
+    k = graph_key(m, starts, n=sum(queries), capacity=4,
+                  max_query=target_graph_query_bound(16), max_model_len=1024,
+                  dynamic=dynamic)
+    if max(queries) > 9:
+        assert k is None
+    else:
+        assert k == graph_key(m, starts, n=sum(queries), capacity=4,
+                              max_query=target_graph_query_bound(8), max_model_len=1024,
+                              dynamic=dynamic)
+        assert k is not None
+    assert m.max_query_len == max(queries)
+    assert m.num_actual_tokens == sum(queries)
+    assert m.query_start_loc.tolist() == starts
 
 
 def test_current_slot_and_row_mapping_copied_without_buffer_replacement():
