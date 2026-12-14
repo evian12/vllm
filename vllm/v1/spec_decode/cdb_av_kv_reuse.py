@@ -5034,7 +5034,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _arrival_before_drain(self, status):
         """Price a spare first-token row at an acknowledged Draft boundary."""
         s = self.s
-        if (not s.waiting or len(s.running) >= s.max_num_running_reqs
+        capacity = s.max_num_running_reqs
+        if (not s.waiting or len(s.running) > capacity
                 or status.get("prefill_pending") or not status["active_req_ids"]
                 or any(not r.num_output_tokens for r in s.running)):
             return False
@@ -5054,6 +5055,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
         progress = status["progress"]
         fresh = {rid: progress[rid] for rid in status["ready_req_ids"]}
         ready = (*self.ready, *fresh)
+        full = len(s.running) == capacity
+        if full:
+            # Active Draft rows stay frozen on Target. Require a real mixed
+            # batch and account for every resident before using its spare row.
+            cohort = (*ready, *status["active_req_ids"])
+            if (not 0 < len(ready) < capacity or len(cohort) != capacity
+                    or set(cohort) != {r.request_id for r in s.running}):
+                return False
         # Estimate the longest remaining service, conditioning each row on
         # having survived its current depth. Never force a Worker stop.
         steps = 0.
@@ -5083,7 +5092,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             return False
         self._arrival_turn = dict(window=self.window, head=head.request_id, age=age, tier=tier,
                                   soon=soon, later=later, draft_step=step, steps=steps,
-                                  service=service, planned=ready, active=list(status["active_req_ids"]))
+                                  service=service, planned=ready, active=list(status["active_req_ids"]),
+                                  full_cohort=full)
         return True
 
     def online_target_reason(self, status, admitted):

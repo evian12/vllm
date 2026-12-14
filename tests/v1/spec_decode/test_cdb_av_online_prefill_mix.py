@@ -914,6 +914,8 @@ def test_late_prefill_competes_with_attainable_live_delivery(monkeypatch, case):
     "carry", "mix", "published", "full", "already_due", "drains_soon", "headroom",
     "pending", "admitted", "no_service", "no_lengths", "budget", "blocked",
     "verify_blocked", "chunk", "existing", "next_tier", "ready_due", "preparing",
+    "cohort", "cohort_full_mix", "cohort_stale", "cohort_over", "cohort_kv",
+    "cohort_verify", "cohort_early", "cohort_demand", "cohort_drain",
 ])
 def test_arrival_prices_remaining_draft_against_first_token(monkeypatch, case):
     from types import SimpleNamespace as NS
@@ -941,22 +943,34 @@ def test_arrival_prices_remaining_draft_against_first_token(monkeypatch, case):
              scheduler_config=NS(long_prefill_token_threshold=8 if case == "chunk" else 0),
              running=[NS(num_output_tokens=int(case != "preparing")) for _ in
                       range(4 if case == "full" else 1 + len(q.ready) + len(fresh))])
-    q.target_refill_demand_allows = lambda: True
-    q.target_allocation_fits_kv = lambda *a, **kw: case != "blocked"
+    q.target_refill_demand_allows = lambda: case != "cohort_demand"
+    q.target_allocation_fits_kv = lambda *a, **kw: case not in ("blocked", "cohort_kv")
     def preview(ready, budget, worker_ready):
         assert budget == 48 and worker_ready == {k: 2 for k in fresh}
-        return [] if case == "verify_blocked" else ready
+        return [] if case in ("verify_blocked", "cohort_verify") else ready
     q._durable_verify_batch = preview
     status = dict(active_req_ids=["a"], ready_req_ids=fresh, prefill_pending=case == "pending",
                   progress={"a": 6 if case == "drains_soon" else 2, "b": 2})
+    if case.startswith("cohort"):
+        q.s.running = [NS(request_id=k, num_output_tokens=1) for k in
+                       ("abcde" if case == "cohort_over" else "abcd")]
+        fresh = list("bcd" if case == "cohort_full_mix" else "b")
+        active = ["a"] if len(fresh) == 3 else list("ace" if case == "cohort_stale" else "acd")
+        q._online_ready_since = {k: 9.99 for k in fresh}
+        if case == "cohort_early":
+            head.arrival_time = 29.995
+        progress = {k: 6 if case == "cohort_drain" and k in active else 2
+                    for k in fresh + active}
+        status.update(active_req_ids=active, ready_req_ids=fresh, progress=progress)
     result = q.online_target_reason(status, ["n"] if case == "admitted" else [])
-    if case in ("carry", "mix", "published", "next_tier"):
+    if case in ("carry", "mix", "published", "next_tier", "cohort", "cohort_full_mix"):
         assert result == "arrival_before_drain"
         quote = q._arrival_turn
         assert quote["steps"] == 4
         assert quote["soon"] <= quote["tier"] < quote["later"]
         assert quote["tier"] == (.090 if case == "next_tier" else .060)
-        assert quote["planned"] == (("b",) if case in ("mix", "published") else ())
+        assert quote["full_cohort"] == case.startswith("cohort")
+        assert quote["planned"] == tuple(q.ready) + tuple(fresh)
     else:
         assert result == ("ready_wait" if case == "existing" else None)
         assert not hasattr(q, "_arrival_turn")
