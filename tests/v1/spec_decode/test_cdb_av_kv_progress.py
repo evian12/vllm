@@ -329,3 +329,28 @@ def test_prefill_cohort_protects_both_kv_domains(produced, guard, extra_draft_ho
         candidate, candidate.num_prompt_tokens, computed=0, lookahead=0) is expected
     assert (target.get_num_free_blocks(), draft.get_num_free_blocks()) == before
     assert q.target_allocation_fits_kv(requests[0], 1)
+
+
+@pytest.mark.parametrize("exact,lookahead,target,draft,expected", [
+    (True, 16, 5, 5, True),    # Both domains exactly full at first release.
+    (True, 16, 4, 5, False),
+    (True, 16, 5, 4, False),
+    (True, 0, 5, 5, True),
+    (True, 32, 5, 5, False),   # Larger lookahead still counts on Target.
+    (True, 32, 7, 5, True),
+    (False, 16, 5, 5, False),
+    (False, 16, 15, 13, True),
+    (False, 16, 14, 13, False),
+])
+def test_prefill_forecast_uses_live_claim_padding(exact, lookahead, target, draft, expected):
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = q.max_k = 16
+    q._exact_reclaim_deficit = exact
+    live = State(request_id="live", num_prompt_tokens=16, num_output_tokens=16, max_tokens=32)
+    head = State(request_id="head", num_prompt_tokens=16, num_output_tokens=0, max_tokens=256)
+    q.s = State(running=[live], max_model_len=512, max_num_running_reqs=4,
+                num_lookahead_tokens=lookahead)
+    # The live row holds two pages. Through the next completion it needs
+    # one growth page, the new row needs two, plus padding on both rows.
+    claims = [KVClaim("live", 2, 2, 5, 4), KVClaim("head", 0, 0, 19, 18)]
+    assert q._prefill_cohort_fits(head, claims, target, draft) is expected

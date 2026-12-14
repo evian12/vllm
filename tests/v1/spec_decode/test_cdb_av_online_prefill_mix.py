@@ -647,6 +647,7 @@ def test_retention_depends_on_actual_batch_time(age, first, delay, expected):
 
 @pytest.mark.parametrize("case", [
     "crossing", "draft_short", "target_short", "no_profile", "larger_profile",
+    "draft_margin", "target_margin", "exact_fit",
     "already_late", "can_wait", "deferred", "terminal", "protect_tier", "missed_both", "legacy",
 ])
 def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_path, monkeypatch, case):
@@ -655,9 +656,13 @@ def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_pat
     monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.time", lambda: 10.)
     monkeypatch.setattr("vllm.v1.spec_decode.cdb_av_kv_reuse.time.monotonic", lambda: 10.)
     OPTConfig(max_position_embeddings=512).save_pretrained(tmp_path)
+    # At the first completion the pin takes 9 pages, the other three
+    # residents and the head take 3 each. Each pool has one null block.
+    target_blocks = {"target_short": 21, "exact_fit": 22, "target_margin": 27}.get(case, 34)
+    draft_blocks = {"draft_short": 21, "exact_fit": 22, "draft_margin": 23}.get(case, 35)
     scheduler = create_scheduler(model=str(tmp_path), max_num_seqs=4,
                                  max_num_batched_tokens=64, max_model_len=512,
-                                 num_blocks=27 if case == "target_short" else 34,
+                                 num_blocks=target_blocks,
                                  skip_tokenizer_init=True)
     scheduler.num_lookahead_tokens = 8
     q = ReuseDraftQueue.__new__(ReuseDraftQueue)
@@ -667,7 +672,7 @@ def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_pat
     q._kv_reservation_policy = "domain_refill"
     q._coordinate_verify_recovery = q._preserve_prefill_kv_headroom = True
     q._exact_reclaim_deficit = case != "legacy"
-    q._model_domain_pool = DraftDomainBlockPool(23 if case == "draft_short" else 35, False, 16)
+    q._model_domain_pool = DraftDomainBlockPool(draft_blocks, False, 16)
     q.leases, q.inflight, q.draft_wait, q._target_page_wait = {}, {}, {}, {}
     q.cached_leases, q.ready = {}, {}
     rows = create_requests(num_requests=4, num_tokens=8, max_tokens=128)
@@ -709,7 +714,8 @@ def test_mixed_prefill_preserves_live_progress_without_total_reservation(tmp_pat
                                           require_complete_reservation=True)
     before = q.draft_pool.get_num_free_blocks()
     batch = scheduler.schedule()
-    mixed = case in ("crossing", "larger_profile", "missed_both")
+    mixed = case in ("crossing", "larger_profile", "missed_both",
+                     "draft_margin", "target_margin", "exact_fit")
     assert len(batch.num_scheduled_tokens) == 4
     assert len(batch.scheduled_spec_decode_tokens) == (3 if mixed else 4)
     assert ("head" in batch.num_scheduled_tokens) == mixed

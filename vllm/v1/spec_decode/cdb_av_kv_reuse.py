@@ -2247,6 +2247,14 @@ class ReuseDraftQueue(PersistentDraftQueue):
                                'full-attention, progress reservation, Draft wait, '
                                'no prefix cache/connector/audit, and full Ready token capacity')
 
+    def _target_claim_extra(self):
+        # Exact READY Verify carries its own query without lookahead. Other
+        # Target rows can use lookahead, but do not also verify a query.
+        lookahead = self.s.num_lookahead_tokens
+        if getattr(self, "_exact_reclaim_deficit", False):
+            return max(self.max_k, lookahead)
+        return self.max_k + lookahead
+
     def _safe_kv_claims(self, candidate=None):
         from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinatorNoPrefixCache
         from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -2265,11 +2273,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 raise RuntimeError('KV candidate request identity mismatch')
             requests.append(candidate)
         claims = []
-        lookahead = self.s.num_lookahead_tokens
-        # READY Verify uses its actual candidate query without lookahead.
-        # Ordinary Target work may use lookahead, without a candidate query.
-        target_extra = (max(self.max_k, lookahead) if getattr(self, "_exact_reclaim_deficit", False)
-                        else self.max_k + lookahead)
+        target_extra = self._target_claim_extra()
         for request in requests:
             rid = request.request_id
             end = request.num_prompt_tokens + request.max_tokens
@@ -2360,7 +2364,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         """
         from vllm.v1.spec_decode.cdb_av_kv_progress import complete_reservations_fit
 
-        margin = 2 * self.s.max_num_running_reqs
+        margin = self._kv_progress_margin()
         if complete_reservations_fit(target_free, draft_free, claims, margin=margin):
             return True
 
@@ -2370,12 +2374,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
         horizon = min((tokens for tokens in remaining if tokens), default=0)
         target_room = target_free - margin
         draft_room = draft_free - margin
+        target_extra = self._target_claim_extra()
         for req, claim, tokens in zip(members, claims, remaining, strict=True):
             assert req.request_id == claim.request_id
-            length = (req.num_prompt_tokens + req.num_output_tokens
-                      + min(tokens, horizon) + self.max_k)
-            target_length = min(length + self.s.num_lookahead_tokens, self.s.max_model_len)
-            draft_length = min(length, self.s.max_model_len)
+            length = req.num_prompt_tokens + req.num_output_tokens + min(tokens, horizon)
+            target_length = min(length + target_extra, self.s.max_model_len)
+            draft_length = min(length + self.max_k, self.s.max_model_len)
             target_pages = (target_length + self.block_size - 1) // self.block_size
             draft_pages = (draft_length + self.block_size - 1) // self.block_size
             target_room -= max(0, target_pages - claim.target)
@@ -2400,7 +2404,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         members = (*self.s.running, request)
         room, horizon = cohort_room(
             free, claims, members, block=block, context=context, k=self.max_k,
-            lookahead=self.s.num_lookahead_tokens)
+            lookahead=self._target_claim_extra() - self.max_k)
         assert min(room) < margin
         draft = (min(count + 1 + self.max_k, context) + block - 1) // block
         pin = self._live_progress_id(claims)
