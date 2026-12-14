@@ -2774,7 +2774,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not growth:
             return False
         margin = self._kv_progress_margin()
-        missing = max(1, growth + margin - free[0])
+        # A failed long-term proof is not a physical shortage.
+        missing = growth - free[0]
+        if missing <= 0:
+            return False
         pin = self._live_progress_id(claims.values())
         committed = getattr(self, "_target_committed_slots", {})
         for request in self.s.running:
@@ -2798,7 +2801,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 continue
             logger.info("[CDB_TARGET_UNWRITTEN_RELEASE] %s", json.dumps(dict(
                 donor=donor, receiver=rid, returned=missing, valid=valid,
-                prior_rejected=committed[donor], at_ns=time.monotonic_ns())))
+                prior_rejected=committed[donor], growth=growth, free_before=free[0],
+                at_ns=time.monotonic_ns())))
             return True
         return False
 
@@ -2904,7 +2908,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
         rid = request.request_id
         if (not self._target_verify_deferred_cache or self._verify_temporary
                 or not scheduled_verify or rid not in self.ready
-                or request.num_output_placeholders or rid in self._verify_cache_debt):
+                or request.num_output_placeholders):
             return False
         incumbent = None
         if getattr(self, "_joint_reclaim_batch", False):
@@ -2928,19 +2932,43 @@ class ReuseDraftQueue(PersistentDraftQueue):
         pin = self._live_progress_id(claims)
         needed = (request.num_computed_tokens + count + block - 1) // block
         max_rebuild = request.num_computed_tokens + count - current.target * block
-        if (rid == pin or free < 1 or needed != current.target + 1
+        growth = needed - current.target
+        if (rid == pin or not 0 < growth <= free
                 or current.target == 0 or request.num_computed_tokens > current.target * block
                 or needed > current.max_target
                 or max_rebuild + self.max_k + 1 > self.s.max_num_scheduled_tokens):
             return False
-        # The existing proof must hold if this one temporary page is returned.
-        # Counting the new page here would turn it into a durable reservation.
+        debt = self._verify_cache_debt.get(rid, 0)
+        retry = growth > 1 or debt > 0
+        if retry:
+            # Only join a proven forward after a real wait. The pending
+            # prefix and all candidates must fit in this single query.
+            waited = getattr(self, "_target_page_wait", {}).get(rid)
+            if (not getattr(self, "_exact_reclaim_deficit", False)
+                    or not getattr(self, "_coordinate_verify_recovery", False)
+                    or not getattr(self, "_mixed_prefill_budgets", None)
+                    or waited is None or pin not in scheduled_verify
+                    or request.num_computed_tokens + debt != request.num_tokens - 1
+                    or count != debt + 1 + len(self.ready[rid]["tokens"])):
+                return False
+            # Even if no page survives, the next recovery plus a full
+            # candidate set must fit this row's share of a full batch.
+            if ((max_rebuild + self.max_k + 1) * self.s.max_num_running_reqs
+                    > self.s.max_num_scheduled_tokens):
+                return False
+            cost = self._first_token_service(max_rebuild, len(scheduled_verify))
+            if not cost or (time.monotonic_ns() - waited) * 1e-9 < cost:
+                return False
+        # Prove the original allocation can still progress after returning
+        # every temporary page. Do not credit predicted peer releases.
         from vllm.v1.spec_decode.cdb_av_kv_progress import progress_sequence
 
         if progress_sequence(free, self.draft_pool.get_num_free_blocks(), claims,
                              margin=self._kv_progress_margin(), progress=pin) is None:
             return False
         self._verify_temporary[rid] = current.target
+        if retry:
+            self._verify_retry = rid, needed, free, debt, waited, cost
         if incumbent is not None:
             self._defer_prefill_for(incumbent, "temporary_verify")
         return True
@@ -3031,6 +3059,23 @@ class ReuseDraftQueue(PersistentDraftQueue):
         s = self.s
         request = s.requests.get(rid)
         stopped = request is None or request.is_finished()
+        retry = self.__dict__.pop("_verify_retry", None)
+        if retry is not None:
+            owner, needed, initial_free, previous_debt, waited, cost = retry
+            if owner != rid or rid not in verify_ids:
+                raise RuntimeError("Temporary Verify retry missing from its committed batch")
+            if not stopped:
+                owned, = s.kv_cache_manager.coordinator.get_blocks(rid)
+                if len(owned) != needed or rid in self._verify_cache_debt:
+                    raise RuntimeError("Temporary Verify retry did not consume its prefix")
+            # Reuse the post-ACK multi-page settlement. Only this row's
+            # newly allocated suffix may be returned as deferred writes.
+            self._settle_verify_batch_cache((rid,))
+            logger.info("[CDB_TARGET_VERIFY_RETRY] %s", json.dumps(dict(
+                id=rid, temporary_pages=needed - prior_pages, finished=stopped,
+                prior_debt=previous_debt, free_before=initial_free, waited_at_ns=waited, cost_s=cost,
+                deferred_inputs=self._verify_cache_debt.get(rid, 0))))
+            return
         valid = 0 if stopped else request.num_computed_tokens
         manager = s.kv_cache_manager
         returned, debt = int(stopped), 0

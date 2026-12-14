@@ -484,3 +484,131 @@ def test_verify_page_release_attribution_cannot_precede_wait(monkeypatch, releas
         assert q._target_release_allocation == ("row", 110, 120)
     else:
         assert not hasattr(q, "_target_release_allocation")
+
+
+@pytest.mark.parametrize("available, expected", [(0, 1), (1, 0), (2, 0)])
+def test_rejected_tail_transfer_requires_a_physical_gap(available, expected):
+    q, row, _, _, pool = make_queue(other_pages=4)
+    q._exact_reclaim_deficit = True
+    q._kv_progress_request_id = "row"
+    q._target_committed_slots["donor"] = 2
+    donor = NS(request_id="donor", num_computed_tokens=48, is_finished=lambda: False)
+    q.s.running = [donor]
+    pool.get_new_blocks(pool.get_num_free_blocks() - available)
+    assert q.reclaim_unwritten_after_verify(row, 8, {}) is bool(expected)
+    assert pool.get_num_free_blocks() == available + expected
+    assert q.rpc.call_count == expected
+    if expected:
+        assert q.rpc.call_args.args[1]["keep"] == 3
+
+
+def _waiting_verify(monkeypatch, *, debt=3, proposals=13, free=2, k=16):
+    q, row, owned, ending, pool = make_queue()
+    monkeypatch.setattr("time.monotonic_ns", lambda: 100_000_000)
+    q._target_page_wait = {"row": 10_000_000}
+    q._mixed_prefill_budgets = ((.1, .02),)
+    q._first_token_service = lambda inputs, peers: .030
+    q._coordinate_verify_recovery = q._exact_reclaim_deficit = True
+    q.s.max_num_scheduled_tokens = 256
+    q.max_k = k
+    q.ready["row"]["tokens"] = list(range(proposals))
+    row.num_computed_tokens, row.num_tokens = 48, 49 + debt
+    if debt:
+        q._verify_cache_debt["row"] = debt
+    pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    q._safe_kv_claims = lambda *a: [
+        KVClaim("pin", 12, 1, 12 + free, 1), KVClaim("row", len(owned), 1, 12, 1)]
+    manager = q.s.kv_cache_manager
+    manager.get_block_ids = lambda _: ([p.block_id for p in owned],)
+    q.target_allocation_fits_kv = lambda *a, **kw: False
+    q.reclaim_unwritten_after_verify = lambda *a: False
+
+    def allocate(request, count, *, num_lookahead_tokens):
+        assert num_lookahead_tokens == 0
+        pages = pool.get_new_blocks((count + 15) // 16)
+        owned.extend(pages)
+        return pages
+
+    manager.allocate_slots = Mock(side_effect=allocate)
+    return q, row, owned, ending, pool
+
+
+@pytest.mark.parametrize("k,debt,proposed,accepted,release,kept,pending", [
+    (16, 3, 13, 13, 0, 3, 17),
+    (16, 3, 13, 13, 1, 4, 1),
+    (16, 3, 13, 13, 2, 5, 0),
+    (16, 3, 13, 0, 1, 4, 0),
+    (16, 0, 16, 16, 0, 3, 17),
+    (8, 11, 5, 5, 2, 5, 0),
+    (4, 2, 3, 2, 0, 3, 5),
+])
+def test_waited_verify_uses_actual_release_and_restores_prefix(
+        monkeypatch, k, debt, proposed, accepted, release, kept, pending):
+    q, row, owned, ending, pool = _waiting_verify(
+        monkeypatch, debt=debt, proposals=proposed, k=k)
+    initial = tuple(owned)
+    pages = q.reserve_target_ready(row, debt + 1 + proposed, {}, {"pin": [1]})
+    assert pages and q._verify_temporary == {"row": 3}
+    assert not q.rpc.called and not q._target_page_wait
+    row.num_computed_tokens = 48 + debt + 1 + accepted
+    row.num_tokens = row.num_computed_tokens + 1
+    q._verify_cache_debt.clear()  # verify commit consumed previous inputs
+    q._target_committed_slots["row"] = proposed - accepted
+    if release:
+        pool.free_blocks(ending[:release])
+    q.settle_temporary_verify_page({"pin": [1], "row": q.ready["row"]["tokens"]})
+    assert not q._verify_temporary and not hasattr(q, "_verify_retry")
+    assert tuple(owned[:3]) == initial and len(owned) == kept
+    assert q._verify_cache_debt.get("row", 0) == pending
+    assert row.num_computed_tokens + pending == row.num_tokens - 1
+    assert pool.get_num_free_blocks() == 2 + release - (kept - 3)
+    assert q.rpc.call_count == 3 + len(pages) - kept
+
+
+@pytest.mark.parametrize("case", ["missing_pin", "no_wait", "early", "budget", "missing_page",
+                                  "no_cost", "legacy", "partial", "mismatch", "no_recovery"])
+def test_waited_verify_preserves_existing_batch_on_refusal(monkeypatch, case):
+    q, row, owned, _, pool = _waiting_verify(monkeypatch, free=1 if case == "missing_page" else 2)
+    if case == "early":
+        q._target_page_wait["row"] = 95_000_000
+    if case == "no_wait":
+        q._target_page_wait.clear()
+    if case == "budget":
+        q.s.max_num_scheduled_tokens = 135
+    if case == "no_cost":
+        q._first_token_service = lambda *a: None
+    if case == "legacy":
+        q._exact_reclaim_deficit = False
+    if case == "no_recovery":
+        q._coordinate_verify_recovery = False
+    if case == "mismatch":
+        row.num_tokens += 1
+    peers = {"other" if case == "missing_pin" else "pin": [1]}
+    before = pool.get_num_free_blocks()
+    assert q.reserve_target_ready(row, 16 if case == "partial" else 17, {}, peers) is None
+    assert not q._verify_temporary and not q.rpc.called and len(owned) == 3
+    assert pool.get_num_free_blocks() == before
+    assert q._verify_cache_debt == {"row": 3}
+    q.s.kv_cache_manager.allocate_slots.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["declined", "stale", "uncommitted", "finished"])
+def test_waited_verify_requires_exact_worker_ack(monkeypatch, failure):
+    q, row, owned, _, pool = _waiting_verify(monkeypatch)
+    assert q.reserve_target_ready(row, 17, {}, {"pin": [1]})
+    if failure == "finished":
+        pool.free_blocks(owned)
+        owned.clear()
+        q.s.requests.pop("row")
+        q.settle_temporary_verify_page({"row": [1]})
+        assert not q._verify_temporary and not q.rpc.called
+        return
+    if failure != "uncommitted":
+        q._verify_cache_debt.clear()
+    row.num_computed_tokens, row.num_tokens = 65, 66
+    q.rpc = Mock(return_value=({"declined": True, "serial": 1} if failure == "declined"
+                               else {"serial": 1, "request": "row", "released": [999]}))
+    with pytest.raises(RuntimeError, match="ACK|acknowledgement|consume"):
+        q.settle_temporary_verify_page({"row": [1]})
+    assert len(owned) == 5 and pool.get_num_free_blocks() == 0
+    assert row.num_computed_tokens == 65
