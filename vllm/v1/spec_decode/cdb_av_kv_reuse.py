@@ -1520,7 +1520,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                  current[r.request_id]) for r in self.s.running]
         target_cap = free + sum(c.target for c in claims)
         draft_cap = draft + sum(c.draft for c in claims)
-        prior = peak = peers = horizon = 0
+        prior = peak = peers = horizon = vacant = 0
         for h in {left for left, _, _ in rows if 0 < left < head.max_tokens}:
             target = used = live = 0
             for left, length, claim in rows:
@@ -1535,14 +1535,22 @@ class ReuseDraftQueue(PersistentDraftQueue):
             gap = max(target - target_cap, used - draft_cap)
             prior = max(prior, gap)
             extra = (head.num_prompt_tokens + h + block - 1) // block
-            if gap + extra > peak:
-                peak, peers, horizon = gap + extra, live, h
-        if peak <= prior:
+            # If the head would fill the last row, deferring also risks
+            # losing one row of useful work from the preceding departure
+            # until this horizon. Price that interval in tokens. It cannot
+            # add physical pages or alter the current allocation proof.
+            idle = 0
+            if include_head and live < self.s.max_num_running_reqs:
+                idle = h - max((left for left, _, _ in rows if left < h), default=0)
+            if (gap + extra) * block - idle > peak * block - vacant:
+                peak, peers, horizon, vacant = gap + extra, live, h, idle
+        net = (peak - prior) * block - vacant
+        if net <= 0:
             return None
         # If one stream progresses alone, each other row avoids growing
         # for that interval. Convert the marginal pressure back to tokens.
         return dict(before=prior, after=peak, peers=peers, horizon=horizon,
-                    serial_tokens=(peak - prior) * block / peers)
+                    vacant_tokens=vacant, serial_tokens=net / peers)
 
     def _first_token_service(self, prompt, verify_rows):
         """Use the nearest no-shorter observed prompt at this actual width."""

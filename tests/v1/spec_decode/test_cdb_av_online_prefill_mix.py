@@ -804,8 +804,9 @@ def test_overlap_prices_marginal_pressure_after_first_completion(target, draft, 
 
 
 @pytest.mark.parametrize("k,free,measured,defer", [
-    (16, 18, 3, True), (16, 19, 3, False), (8, 19, 3, True),
-    (16, 18, 0, False), (16, 18, 4, True), (16, 20, 4, False),
+    (16, 13, 3, False), (16, 14, 3, False), (8, 14, 3, True),
+    (16, 13, 0, False), (16, 14, 4, True), (16, 15, 4, False),
+    (16, 18, 3, False), (8, 19, 3, False), (16, 20, 4, False),
 ])
 def test_late_refill_prices_the_arriving_row_without_claiming_a_release(k, free, measured, defer):
     from types import SimpleNamespace as NS
@@ -826,10 +827,40 @@ def test_late_refill_prices_the_arriving_row_without_claiming_a_release(k, free,
     # The first departure fits. At the next horizon three survivors and
     # the new row need 24 pages. An on-time Verify trade stays unchanged.
     assert q._mixed_overlap_pressure(head, free, free, claims) is None
+    quote = q._mixed_overlap_pressure(head, free, free, claims, include_head=True)
+    # One row would be idle from token 1 through token 80. No rounding
+    # to whole pages: a single uncovered position can change the price.
+    prior = max(0, 18 - (free + 4))
+    net = (24 - (free + 4) - prior) * q.block_size - 79
+    if net <= 0:
+        assert quote is None
+    else:
+        assert quote["before"] == prior
+        assert quote["vacant_tokens"] == 79
+        assert quote["serial_tokens"] == net / 3
     assert q._prefer_release_before_refill(head, .04) is defer
     assert getattr(q, "_late_pressure_head", None) == ("head" if defer else None)
     assert sum(c.target for c in claims) == sum(c.draft for c in claims) == 4
     assert len(q._draft_deadline.service) == measured
+
+
+def test_late_refill_compares_net_pressure_at_each_departure():
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size = 16
+    rows = [NS(request_id=str(i), num_prompt_tokens=15 if i else 127,
+               num_output_tokens=1, max_tokens=81 if i else 33) for i in range(4)]
+    claims = [KVClaim("0", 8, 8, 11, 11)] + [KVClaim(str(i), 1, 1, 7, 7) for i in range(1, 4)]
+    head = NS(num_prompt_tokens=16, max_tokens=128)
+    q.s = NS(running=rows, max_num_running_reqs=4)
+    # At 32 tokens the full group needs 22 pages. At 80 tokens raw
+    # demand is 24, but the head could use 48 otherwise idle positions.
+    for free in ((10, 15), (15, 10)):
+        out = q._mixed_overlap_pressure(head, *free, claims, include_head=True)
+        assert (out["horizon"], out["peers"], out["vacant_tokens"]) == (32, 4, 0)
+        assert out["serial_tokens"] == 4
 
 
 @pytest.mark.parametrize("case", [
