@@ -803,6 +803,35 @@ def test_overlap_prices_marginal_pressure_after_first_completion(target, draft, 
     assert sum(c.target for c in claims) == sum(c.draft for c in claims) == 5
 
 
+@pytest.mark.parametrize("k,free,measured,defer", [
+    (16, 18, 3, True), (16, 19, 3, False), (8, 19, 3, True),
+    (16, 18, 0, False), (16, 18, 4, True), (16, 20, 4, False),
+])
+def test_late_refill_prices_the_arriving_row_without_claiming_a_release(k, free, measured, defer):
+    from types import SimpleNamespace as NS
+    from vllm.v1.spec_decode.cdb_av_kv_safety import KVClaim
+
+    q = ReuseDraftQueue.__new__(ReuseDraftQueue)
+    q.block_size, q.max_k, q.window, q._exact_reclaim_deficit = 16, k, 9, True
+    head = NS(request_id="head", num_prompt_tokens=16, max_tokens=128)
+    rows = [NS(request_id=str(i), num_prompt_tokens=15, num_output_tokens=1,
+               max_tokens=2 if i == 0 else 81) for i in range(4)]
+    claims = [KVClaim(r.request_id, 1, 1, 6, 6) for r in rows] + [KVClaim("head", 0, 0, 9, 9)]
+    q.s = NS(running=rows, max_num_running_reqs=4,
+             kv_cache_manager=NS(block_pool=NS(get_num_free_blocks=lambda: free)))
+    q._model_domain_pool = NS(get_num_free_blocks=lambda: free)
+    q._safe_kv_claims = lambda h: list(claims)
+    q._draft_deadline = NS(service={r.request_id: (3, 6, 6) for r in rows[:measured]})
+    q._p3_window_open, q._target_selected_ready = False, {"0", "1"}
+    # The first departure fits. At the next horizon three survivors and
+    # the new row need 24 pages. An on-time Verify trade stays unchanged.
+    assert q._mixed_overlap_pressure(head, free, free, claims) is None
+    assert q._prefer_release_before_refill(head, .04) is defer
+    assert getattr(q, "_late_pressure_head", None) == ("head" if defer else None)
+    assert sum(c.target for c in claims) == sum(c.draft for c in claims) == 4
+    assert len(q._draft_deadline.service) == measured
+
+
 @pytest.mark.parametrize("case", [
     "late", "draft", "can_wait", "no_history", "no_work", "target_short",
     "draft_short", "new_prefill", "last_cohort", "plenty", "slower_release",

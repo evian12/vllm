@@ -1508,7 +1508,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 queued=queued, window=self.window, at_ns=time.monotonic_ns())))
         return supplied or queued
 
-    def _mixed_overlap_pressure(self, head, free, draft, claims):
+    def _mixed_overlap_pressure(self, head, free, draft, claims, *, include_head=False):
         """Estimate the extra serial progress at the busiest completion point.
 
         Equal token growth is a service estimate only. Subtract all current
@@ -1530,7 +1530,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                 target += max(claim.target, pages)
                 used += max(claim.draft, pages)
                 live += 1
-            if live < self.s.max_num_running_reqs:
+            if live + int(include_head) < self.s.max_num_running_reqs:
                 continue
             gap = max(target - target_cap, used - draft_cap)
             prior = max(prior, gap)
@@ -1599,7 +1599,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
     def _prefer_release_before_refill(self, head, cycle):
         """Only defer a late spare-row offer while a full cohort can progress."""
         s = self.s
-        if (len(s.running) <= s.max_num_running_reqs
+        if (len(s.running) < s.max_num_running_reqs
                 or not getattr(self, "_exact_reclaim_deficit", False)
                 or any(not r.num_output_tokens for r in s.running)):
             return False
@@ -1611,7 +1611,10 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if target < prompt or draft < prompt:
             return False
         claims = self._safe_kv_claims(head)
-        pressure = self._mixed_overlap_pressure(head, target, draft, claims)
+        # After a departure the head itself would occupy a row. A full
+        # group can therefore form with one fewer incumbent. Only price
+        # this overlap once the head has missed all first-token tiers.
+        pressure = self._mixed_overlap_pressure(head, target, draft, claims, include_head=True)
         if not pressure:
             return False
         service = self._draft_deadline.service
@@ -1619,10 +1622,17 @@ class ReuseDraftQueue(PersistentDraftQueue):
         for r in s.running:
             calls, _, tokens = service.get(r.request_id, (0, 0, 0))
             if not calls or not tokens:
-                return False
+                # Give a fresh stream full acceptance when estimating the
+                # cost of admitting now. Never rely on its future release.
+                continue
             rate = tokens / calls
             yields.append(rate)
             visits.append(max(1., (r.max_tokens - r.num_output_tokens) / rate))
+        if not visits:
+            return False
+        fresh = len(s.running) - len(visits)
+        if fresh:
+            yields.extend([self.max_k + 1] * fresh)
         wait = min(visits) * cycle
         delay = pressure["serial_tokens"] * cycle / (sum(yields) / len(yields))
         if delay <= wait:
@@ -1632,6 +1642,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
             logger.info("[CDB_LATE_REFILL_OVERLAP] %s", json.dumps(dict(
                 head=head.request_id, target_free=target, draft_free=draft,
                 prompt_pages=prompt, predicted_wait=wait, predicted_delay=delay,
+                unmeasured_rows=fresh, residents=len(s.running),
                 window=self.window, drafting=self._p3_window_open,
                 selected=sorted(self._target_selected_ready), **pressure)))
         return True
