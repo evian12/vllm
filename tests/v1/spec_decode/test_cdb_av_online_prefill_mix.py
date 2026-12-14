@@ -376,6 +376,7 @@ def test_continuation_exchange(monkeypatch, side, case):
 
 
 @pytest.mark.parametrize("case", [
+    "second_tail", "both_critical", "critical_ready", "second_no_history",
     "overhang", "balanced", "tie", "selected", "waiting", "no_history", "prefill",
     "spare", "protected", "same_output", "lower_output", "paid_tail",
     "expensive", "tiny_gap", "one_sample", "protected_tail", "more_inputs",
@@ -439,6 +440,24 @@ def test_remaining_service_balances_only_contended_rows(monkeypatch, case):
         if case == "larger_query":
             q.ready["lead"]["tokens"].append(4)
             service["lead"] = (5, 20, 10)
+    if case in ("second_tail", "both_critical", "critical_ready", "second_no_history"):
+        # The heaviest row already runs. The next one also needs more
+        # than a quarter of all remaining visits, and can replace only old.
+        rows["b"].max_tokens = 250
+        if case == "second_no_history":
+            del service["lead"]
+        ready = case == "critical_ready"
+        if ready:
+            q._online_ready_wait = .1
+            q.ready = {rid: dict(ready_at=9.98, tokens=[1, 2, 3]) for rid in ids}
+        selected = ["b"] if case == "both_critical" else ["old", "b"]
+        offer = q._continuation_swap(selected, ["lead"], ready=ready)
+        if case in ("both_critical", "second_no_history"):
+            assert offer is None
+        else:
+            assert offer["id"] == "lead" and offer["displaced"] == "old"
+            assert offer["critical_rows"] == 2
+        return
     if case == "tiny_gap":
         assert 0 < q._remaining_service(waiting)[1] < .2
     selected = ["old", "b"] if case == "prefer_productive" else ["old"]

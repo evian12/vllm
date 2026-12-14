@@ -3396,21 +3396,26 @@ class ReuseDraftQueue(PersistentDraftQueue):
         if not calls:
             return None
         pooled = sum(row[2] for row in service.values()) / calls
-        total = largest = second = 0.
-        lead = None
+        work = {}
         for req in s.running:
             if not req.num_output_tokens:
                 return None
             count, _, delivered = service.get(req.request_id, (0, 0, 0))
-            work = (req.max_tokens - req.num_output_tokens) * (count + 1) / (delivered + pooled)
-            total += work
-            if work > largest:
-                lead, largest, second = req.request_id, work, largest
-            elif work > second:
-                second = work
-        excess = largest - max(second, total / s.max_num_running_reqs)
-        if excess > 0 and lead in waiting and lead in service:
-            return lead, excess
+            work[req.request_id] = (req.max_tokens - req.num_output_tokens) * (count + 1) / (delivered + pooled)
+        # Every stream gets at most one row per Verify. Several streams can
+        # exceed an equal share of the remaining batches simultaneously.
+        share = sum(work.values()) / s.max_num_running_reqs
+        critical = {rid for rid, visits in work.items() if visits > share}
+        lead = max((rid for rid in waiting if rid in critical and rid in service),
+                   key=work.get, default=None)
+        if lead is None:
+            return None
+        # Do not spend an uncertain ordering advantage between tied streams.
+        nearest = max((visits for rid, visits in work.items()
+                       if rid != lead and visits <= work[lead]), default=0.)
+        excess = work[lead] - max(nearest, share)
+        if excess > 0:
+            return lead, excess, critical
         return None
 
     def _draft_ready_edge(self, rid, peer):
@@ -3581,11 +3586,12 @@ class ReuseDraftQueue(PersistentDraftQueue):
             if opportunity:
                 offers.append((rid, quote[0], opportunity, quote[3]))
         excess = None
+        critical = ()
         if not offers:
             lead = self._remaining_service(waiting)
             if lead is None:
                 return None if ready else self._service_continuation(selected, waiting)
-            rid, excess = lead
+            rid, excess, critical = lead
             quote = self._continuation_quote(rid, now, ready)
             if quote is None:
                 return None
@@ -3595,6 +3601,8 @@ class ReuseDraftQueue(PersistentDraftQueue):
             offers.append((rid, quote[0], None, now - last[0]))
         best = None
         for peer in reversed(selected):
+            if peer in critical:
+                continue
             req = self.s.requests[peer]
             if (peer == getattr(self, "_kv_progress_request_id", None)
                     or peer in self._mixed_prefill_awaiting_verify
@@ -3654,6 +3662,7 @@ class ReuseDraftQueue(PersistentDraftQueue):
                     best = score, dict(id=rid, displaced=peer, output=output, cost=cost,
                                        opportunity=opportunity, slack=slack,
                                        excess_visits=excess, tail_gain_s=tail_gain,
+                                       critical_rows=len(critical),
                                        ready_edge=edge, age=age, window=self.window,
                                        side="ready" if ready else "draft")
         return best[1] if best else None
